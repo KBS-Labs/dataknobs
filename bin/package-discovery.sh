@@ -184,13 +184,12 @@ format_targets() {
     echo "${targets[@]:-}"
 }
 
-# Function to get packages in dependency order
-# This reads from pyproject.toml to determine dependencies
+# Function to get packages in dependency order: each after every package it
+# lists under `[project] dependencies`
 get_packages_in_order() {
-    local ordered_packages=()
-    # `package` and `ordered` for the same reason as the two in the function
-    # above: both name the loops below, and both were the caller's until now.
-    local remaining_packages=() _pkg package ordered
+    # Every name local, for the same reason as in the function above: this
+    # file is sourced, and `ordered` was the caller's until it was declared.
+    local remaining_packages=() _pkg ordered
     # Declared on its own line before the assignment: `local x=$(cmd)` reports
     # `local`'s status rather than the command's (SC2155), and the process
     # substitution this replaces reported no status at all. Either way a failing
@@ -205,70 +204,26 @@ get_packages_in_order() {
     while IFS= read -r _pkg; do
         [[ -n "$_pkg" ]] && remaining_packages+=("$_pkg")
     done <<< "${discovered// /$'\n'}"
-    local max_iterations=10
-    local iterations=0
-    
-    # First, add packages with no internal dependencies
-    while [[ ${#remaining_packages[@]} -gt 0 ]] && [[ $iterations -lt $max_iterations ]]; do
-        local added_this_round=false
-        local new_remaining=()
-        
-        for package in "${remaining_packages[@]}"; do
-            local has_unmet_deps=false
-            local pyproject="$ROOT_DIR/packages/$package/pyproject.toml"
-            
-            # Check if this package depends on any dataknobs packages not yet added
-            if [[ -f "$pyproject" ]]; then
-                # Extract dependencies (simplified - just looking for dataknobs- packages)
-                # Exclude self-references (package referring to itself with extras like dataknobs-foo[extra])
-                local deps
-                deps=$(grep -E "dataknobs-" "$pyproject" 2>/dev/null | \
-                            grep -v "^name = " | \
-                            grep -v "dataknobs-$package\[" | \
-                            grep -v "dataknobs-$package\"" | \
-                            grep -v "dataknobs-$package " || true)
-                
-                if [[ ${#ordered_packages[@]} -gt 0 ]]; then
-                    for ordered in "${ordered_packages[@]}"; do
-                        # Remove already ordered packages from deps check
-                        deps=$(echo "$deps" | grep -v "dataknobs-$ordered" || true)
-                    done
-                fi
-                
-                # If there are still dataknobs dependencies, this package must wait
-                if echo "$deps" | grep -q "dataknobs-"; then
-                    has_unmet_deps=true
-                fi
-            fi
-            
-            if [[ "$has_unmet_deps" == false ]]; then
-                ordered_packages+=("$package")
-                added_this_round=true
-            else
-                new_remaining+=("$package")
-            fi
-        done
-        
-        if [[ ${#new_remaining[@]} -gt 0 ]]; then
-            remaining_packages=("${new_remaining[@]}")
-        else
-            remaining_packages=()
-        fi
-        iterations=$((iterations + 1))
-        
-        # If nothing was added this round and we still have packages, we have a circular dependency
-        if [[ "$added_this_round" == false ]] && [[ ${#remaining_packages[@]} -gt 0 ]]; then
-            echo "Warning: Possible circular dependency detected. Adding remaining packages in alphabetical order." >&2
-            ordered_packages+=("${remaining_packages[@]}")
-            break
-        fi
-    done
-    
-    # `:-` as on the two echoes above: bash 3.2 treats an empty array as unset
-    # under `set -u`, so a workspace with no packages died here rather than
-    # reporting that it has none -- which is the answer this whole function
-    # exists to let a caller tell apart from a failure.
-    echo "${ordered_packages[@]:-}"
+
+    # The order itself comes from bin/changed-packages.py, which owns the
+    # workspace dependency graph the gate already uses to pick what to re-test.
+    # It reads each pyproject.toml as TOML, from `[project] dependencies`
+    # alone. The grep this replaces matched `dataknobs-` on any line, so a
+    # package that merely mentioned another -- packages/common/pyproject.toml
+    # does, in a comment -- was read as depending on it; every round stalled
+    # and the result was alphabetical order behind a warning nobody saw.
+    #
+    # A cycle is an error, not a warning: no order satisfies one, and every
+    # caller captures this through `$(...)`, so stderr reached nobody and the
+    # loop that followed ran on the invented order anyway. `|| return 1` for
+    # the reason given above.
+    if [[ ${#remaining_packages[@]} -eq 0 ]]; then
+        echo ""
+        return 0
+    fi
+    ordered=$(uv run python "$ROOT_DIR/bin/changed-packages.py" \
+        --order "${remaining_packages[@]}") || return 1
+    echo "$ordered"
 }
 
 # Function to check if a package exists

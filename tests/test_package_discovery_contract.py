@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
 
 from tests._workspace import ROOT
 
@@ -50,7 +51,7 @@ DISCOVERY = ROOT / "bin" / "package-discovery.sh"
 REAL_CALLER = "PACKAGES=($(get_packages_in_order))"
 
 
-def _hostile(tmp_path, tool: str) -> dict[str, str]:
+def _hostile(tmp_path: Path, tool: str) -> dict[str, str]:
     """An environment where ``tool`` is found on PATH and exits non-zero."""
     stub = tmp_path / tool
     stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
@@ -60,11 +61,11 @@ def _hostile(tmp_path, tool: str) -> dict[str, str]:
     return env
 
 
-def _run(args: list[str], env: dict[str, str] | None = None):
+def _run(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, cwd=ROOT, capture_output=True, text=True, env=env, check=False)
 
 
-def _assert_failed_deliberately(result, why: str) -> None:
+def _assert_failed_deliberately(result: subprocess.CompletedProcess[str], why: str) -> None:
     """Assert the run failed, and that it failed on purpose rather than crashed.
 
     Both ``basename`` tests below passed before this helper existed, on an
@@ -85,7 +86,7 @@ def _declared_packages() -> set[str]:
     return {p.parent.name for p in ROOT.glob("packages/*/pyproject.toml")}
 
 
-def test_the_shadow_really_shadows(tmp_path):
+def test_the_shadow_really_shadows(tmp_path: Path) -> None:
     """Guard the guard: the induced failure has to actually be induced.
 
     Every test below asserts that a run failed. If the shadowing stopped
@@ -101,7 +102,7 @@ def test_the_shadow_really_shadows(tmp_path):
     )
 
 
-def test_discovery_names_the_packages_the_workspace_has(tmp_path):
+def test_discovery_names_the_packages_the_workspace_has(tmp_path: Path) -> None:
     """The healthy path, so the failure tests are not passing on a broken one.
 
     Derived from the tree rather than listed: a hardcoded roster would have to
@@ -112,7 +113,7 @@ def test_discovery_names_the_packages_the_workspace_has(tmp_path):
     assert set(result.stdout.split()) == _declared_packages()
 
 
-def test_a_failing_sort_is_not_reported_as_an_empty_workspace(tmp_path):
+def test_a_failing_sort_is_not_reported_as_an_empty_workspace(tmp_path: Path) -> None:
     """The sort inside ``discover_packages`` runs in a process substitution.
 
     Its status is examined by nothing, so this reproduces whether or not
@@ -126,7 +127,7 @@ def test_a_failing_sort_is_not_reported_as_an_empty_workspace(tmp_path):
     )
 
 
-def test_a_failing_basename_survives_the_substitution_boundary(tmp_path):
+def test_a_failing_basename_survives_the_substitution_boundary(tmp_path: Path) -> None:
     """``ordered`` reaches ``discover_packages`` through ``$(...)``.
 
     Which is where errexit stops applying. Every name the loop collects is
@@ -140,7 +141,7 @@ def test_a_failing_basename_survives_the_substitution_boundary(tmp_path):
     )
 
 
-def test_the_ordering_relay_returns_a_status_of_its_own(tmp_path):
+def test_the_ordering_relay_returns_a_status_of_its_own(tmp_path: Path) -> None:
     """The shape fifteen call sites use, where the relay's own frame matters.
 
     ``ordered`` invokes ``get_packages_in_order`` at the top level of a script,
@@ -167,7 +168,7 @@ def test_the_ordering_relay_returns_a_status_of_its_own(tmp_path):
     )
 
 
-def test_an_empty_workspace_is_an_empty_answer_and_not_a_crash(tmp_path):
+def test_an_empty_workspace_is_an_empty_answer_and_not_a_crash(tmp_path: Path) -> None:
     """The other half of "a failure must be distinguishable from no packages".
 
     Found by the two tests above passing before the fix, on this rather than on
@@ -196,7 +197,7 @@ def test_an_empty_workspace_is_an_empty_answer_and_not_a_crash(tmp_path):
         assert not result.stdout.split(), result.stdout
 
 
-def test_sourcing_the_script_leaves_the_callers_names_alone(tmp_path):
+def test_sourcing_the_script_leaves_the_callers_names_alone(tmp_path: Path) -> None:
     """A sourced function's loop variables belong to the function.
 
     Derived rather than listed: the probe diffs the shell's variable set across
@@ -241,7 +242,7 @@ def test_sourcing_the_script_leaves_the_callers_names_alone(tmp_path):
     )
 
 
-def test_the_driver_above_matches_a_real_caller():
+def test_the_driver_above_matches_a_real_caller() -> None:
     """Pin the driver's shape to a caller that exists.
 
     A driver replicating a shape nobody uses would keep passing after the real
@@ -252,3 +253,121 @@ def test_the_driver_above_matches_a_real_caller():
         f"no caller uses {REAL_CALLER!r} any more, so the driver above pins "
         "nothing -- re-derive it from the current callers"
     )
+
+
+# --- Dependency order -------------------------------------------------------
+#
+# ``ordered`` is the install, build, test, tag and publish order for every
+# script that loops over the workspace. It used to be derived by grepping each
+# ``pyproject.toml`` for ``dataknobs-`` on any line, so a package that merely
+# *mentioned* another -- in a comment, as ``packages/common/pyproject.toml``
+# does -- was read as depending on it. ``common`` then appeared to depend on
+# packages that depend on it, every round stalled, and the function fell back
+# to alphabetical order behind a "possible circular dependency" warning that
+# every run printed and nobody acted on.
+
+
+def _declared_dependencies() -> dict[str, set[str]]:
+    """Each package's first-party runtime dependencies, read as TOML.
+
+    ``[project] dependencies`` only: an extra is not needed to install a
+    package, and two of them name their own package. Keyed by directory, which
+    is what ``ordered`` prints, through the distribution name -- the two differ
+    for ``legacy``, published as ``dataknobs``.
+    """
+    import re
+    import tomllib
+
+    projects = {
+        p.parent.name: tomllib.loads(p.read_text(encoding="utf-8"))["project"]
+        for p in ROOT.glob("packages/*/pyproject.toml")
+    }
+    by_distribution = {project["name"]: name for name, project in projects.items()}
+    return {
+        name: {
+            by_distribution[dist]
+            for requirement in project.get("dependencies", [])
+            if (dist := re.split(r"[\s\[<>=!~;]", requirement.strip(), maxsplit=1)[0])
+            in by_distribution
+        }
+        for name, project in projects.items()
+    }
+
+
+def _workspace_with(tmp_path: Path, pyprojects: dict[str, str]) -> Path:
+    """A copy of the discovery scripts over a workspace of the given packages."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for script in ("package-discovery.sh", "changed-packages.py"):
+        copy = bin_dir / script
+        copy.write_bytes((ROOT / "bin" / script).read_bytes())
+        copy.chmod(0o755)
+    for name, text in pyprojects.items():
+        (tmp_path / "packages" / name).mkdir(parents=True)
+        (tmp_path / "packages" / name / "pyproject.toml").write_text(text, encoding="utf-8")
+    (tmp_path / "packages").mkdir(exist_ok=True)
+    return bin_dir / "package-discovery.sh"
+
+
+def test_ordered_puts_every_package_after_its_dependencies() -> None:
+    result = _run([str(DISCOVERY), "ordered"])
+    assert result.returncode == 0, result.stderr
+    assert "circular" not in result.stderr, (
+        f"the workspace has no dependency cycle, but ordering reported one: {result.stderr!r}"
+    )
+
+    order = result.stdout.split()
+    assert sorted(order) == sorted(_declared_packages())
+    position = {name: i for i, name in enumerate(order)}
+    misplaced = {
+        (package, dependency)
+        for package, dependencies in _declared_dependencies().items()
+        for dependency in dependencies
+        if position[dependency] > position[package]
+    }
+    assert not misplaced, f"ordered before a dependency it needs: {sorted(misplaced)} in {order}"
+
+
+def test_a_mention_outside_the_dependency_list_is_not_a_dependency(tmp_path: Path) -> None:
+    """The shape of the original defect, in a workspace this test controls.
+
+    Pinned here rather than only on the real tree, whose comments can be edited
+    away without the parser getting any better.
+    """
+    discovery = _workspace_with(
+        tmp_path,
+        {
+            # Named so that alphabetical order is the wrong answer: the old
+            # fallback produced it, and would otherwise pass this by accident.
+            "zeta": (
+                '[project]\nname = "dataknobs-zeta"\ndependencies = []\n'
+                "# Consumed by ``dataknobs-alpha``, which pins it.\n"
+                '[project.optional-dependencies]\nall = ["dataknobs-zeta[x]"]\n'
+            ),
+            "alpha": '[project]\nname = "dataknobs-alpha"\ndependencies = ["dataknobs-zeta>=1"]\n',
+        },
+    )
+    result = _run([str(discovery), "ordered"])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["zeta", "alpha"], result.stderr
+    assert not result.stderr, result.stderr
+
+
+def test_a_real_cycle_fails_rather_than_falling_back_to_alphabetical(tmp_path: Path) -> None:
+    """No order satisfies a cycle, so none is invented.
+
+    The old fallback printed a warning and then an order that broke the very
+    constraint it could not satisfy. Every caller captures ``$(...)``, so a
+    warning on stderr reached nobody and the loop that followed ran anyway.
+    """
+    discovery = _workspace_with(
+        tmp_path,
+        {
+            "a": '[project]\nname = "dataknobs-a"\ndependencies = ["dataknobs-b"]\n',
+            "b": '[project]\nname = "dataknobs-b"\ndependencies = ["dataknobs-a"]\n',
+            "c": '[project]\nname = "dataknobs-c"\ndependencies = []\n',
+        },
+    )
+    result = _run([str(discovery), "ordered"])
+    _assert_failed_deliberately(result, "a dependency cycle being reported as an order")
+    assert "a" in result.stderr and "b" in result.stderr, result.stderr

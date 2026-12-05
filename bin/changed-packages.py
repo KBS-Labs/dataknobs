@@ -10,6 +10,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable, Mapping
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -19,37 +20,85 @@ from typing import Any, NamedTuple
 _ROOT = Path(__file__).resolve().parent.parent
 _PACKAGES_DIR = _ROOT / "packages"
 
-# Regex to extract dataknobs-<name> from dependency strings like:
-#   "dataknobs-common>=1.0.1",
-_DK_DEP_RE = re.compile(r'"dataknobs-([a-z]+)')
+#: The distribution name at the head of a PEP 508 requirement string, before
+#: any extras, version specifier or marker: ``"dataknobs-common[aws]>=3.2"``
+#: names ``dataknobs-common``.
+_REQUIREMENT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
-def discover_dependencies() -> dict[str, list[str]]:
+def _normalize(distribution: str) -> str:
+    """A distribution name in its PEP 503 normalized form."""
+    return re.sub(r"[-_.]+", "-", distribution).lower()
+
+
+def discover_dependencies(packages_dir: Path = _PACKAGES_DIR) -> dict[str, list[str]]:
     """Build the dependency graph by parsing each package's pyproject.toml.
 
-    Returns a dict mapping package short name to the list of internal
-    dataknobs package short names it depends on.
+    Returns a dict mapping package short name (its directory under
+    ``packages/``) to the sorted short names of the workspace packages it
+    depends on.
+
+    Read as TOML, from ``[project] dependencies`` alone. Extras are not
+    needed to install a package, and several name the package itself. A
+    dependency is matched by distribution name rather than by a
+    ``dataknobs-`` prefix, so a package published under another name
+    (``legacy`` is ``dataknobs``) is still found, and a mention anywhere
+    else in the file -- a comment, a description -- is not an edge.
     """
+    projects = {
+        pyproject.parent.name: tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+        for pyproject in sorted(packages_dir.glob("*/pyproject.toml"))
+    }
+    by_distribution = {_normalize(project["name"]): name for name, project in projects.items()}
+
     deps: dict[str, list[str]] = {}
-    for pyproject in sorted(_PACKAGES_DIR.glob("*/pyproject.toml")):
-        pkg_name = pyproject.parent.name
-        internal_deps: list[str] = []
-        in_deps_section = False
-        for line in pyproject.read_text().splitlines():
-            stripped = line.strip()
-            if stripped == "dependencies = [":
-                in_deps_section = True
+    for name, project in projects.items():
+        internal: set[str] = set()
+        for requirement in project.get("dependencies", []):
+            match = _REQUIREMENT_NAME_RE.match(requirement.strip())
+            if match is None:
                 continue
-            if in_deps_section:
-                if stripped == "]":
-                    break
-                m = _DK_DEP_RE.search(stripped)
-                if m:
-                    dep_name = m.group(1)
-                    if dep_name != pkg_name:  # skip self-references
-                        internal_deps.append(dep_name)
-        deps[pkg_name] = sorted(internal_deps)
+            dependency = by_distribution.get(_normalize(match.group()))
+            if dependency is not None and dependency != name:
+                internal.add(dependency)
+        deps[name] = sorted(internal)
     return deps
+
+
+class DependencyCycleError(ValueError):
+    """The workspace packages' dependencies admit no install order."""
+
+    def __init__(self, members: list[str]) -> None:
+        self.members = members
+        super().__init__(
+            "no dependency order exists; these packages depend on each other: " + ", ".join(members)
+        )
+
+
+def dependency_order(packages: list[str], dependencies: Mapping[str, list[str]]) -> list[str]:
+    """Order ``packages`` so each comes after every one of them it depends on.
+
+    Ties break alphabetically, so the order is stable from run to run.
+    Dependencies outside ``packages`` are ignored: the caller asked about
+    those packages only. Raises ``DependencyCycleError`` when no order
+    exists, rather than inventing one that breaks the constraint.
+    """
+    unknown = sorted(set(packages) - set(dependencies))
+    if unknown:
+        raise ValueError(f"not workspace packages: {', '.join(unknown)}")
+    wanted = set(packages)
+    pending = {pkg: set(dependencies[pkg]) & wanted for pkg in wanted}
+    order: list[str] = []
+    while pending:
+        ready = sorted(pkg for pkg, unmet in pending.items() if not unmet)
+        if not ready:
+            raise DependencyCycleError(sorted(pending))
+        for pkg in ready:
+            del pending[pkg]
+        for unmet in pending.values():
+            unmet.difference_update(ready)
+        order.extend(ready)
+    return order
 
 
 # Discover at import time — this script is short-lived (CLI tool)
@@ -1501,7 +1550,25 @@ def main() -> None:
         default="main",
         help="Git ref to compare against (default: main)",
     )
+    parser.add_argument(
+        "--order",
+        nargs="*",
+        metavar="PACKAGE",
+        help=(
+            "Print the named packages in dependency order, space separated, "
+            "and exit; no git comparison is made"
+        ),
+    )
     args = parser.parse_args()
+
+    if args.order is not None:
+        try:
+            ordered = dependency_order(args.order, DEPENDENCIES)
+        except ValueError as error:
+            sys.stderr.write(f"changed-packages.py: {error}\n")
+            raise SystemExit(1) from error
+        sys.stdout.write(" ".join(ordered) + "\n")
+        return
 
     result = detect_changes(args.base_ref)
     json.dump(result, sys.stdout)

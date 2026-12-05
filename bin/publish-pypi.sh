@@ -183,7 +183,7 @@ publish_package() {
         return 0
     else
         # Check if it failed because package already exists
-        if echo "$OUTPUT" | grep -q "already exists\|File already exists"; then
+        if grep -q "already exists\|File already exists" <<< "$OUTPUT"; then
             echo -e "${YELLOW}⚠ $package_name v$version already exists on PyPI, skipping${NC}"
             return 0
         else
