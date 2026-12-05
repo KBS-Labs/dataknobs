@@ -37,7 +37,7 @@ get_version() {
 # Function to check if tag exists
 tag_exists() {
     local tag=$1
-    git tag -l "$tag" | grep -q "$tag"
+    grep -q "$tag" <<< "$(git tag -l "$tag")"
 }
 
 # Function to create tag
