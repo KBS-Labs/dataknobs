@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-05T18:41:27Z",
+  "timestamp": "2026-12-07T16:10:25Z",
   "overall_status": "PASS",
   "run_mode": "all",
   "environment": "host",
@@ -34,10 +34,10 @@
     "toolchain": "014e471b41d4d65c0290d06e4cee41b95fce9bc408d6b99a09c1ecb16148e5b5",
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
-    "workspace_tests": "ada728ddcc362c89eef5817766517f5c153770d2b2315284a849f4478fa86f83",
+    "workspace_tests": "0172d88dd977225f7a06fd4d2cc4c9a3c0647e678d5a1d94d2fdcace94ebe2c0",
     "docs": "1074a463d9a781b3bf755ad6e6903b179b4b8d23054b5667f34ba40d2745a0bc"
   },
-  "total_seconds": 115,
+  "total_seconds": 125,
   "checks": {
     "workflow_lint": {
       "status": "pass",
@@ -49,44 +49,44 @@
       "status": "pass",
       "exit_code": 0,
       "tool": "lint-shell.sh",
-      "duration_seconds": 5
+      "duration_seconds": 4
     },
     "contract": {
       "status": "pass",
       "exit_code": 0,
       "tool": "quality-contract.py",
-      "duration_seconds": 1
+      "duration_seconds": 7
     },
     "validation": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 23
+      "duration_seconds": 24
     },
     "provisioning": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "quality-contract.py",
-      "duration_seconds": 1
+      "duration_seconds": 0
     },
     "unit_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 50,
-      "workspace_guards_seconds": 33,
+      "duration_seconds": 52,
+      "workspace_guards_seconds": 32,
       "suite_seconds": {
-        "bots": 19,
-        "common": 31,
+        "bots": 20,
+        "common": 32,
         "config": 5,
-        "data": 44,
+        "data": 46,
         "fsm": 8,
-        "legacy": 2,
-        "llm": 12,
+        "legacy": 3,
+        "llm": 14,
         "structures": 1,
-        "utils": 3,
+        "utils": 4,
         "xization": 3
       }
     },
@@ -94,10 +94,10 @@
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 28,
+      "duration_seconds": 30,
       "suite_seconds": {
         "bots": 7,
-        "data": 28,
+        "data": 30,
         "llm": 5,
         "utils": 5
       }
@@ -107,14 +107,14 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "mkdocs",
-      "duration_seconds": 36
+      "duration_seconds": 37
     },
     "documentation_versions": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "docs-update-versions.sh",
-      "duration_seconds": 1
+      "duration_seconds": 0
     },
     "documentation_mirrors": {
       "status": "pass",
