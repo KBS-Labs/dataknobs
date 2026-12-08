@@ -87,7 +87,7 @@ class MetadataHandler:
             return df
 
         elif self.config.strategy == MetadataStrategy.ATTRS:
-            df.attrs.update(metadata)  # type: ignore[arg-type]
+            df.attrs.update(metadata)
             if records and self.config.preserve_record_ids:
                 record_ids = [r.id for r in records]
                 df.attrs["record_ids"] = record_ids
@@ -184,7 +184,7 @@ class MetadataHandler:
 
     def _get_all_field_names(self, records: list[Record]) -> list[str]:
         """Get all unique field names from records."""
-        field_names = set()
+        field_names: set[str] = set()
         for record in records:
             field_names.update(record.fields.keys())
         return sorted(field_names)
@@ -216,7 +216,7 @@ class MetadataHandler:
         columns = {}
 
         # Collect all metadata keys
-        all_keys = set()
+        all_keys: set[str] = set()
         for record in records:
             if record.metadata:
                 all_keys.update(record.metadata.keys())
