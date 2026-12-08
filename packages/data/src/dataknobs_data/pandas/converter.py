@@ -269,7 +269,7 @@ class DataFrameConverter:
             if options.use_index_as_id:
                 if isinstance(idx, str):
                     record_id = idx
-                elif idx is not None and not pd.isna(idx):  # type: ignore[call-overload]
+                elif idx is not None and not pd.isna(idx):
                     record_id = str(idx)
 
             # Create record
