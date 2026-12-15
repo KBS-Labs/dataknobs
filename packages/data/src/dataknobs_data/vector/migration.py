@@ -347,8 +347,8 @@ class VectorMigration:
             if filter_query:
                 # Convert filter_query dict to Query object
                 query = Query()
-                for field, value in filter_query.items():
-                    query = query.filter(field, "==", value)
+                for field_name, value in filter_query.items():
+                    query = query.filter(field_name, "==", value)
                 records = await self.source_db.search(query)
             else:
                 records = await self.source_db.all()
@@ -1298,8 +1298,8 @@ class IncrementalVectorizer:
             if self.vector_field not in record.fields:
                 # Check if has text to vectorize
                 has_text = False
-                for field in self.text_fields:
-                    if record.get_value(field):
+                for field_name in self.text_fields:
+                    if record.get_value(field_name):
                         has_text = True
                         break
                 if has_text:

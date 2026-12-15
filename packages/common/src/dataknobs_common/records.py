@@ -577,13 +577,13 @@ class Record:
         if flatten:
             # Simple dict with just values (default behavior for ergonomics)
             result = {}
-            for name, field in self.fields.items():
+            for name, record_field in self.fields.items():
                 # Handle VectorField specially to ensure JSON serialization
-                if hasattr(field, "to_list") and callable(field.to_list):
+                if hasattr(record_field, "to_list") and callable(record_field.to_list):
                     # VectorField has a to_list() method for serialization
-                    result[name] = field.to_list()
+                    result[name] = record_field.to_list()
                 else:
-                    result[name] = field.value
+                    result[name] = record_field.value
             if self.id:
                 result["_id"] = self.id
             if include_metadata and self.metadata:
