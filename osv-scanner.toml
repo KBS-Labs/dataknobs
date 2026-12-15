@@ -40,3 +40,30 @@ reason = "chromadb server missing cross-tenant authorization; no fix through 1.5
 id = "GHSA-xph7-9rjv-w5fr"  # PYSEC-2026-3815 / CVE-2026-45831
 ignoreUntil = 2027-01-25
 reason = "chromadb SimpleRBACAuthorizationProvider ignores permission scope; no fix through 1.5.9; server mode is unreachable here — see packages/data/pyproject.toml"
+
+# orjson: four advisories covering 3.13.0, the latest release, with no fix.
+# chromadb is the only dependency that requires it, and calls it only from its
+# HTTP client and server modules. ChromaVectorStore pins chromadb's in-process
+# API, so the environment cannot select the HTTP client either
+# (packages/data/tests/vector/stores/test_chroma_stays_in_process.py). Triage:
+# packages/data/pyproject.toml, the chromadb entry.
+
+[[IgnoredVulns]]
+id = "GHSA-8w9h-qcf8-jg86"  # PYSEC-2026-4403 / CVE-2026-111182
+ignoreUntil = 2027-01-25
+reason = "orjson.loads() key-cache hash collision substitutes one object key for another; no fix through 3.13.0; chromadb's HTTP code is unreachable here — see packages/data/pyproject.toml"
+
+[[IgnoredVulns]]
+id = "GHSA-gxwc-9pfr-x84p"  # PYSEC-2026-4404 / CVE-2026-111186
+ignoreUntil = 2027-01-25
+reason = "orjson.dumps() heap overflow on strings followed by numbers; no fix through 3.13.0; chromadb's HTTP code is unreachable here — see packages/data/pyproject.toml"
+
+[[IgnoredVulns]]
+id = "GHSA-xx49-6mph-j9xm"  # PYSEC-2026-4405 / CVE-2026-111189
+ignoreUntil = 2027-01-25
+reason = "orjson.loads() use-after-free on a released memoryview; no fix through 3.13.0; chromadb's HTTP code is unreachable here — see packages/data/pyproject.toml"
+
+[[IgnoredVulns]]
+id = "GHSA-x24x-6cph-g679"  # PYSEC-2026-4406 / CVE-2026-120506
+ignoreUntil = 2027-01-25
+reason = "orjson.dumps() heap overflow closing nested arrays; no fix through 3.13.0; chromadb's HTTP code is unreachable here — see packages/data/pyproject.toml"

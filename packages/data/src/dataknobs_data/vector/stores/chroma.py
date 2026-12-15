@@ -405,18 +405,28 @@ class ChromaVectorStore(VectorStore[ChromaVectorStoreConfig]):
         # thread too: pydantic-settings reads ``.env`` files on
         # construction (a blocking ``os.stat``), so evaluating it as an
         # argument on the loop would defeat the offload.
+        #
+        # ``chroma_api_impl`` is stated because ``Settings`` otherwise takes
+        # it from ``CHROMA_API_IMPL`` or ``.env``, and neither client
+        # constructor overrides it: the variable alone turned this store
+        # into an HTTP client that ignored ``persist_path``. The accepted
+        # advisories in the root ``osv-scanner.toml`` also rest on this
+        # store never reaching chromadb's HTTP code.
+        def _make_settings() -> Settings:
+            return Settings(
+                anonymized_telemetry=False,
+                chroma_api_impl="chromadb.api.rust.RustBindingsAPI",
+            )
+
         if self.persist_path:
             persist_path = self.persist_path
 
             def _make_client() -> Any:
-                return chromadb.PersistentClient(
-                    path=persist_path,
-                    settings=Settings(anonymized_telemetry=False),
-                )
+                return chromadb.PersistentClient(path=persist_path, settings=_make_settings())
         else:
 
             def _make_client() -> Any:
-                return chromadb.Client(settings=Settings(anonymized_telemetry=False))
+                return chromadb.Client(settings=_make_settings())
 
         self.client = await asyncio.to_thread(_make_client)
 

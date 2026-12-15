@@ -1929,6 +1929,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ChromaVectorStore` stays in process when the environment configures a
+  Chroma server.** chromadb reads `CHROMA_API_IMPL` from the environment and
+  from `.env`, so setting it to chromadb's HTTP client made the store connect to
+  a server and ignore `persist_path`. The store now always uses chromadb's
+  in-process API. A deployment that relied on the variable to reach a Chroma
+  server now gets a local store instead; this store has no server mode.
+
 - **`MigrationProgress.duration` and `StreamResult.duration` are measured on a
   monotonic clock.** Each was the difference of two readings of the system
   clock, so an adjustment between them made it short, long or negative.
@@ -2989,6 +2996,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nowhere in this workspace. The `>=1.0.0` floor and its inline rationale are
   unchanged. Once the expiry passes, the audit reports the advisories again
   for re-triage.
+
+- **Four `orjson` advisories are accepted rather than fixed,** in the root
+  `osv-scanner.toml`, with an expiry of 2027-01-25: GHSA-8w9h-qcf8-jg86 /
+  CVE-2026-111182 (`loads()` can substitute one object key for another),
+  GHSA-gxwc-9pfr-x84p / CVE-2026-111186 and GHSA-x24x-6cph-g679 /
+  CVE-2026-120506 (`dumps()` heap overflows) and GHSA-xx49-6mph-j9xm /
+  CVE-2026-111189 (`loads()` use-after-free on a released `memoryview`). All
+  four affect 3.13.0, the latest release, so no floor bump can clear them.
+
+  `orjson` arrives through `chromadb`, in the `chroma`, `vector` and `all`
+  extras. `chromadb` calls it only from its HTTP client and server code, which
+  `ChromaVectorStore` does not reach. **If your own code calls `orjson`, or
+  enables it in another library, these extras install an affected version** and
+  this acceptance does not cover you.
 
 ## v0.11.0 - 2026-09-02
 
