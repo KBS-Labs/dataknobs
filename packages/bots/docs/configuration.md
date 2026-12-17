@@ -3443,14 +3443,29 @@ The `reasoning` field accepts any registered strategy name. Built-in options:
 |-------|----------|
 | `single` (default) | Direct `manager.complete()` call — fast, one LLM round-trip |
 | `react` | ReAct reason-act loop with tool calls |
-| `grounded` | Deterministic multi-source KB retrieval + synthesis |
-| `hybrid` | Grounded retrieval + ReAct tool loop |
+| `grounded` | Deterministic multi-source KB retrieval + synthesis, built on the stage prompt |
+| `hybrid` | Grounded retrieval + ReAct tool loop, built on the stage prompt |
 | `simple` | Routes through `SimpleReasoning.generate()` (functionally equivalent to `single`) |
 | *custom name* | Any strategy registered via `register_strategy()` |
 
 The optional `reasoning_config` dict is forwarded to the strategy's `from_config()`.
 This lets you pass strategy-specific parameters (e.g. grounded retrieval settings,
 custom strategy options) at the stage level.
+
+**What a stage's strategy is given.** Every stage reply is made with the stage
+prompt (the bot's system prompt with the stage's context appended), the turn's
+settings (`temperature`, `max_tokens`, `llm_config_overrides` and keywords passed
+to `chat()` / `stream_chat()`), and the bot's LLM. A strategy receives the stage
+prompt as `system_prompt_override`. `grounded` and `hybrid` build what they
+retrieve onto it, so the stage's goal and the retrieved context reach the model
+together; the bot's LLM is what `intent: {mode: extract}` asks for search
+queries. The wizard's per-reply runtime objects (its prompt refresher, the
+`extra_context` its tools run with, and its artifact registry, review executor
+and context builder) reach the strategy as components. A ReAct loop, including
+the one inside `hybrid`, re-renders the stage prompt between iterations from
+them, and lifecycle tools such as `complete_wizard` reach the wizard through
+them. See [Custom Strategies](custom-strategies.md#used-as-a-wizard-stage) for
+what a strategy of your own reads.
 
 **ReAct Behavior:**
 

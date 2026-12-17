@@ -47,16 +47,18 @@ class SummarizeReasoning(ReasoningStrategy):
         manager: Any,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        system_prompt_override: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        # Inject a summarization instruction into the system prompt
-        messages = manager.get_messages()
+        # Add a summarization instruction to the prompt this reply is built on
+        base = self._base_system_prompt(manager, system_prompt_override)
         instruction = (
             f"Summarize the conversation so far in at most "
             f"{self.max_summary_tokens} tokens."
         )
         return await manager.complete(
-            system_prompt_override=instruction,
+            system_prompt_override=f"{base}\n\n{instruction}",
             tools=tools,
             **kwargs,
         )
@@ -67,6 +69,7 @@ The only required method is `generate()`. It receives:
 - **`manager`** — a `ReasoningManagerProtocol` (conversation history, `add_message()`, `complete()`, `stream_complete()`)
 - **`llm`** — the bot's main LLM provider instance
 - **`tools`** — list of registered tools (may be `None`)
+- **`system_prompt_override`** — the system prompt this reply is built on, when the caller has one (a wizard stage passes its stage prompt), otherwise `None`. A strategy that forwards `**kwargs` to the manager can leave it in `**kwargs`; one that builds its own prompt names it and builds on `self._base_system_prompt(manager, system_prompt_override)`, which falls back to the conversation's system prompt. See [Used as a Wizard Stage](#used-as-a-wizard-stage).
 - **`**kwargs`** — generation parameters (`temperature`, `max_tokens`, etc.)
 
 **Tool execution:** Pass `tools=tools` to `manager.complete()` so the
@@ -469,6 +472,48 @@ class MyStreamingPhasedStrategy(ReasoningStrategy):
 ```
 
 `WizardReasoning` implements `StreamingPhasedProtocol`.
+
+## Used as a Wizard Stage
+
+A wizard stage can name any registered strategy in its `reasoning:` key
+(see [Configuration](configuration.md)). The wizard creates the strategy afresh
+for every stage reply, through `from_config`, and calls `generate()` /
+`stream_generate()` with:
+
+- **`system_prompt_override`** — the stage prompt: the bot's system prompt
+  with the stage's context appended. It carries the stage's goal. Forward it,
+  or build on it through `_base_system_prompt()`; a strategy that replaces it
+  replies without the stage's goal. `grounded` and `hybrid` build what they
+  retrieve onto it.
+- **`tools`** — the stage's tools, filtered by its `tools:` list.
+- **`metadata`** — the wizard snapshot persisted on the reply's node.
+- **the turn's settings** — `temperature`, `max_tokens`,
+  `llm_config_overrides` and any keywords passed to `chat()` / `stream_chat()`.
+- **`llm`** — the bot's LLM provider.
+
+The wizard's per-reply runtime objects arrive as keyword arguments to
+`from_config`, named in `STAGE_RUNTIME_COMPONENTS`
+(`dataknobs_bots.reasoning.base`):
+
+| Component | What it is |
+|---|---|
+| `prompt_refresher` | Returns the stage prompt rendered from the current wizard state — for a strategy that calls the model more than once and wants a tool's effect on wizard data to show |
+| `extra_context` | What the wizard's tools are run with: `banks`, `artifact`, `catalog`, and the `_completion_signal` / `_restart_signal` dicts `complete_wizard` and `restart_wizard` write into. A strategy that runs tools itself passes it to them, or those tools cannot reach the wizard |
+| `artifact_registry` | The wizard's artifact registry, if it has one |
+| `review_executor` | The wizard's review executor, if it has one |
+| `context_builder` | The wizard's context builder, if it has one |
+
+An absent object is not passed. The parent wizard's own shareable
+collaborators (`knowledge_base`, `prompt_resolver`, ...) arrive the same way,
+and a wizard never forwards one of its own under a runtime-object name
+(`WizardReasoning.INTERNAL_COMPONENTS` includes them).
+
+A strategy built on `StructuredConfigConsumer` (`dataknobs_common.structured_config`)
+receives them as `self.components`, which is how `ReActReasoning` reads them;
+`HybridReasoning` passes them on to its ReAct child. A strategy with its own
+`from_config` receives them in its `**kwargs`. Either way `from_config` must
+accept keywords it does not use — a `from_config` without `**kwargs` fails
+when the wizard creates it, with a hint naming the keys it was given.
 
 ## Registry API
 
