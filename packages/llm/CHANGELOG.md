@@ -25,6 +25,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OpenAI keeps `system_fingerprint`** in `metadata`, buffered and streamed,
   when the server sends one.
 
+- **`get_model_build(model=None)`: which build of a model a provider serves.**
+  A `ModelBuild` (`digest`, `family`, `parameter_size`, `quantization`,
+  `format`, `size_bytes`, each `None` when unknown), read from the new `build`
+  facet of `ModelProfile`. Ollama reports it from `/api/tags`; OpenAI,
+  Anthropic, Bedrock and HuggingFace answer `None`, since none reports a build
+  outside a response. `model_profile_overrides` may pin one for any provider,
+  and a pinned build outranks the one the server reports. The build is
+  resolved by exact model id only (`EXACT_MATCH_FACETS`), never from a sibling
+  tag or a family alias: a request for a tag that is not installed has no
+  build. Each built-in source takes a `canonical_id=` argument saying which
+  ids are the same model. `ModelBuild` is exported from `dataknobs_llm` and
+  `dataknobs_llm.llm`.
+
+- **`refresh_model_metadata()` on every provider**: re-reads its live
+  model-metadata sources now, ignoring the TTL, and never raises. Ollama polls
+  `/api/tags` and `/api/show`, Anthropic its Models API
+  (`refresh_model_limits()` remains, under its earlier name), and Bedrock its
+  account catalog when `options["model_availability_live"]` is set. A provider
+  with no live source does nothing. Read a build as
+  `await provider.refresh_model_metadata()` followed by
+  `provider.get_model_build()`.
+
 - **`LLMProvider.option_keys` and `option_key_readers()`: which provider
   reads which `options` key.** Each provider declares the `LLMConfig.options`
   keys it reads; `option_key_readers()` (`dataknobs_llm.llm.providers`) maps
@@ -169,6 +191,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirms.
 
 ### Fixed
+
+- **A wrapping provider answers what the provider it wraps answers.**
+  `CachingEmbedProvider` and `CapturingProvider` forwarded `get_capabilities`
+  but answered `get_constraints` and `get_pricing` from the base class (no
+  ceiling, no window, no rejected params, no pricing), so a caller holding the
+  wrapper read none of what the wrapped provider knew, and `estimate_cost`
+  returned `None`. The synchronous adapter had neither method. All four profile
+  accessors and `refresh_model_metadata()` now forward on all three;
+  `profile_detection.PROFILE_ACCESSORS` lists them.
+
+- **A bare Ollama name binds to its `:latest` tag.** With `gemma3:1b` and
+  `gemma3:latest` both installed, `gemma3` bound to whichever the server
+  listed first, which may be a different model from the one `ollama run
+  gemma3` serves. It now binds to `gemma3:latest` when that is installed, and
+  `initialize()` rewrites `config.model` to it; otherwise to another installed
+  tag, as before. A registry path carrying a port
+  (`registry.local:5000/team/model`) is no longer read as a tag.
 
 - **A stream's final chunk reports what the same call returns buffered.**
   Before, each provider built its final chunk field by field, and most dropped

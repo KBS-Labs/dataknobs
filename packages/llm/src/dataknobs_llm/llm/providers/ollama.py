@@ -120,6 +120,7 @@ from ..model_profile import (
     ConfigOverrideSource,
     LayeredModelProfileResolver,
     LiveApiSource,
+    ModelBuild,
     ModelProfile,
     is_embedding_model_name,
 )
@@ -142,24 +143,56 @@ logger = logging.getLogger(__name__)
 _AIOHTTP_DRAIN_SECS = 0.25
 
 
+def _split_tag(model: str) -> tuple[str, str | None]:
+    """Split an Ollama model name into its base and its tag (``None`` if untagged).
+
+    The tag follows the last ``:`` *after the last* ``/``, so a registry path
+    that carries a port (``registry.local:5000/team/model``) is not read as a
+    tag, while ``hf.co/org/repo:Q4_K_M`` keeps ``Q4_K_M``.
+    """
+    head, slash, last = model.rpartition("/")
+    name, colon, tag = last.partition(":")
+    if not colon:
+        return model, None
+    return f"{head}{slash}{name}", tag
+
+
+def ollama_canonical_id(model: str) -> str:
+    """The one spelling of an Ollama model id: lowercased, and tagged.
+
+    Ollama serves a bare name as its ``:latest`` tag, so ``gemma3`` and
+    ``gemma3:latest`` name one artifact. Used where a model must be named
+    exactly (the ``build`` facet), never by the family matcher.
+    """
+    base, tag = _split_tag(model.lower())
+    return f"{base}:{tag if tag is not None else 'latest'}"
+
+
 def _find_matching_models(configured_model: str, available_models: list[str]) -> list[str]:
     """Find available models that match the configured model name.
 
     Matches the exact model name or the base name with any tag suffix.
     For example, ``"llama2"`` matches ``"llama2:latest"`` but NOT
-    ``"llama2-uncensored:latest"``.
+    ``"llama2-uncensored:latest"``. A bare name lists its ``:latest`` tag first
+    when that is installed, because that is the model Ollama itself serves for
+    the bare name; the other tags follow in the order the server lists them.
 
     Args:
         configured_model: The model name from configuration (e.g., ``"llama2"``).
         available_models: List of model names from the Ollama API.
 
     Returns:
-        List of matching model names (may be empty).
+        List of matching model names (may be empty), best first.
     """
     if configured_model in available_models:
         return [configured_model]
-    base_model = configured_model.split(":", maxsplit=1)[0]
-    return [m for m in available_models if m == base_model or m.startswith(base_model + ":")]
+    base_model, tag = _split_tag(configured_model)
+    matches = [m for m in available_models if m == base_model or m.startswith(base_model + ":")]
+    latest = f"{base_model}:latest"
+    if tag is None and latest in matches:
+        matches.remove(latest)
+        matches.insert(0, latest)
+    return matches
 
 
 def ollama_match_key(model_lower: str, keys: Iterable[str]) -> str | None:
@@ -363,6 +396,7 @@ def _ollama_live_extractor(entry: dict[str, Any]) -> ModelProfile:
       empty or all-unrecognized array), so the heuristic fallback supplies the
       set per facet rather than an authoritative-empty set shadowing it away.
     - ``context_window`` — the server-reported input window, or ``None``.
+    - ``build`` — the artifact ``/api/tags`` lists (:func:`_ollama_build`).
     """
     reported = entry.get("capabilities")
     capabilities: frozenset[ModelCapability] | None = None
@@ -380,6 +414,34 @@ def _ollama_live_extractor(entry: dict[str, Any]) -> ModelProfile:
         capabilities=capabilities,
         context_window=entry.get("context_length"),
         available=True,
+        build=entry.get("build"),
+    )
+
+
+def _ollama_build(tag: dict[str, Any]) -> ModelBuild:
+    """Read one ``/api/tags`` entry's build: its digest, size and ``details``.
+
+    ``details.parent_model`` is left out on purpose: for a model created from
+    a local file it is that file's path on the serving machine, which is not
+    the caller's to record. A field of the wrong type reads as unknown.
+    """
+    details = tag.get("details")
+    if not isinstance(details, dict):
+        details = {}
+
+    def text(value: Any) -> str | None:
+        return value if isinstance(value, str) else None
+
+    size = tag.get("size")
+    return ModelBuild(
+        digest=text(tag.get("digest")),
+        family=text(details.get("family")),
+        parameter_size=text(details.get("parameter_size")),
+        quantization=text(details.get("quantization_level")),
+        format=text(details.get("format")),
+        size_bytes=(
+            int(size) if isinstance(size, (int, float)) and not isinstance(size, bool) else None
+        ),
     )
 
 
@@ -972,6 +1034,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             enabled=_coerce_bool(llm_config.options.get("model_metadata_live"), default=True),
             model_id=_ollama_entry_model_id,
             match=ollama_match_key,
+            canonical_id=ollama_canonical_id,
         )
 
     def _build_options(self, config: LLMConfig | None = None) -> Dict[str, Any]:
@@ -1085,9 +1148,12 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         the installed set, then ``POST /api/show`` per model to read the
         server's authoritative ``capabilities`` array and
         ``model_info.<arch>.context_length``. Returns one plain dict
-        ``{name, capabilities, context_length}`` per installed model (the
-        extractor's input). The source drives this out-of-band (TTL-gated,
-        per-loop-locked, ``refresh_timeout``-bounded), so the N+1 shape (one
+        ``{name, capabilities, context_length, build}`` per installed model (the
+        extractor's input); ``build`` is read from the ``/api/tags`` entry
+        itself (:func:`_ollama_build`), so it costs no request.
+
+        The source drives this out-of-band (TTL-gated, per-loop-locked,
+        ``refresh_timeout``-bounded), so the N+1 shape (one
         tags call + N show calls, N = installed-model count) is off the request
         path. The N ``/api/show`` probes run **concurrently** (bounded by
         :data:`_MODEL_SHOW_CONCURRENCY`) rather than sequentially, so a box with
@@ -1100,8 +1166,12 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             if response.status != 200:
                 return []
             data = await response.json()
-        names = [name for model in data.get("models", []) if (name := model.get("name"))]
-        if not names:
+        listed = {
+            name: model
+            for model in data.get("models", [])
+            if isinstance(model, dict) and (name := model.get("name"))
+        }
+        if not listed:
             return []
         sem = asyncio.Semaphore(_MODEL_SHOW_CONCURRENCY)
 
@@ -1110,6 +1180,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 "name": name,
                 "capabilities": None,
                 "context_length": None,
+                "build": _ollama_build(listed[name]),
             }
             async with sem:
                 try:
@@ -1126,7 +1197,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                     logger.debug("Ollama /api/show failed for %s: %s", name, exc)
             return entry
 
-        entries: list[dict[str, Any]] = await asyncio.gather(*(_enrich(name) for name in names))
+        entries: list[dict[str, Any]] = await asyncio.gather(*(_enrich(name) for name in listed))
         return entries
 
     def _profile_resolver(self, config: LLMConfig) -> LayeredModelProfileResolver:
@@ -1143,7 +1214,10 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         """
         return LayeredModelProfileResolver(
             [
-                ConfigOverrideSource(getattr(config, "model_profile_overrides", None)),
+                ConfigOverrideSource(
+                    getattr(config, "model_profile_overrides", None),
+                    canonical_id=ollama_canonical_id,
+                ),
                 self._live_source,
                 _OLLAMA_HEURISTIC_SOURCE,
             ]

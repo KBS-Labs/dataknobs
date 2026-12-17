@@ -54,8 +54,10 @@ from .llm.base import (
     LLMResponse,
     LLMStreamResponse,
     ModelCapability,
+    ModelConstraints,
     ToolCall,
 )
+from .llm.model_profile import ModelBuild, ModelPricing
 from .extraction.schema_extractor import SimpleExtractionResult
 from .llm.providers.echo import ErrorResponse
 
@@ -965,6 +967,29 @@ class CapturingProvider(AsyncLLMProvider):
     def supports_response_schema(self) -> bool:
         """The wrapped provider's, so capturing does not change what is honoured."""
         return self._delegate.supports_response_schema()
+
+    # -- Profile accessors: every one answers what the delegate answers ---------
+    #
+    # ``profile_detection.PROFILE_ACCESSORS`` lists them, and the wrappers'
+    # guard test checks each against the wrapped provider. Answering from
+    # this class instead would return the base defaults for a model the
+    # wrapped provider knows.
+
+    def get_constraints(self, config: LLMConfig | None = None) -> ModelConstraints:
+        """The wrapped provider's, which sends every request this serves."""
+        return self._delegate.get_constraints(config)
+
+    def get_pricing(self, model: str | None = None) -> ModelPricing | None:
+        """The wrapped provider's, which bills every request this serves."""
+        return self._delegate.get_pricing(model)
+
+    def get_model_build(self, model: str | None = None) -> ModelBuild | None:
+        """The wrapped provider's, which serves every request this does."""
+        return self._delegate.get_model_build(model)
+
+    async def refresh_model_metadata(self) -> None:
+        """Refresh the wrapped provider's model metadata, which the accessors read."""
+        await self._delegate.refresh_model_metadata()
 
 
 # =============================================================================

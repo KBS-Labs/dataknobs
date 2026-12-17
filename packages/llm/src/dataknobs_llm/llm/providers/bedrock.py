@@ -1033,6 +1033,21 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
             return bool(self._availability_source.resolve(canonical).available)
         return bool(self._profile_resolver(self.config).resolve(canonical).available)
 
+    async def refresh_model_metadata(self) -> None:
+        """Re-read the account's ``ListFoundationModels`` catalog now, ignoring its TTL.
+
+        Only when ``options["model_availability_live"]`` is set: otherwise
+        Bedrock's model metadata is the bundled resource, which has nothing to
+        refresh, and this does nothing (no control-plane call, so an
+        inference-only IAM role is never asked for a permission it lacks).
+        Best-effort and never raises.
+        """
+        if self._availability_source is None:
+            return
+        if not self._is_initialized:
+            await self.initialize()
+        await self._availability_source.force_refresh()
+
     def _profile_lookup_key(self, config: LLMConfig) -> str:
         """Resolve profiles under the canonical, region-stripped model id.
 

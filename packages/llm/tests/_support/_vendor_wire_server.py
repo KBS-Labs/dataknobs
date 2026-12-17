@@ -10,7 +10,12 @@ Answers are small, but each carries every field the vendor reports that a
 provider reads (usage, ``system_fingerprint``, Ollama's durations), in both its
 buffered and its streamed shape, so a streamed answer can be compared with the
 buffered one field by field. Bedrock's ``converse_stream`` is served in AWS's
-binary event-stream encoding (:func:`_aws_event_stream`).
+binary event-stream encoding (:func:`_aws_event`).
+
+The model listings a provider reads its metadata from are served too: Ollama's
+``/api/tags`` and ``/api/show``, and a Models API's ``.../models``, each empty
+until a test fills :attr:`VendorWireServer.ollama_tags` or
+:attr:`VendorWireServer.listed_models`.
 """
 
 from __future__ import annotations
@@ -48,6 +53,12 @@ class VendorWireServer:
     #: An OpenAI stream that ends with no chunk carrying ``finish_reason``,
     #: as a server that drops the end of an answer sends it.
     openai_stream_unfinished: bool = False
+    #: What Ollama's ``GET /api/tags`` lists, entry by entry as the server
+    #: sends them (``name``, ``digest``, ``size``, ``details``). Mutable, so
+    #: a test can re-pull a model between two reads.
+    ollama_tags: list[dict[str, Any]] = field(default_factory=list)
+    #: What a Models API (``GET .../models``) lists, one object per model.
+    listed_models: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def base_url(self) -> str:
@@ -273,7 +284,7 @@ async def start_vendor_wire_server() -> VendorWireServer:
     async def handle(request: web.Request) -> web.StreamResponse:
         path = request.path
         if path == "/api/tags":
-            return web.json_response({"models": []})
+            return web.json_response({"models": holder[0].ollama_tags})
         body = await request.json() if request.can_read_body else {}
         holder[0].requests.append(RecordedRequest(path, body))
         if holder[0].refusals:
@@ -291,6 +302,15 @@ async def start_vendor_wire_server() -> VendorWireServer:
             answer = _bedrock(body)
         elif path.endswith("/converse-stream"):
             answer = _bedrock_stream(body)
+        elif path == "/api/show":
+            answer = {"capabilities": ["completion"], "model_info": {"llama.context_length": 4096}}
+        elif path.endswith("/models"):
+            answer = {
+                "data": holder[0].listed_models,
+                "has_more": False,
+                "first_id": None,
+                "last_id": None,
+            }
         elif path.startswith("/hf/"):
             answer = [{"generated_text": "ok"}]
         else:

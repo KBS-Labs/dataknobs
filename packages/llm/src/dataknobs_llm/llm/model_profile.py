@@ -54,7 +54,7 @@ import re
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Any, Protocol, runtime_checkable
 
 from dataknobs_common.registry import PluginRegistry
@@ -96,6 +96,39 @@ class ModelPricing(StructuredConfig):
 
 
 @dataclass(frozen=True)
+class ModelBuild(StructuredConfig):
+    """Which build of a model is served: the artifact behind the name.
+
+    A model's name is not its identity. The same name is re-pulled,
+    re-quantized and re-tagged, and a caller recording what answered (an
+    evaluation, an audit log, vectors stored beside the model that made them)
+    needs the artifact. Every field is ``None`` when the source does not report
+    it. ``StructuredConfig`` gives ``from_dict`` / ``to_dict``.
+
+    Ollama reports every field in ``/api/tags``. A hosted vendor reports none
+    of them outside a response, where the answered ``model`` is the snapshot
+    id; a configuration may still pin one (``model_profile_overrides``).
+
+    Attributes:
+        digest: The content digest of the served artifact (Ollama's
+            ``sha256``), the field that changes on a re-pull.
+        family: The architecture family the server reports (``"llama"``).
+        parameter_size: The parameter count as reported (``"8.2B"``), a
+            string because servers round it differently.
+        quantization: The quantization level (``"Q4_K_M"``, ``"F16"``).
+        format: The file format (``"gguf"``).
+        size_bytes: The artifact's size on disk, in bytes.
+    """
+
+    digest: str | None = None
+    family: str | None = None
+    parameter_size: str | None = None
+    quantization: str | None = None
+    format: str | None = None
+    size_bytes: int | None = None
+
+
+@dataclass(frozen=True)
 class ModelProfile(StructuredConfig):
     """Every model-keyed facet in one home. ``None`` per facet means "unknown".
 
@@ -126,6 +159,9 @@ class ModelProfile(StructuredConfig):
         available: Whether the model is available to this account/endpoint
             (``validate_model`` result), or ``None`` when unknown.
         aliases: Additional ids that resolve to this same profile, or ``None``.
+        build: Which build of the model is served, or ``None``. Resolved by
+            exact id only (:data:`EXACT_MATCH_FACETS`): a build is a claim about
+            one artifact, and a sibling tag's build would be a false one.
     """
 
     context_window: int | None = None
@@ -136,6 +172,7 @@ class ModelProfile(StructuredConfig):
     pricing: ModelPricing | None = None
     available: bool | None = None
     aliases: tuple[str, ...] | None = None
+    build: ModelBuild | None = None
 
 
 #: A *partial* profile is just a :class:`ModelProfile` a single source produces
@@ -148,6 +185,42 @@ PartialModelProfile = ModelProfile
 #: Field names of :class:`ModelProfile`, computed once (the facet list the merge
 #: and loose-dict parser iterate). Kept in sync with the record automatically.
 _PROFILE_FACETS: tuple[str, ...] = tuple(f.name for f in fields(ModelProfile))
+
+#: Facets a source resolves by **exact** model id, never through its family
+#: matcher. Every other facet may be inferred from a sibling (a missing
+#: ``llama3.1:405b`` takes ``llama3.1:8b``'s capabilities, a bare alias takes a
+#: dated snapshot's window): a guess that is usually right and harmless when
+#: wrong. A build is provenance, and a sibling's build is a false statement of
+#: which artifact answered. "Exact" is after the source's ``canonical_id``,
+#: which puts a vendor's equivalent spellings into one form (Ollama's
+#: ``gemma3`` and ``gemma3:latest``).
+EXACT_MATCH_FACETS: frozenset[str] = frozenset({"build"})
+
+
+def _exact_key(model: str, keys: Iterable[str], canonical_id: Callable[[str], str]) -> str | None:
+    """The key in *keys* that names *model* exactly, after canonicalising both."""
+    wanted = canonical_id(model)
+    for key in keys:
+        if canonical_id(key) == wanted:
+            return key
+    return None
+
+
+def _with_exact_facets(
+    matched: ModelProfile,
+    exact: ModelProfile | None,
+) -> ModelProfile:
+    """*matched*'s facets, with every exact-match facet taken from *exact* instead.
+
+    *matched* is the profile the family matcher chose; *exact* is the one keyed
+    by the model's own id, or ``None`` when no entry has it. An exact-match
+    facet a sibling carries is dropped rather than passed off as this model's.
+    """
+    return replace(
+        matched,
+        **{facet: getattr(exact, facet) if exact else None for facet in EXACT_MATCH_FACETS},
+    )
+
 
 #: Canonical capability ordering for reconstructing an ordered capability *list*
 #: from a resolved ``frozenset`` facet, so a provider whose ``get_capabilities``
@@ -229,6 +302,10 @@ def profile_from_loose(data: Mapping[str, Any]) -> ModelProfile:
     - ``param_remaps`` — a ``{from: to}`` string mapping.
     - ``pricing`` — a nested mapping → :class:`ModelPricing` (via its
       ``from_dict``); an existing ``ModelPricing`` passes through.
+    - ``build`` — a nested mapping → :class:`ModelBuild` (via its
+      ``from_dict``); an existing ``ModelBuild`` passes through. A pinned build
+      is a declaration, and it outranks a live one (see
+      :class:`ConfigOverrideSource`).
     - ``context_window`` / ``max_output_tokens`` — ``int`` (``None``-tolerant).
     - ``available`` — ``bool``.
     """
@@ -261,6 +338,12 @@ def profile_from_loose(data: Mapping[str, Any]) -> ModelProfile:
     if pricing is not None:
         parsed["pricing"] = (
             pricing if isinstance(pricing, ModelPricing) else ModelPricing.from_dict(dict(pricing))
+        )
+
+    build = data.get("build")
+    if build is not None:
+        parsed["build"] = (
+            build if isinstance(build, ModelBuild) else ModelBuild.from_dict(dict(build))
         )
 
     for facet in ("context_window", "max_output_tokens"):
@@ -441,6 +524,13 @@ class ConfigOverrideSource:
     base id is a substring of the variant id). A general consumer-extensibility
     seam, not an in-substrate special case. The **flat single-model branch does
     no key matching**, so it is unaffected by ``match=``.
+
+    In a per-model map, an exact-match facet (:data:`EXACT_MATCH_FACETS`, the
+    ``build``) is read only from the entry naming the model itself, compared
+    after ``canonical_id`` (default ``str.lower``; Ollama passes one that reads
+    a bare name as its ``:latest`` tag). A pinned build outranks a live one,
+    as every override does: it is the configuration's declaration of which
+    artifact is served.
     """
 
     name = "config_override"
@@ -450,9 +540,11 @@ class ConfigOverrideSource:
         overrides: Mapping[str, Any] | None,
         *,
         match: Callable[[str, Iterable[str]], str | None] = match_family_key,
+        canonical_id: Callable[[str], str] = str.lower,
     ) -> None:
         self._overrides = overrides or {}
         self._match = match
+        self._canonical_id = canonical_id
 
     def resolve(self, model: str) -> ModelProfile:
         if not self._overrides:
@@ -462,14 +554,17 @@ class ConfigOverrideSource:
         # flat override; otherwise treat top-level keys as model ids.
         if any(k in _PROFILE_FACETS for k in self._overrides):
             return profile_from_loose(self._overrides)
-        key = self._match(model.lower(), [str(k).lower() for k in self._overrides])
-        if key is None:
-            return ModelProfile()
-        # Recover the original-cased key whose lowercase matched.
+        # Lowercased key -> the first original-cased key spelling it.
+        originals: dict[str, Any] = {}
         for original in self._overrides:
-            if str(original).lower() == key:
-                return profile_from_loose(self._overrides[original])
-        return ModelProfile()
+            originals.setdefault(str(original).lower(), original)
+        key = self._match(model.lower(), list(originals))
+        exact = _exact_key(model, originals, self._canonical_id)
+        if key is None and exact is None:
+            return ModelProfile()
+        matched = profile_from_loose(self._overrides[originals[key]]) if key else ModelProfile()
+        exact_profile = profile_from_loose(self._overrides[originals[exact]]) if exact else None
+        return _with_exact_facets(matched, exact_profile)
 
 
 class BundledResourceSource:
@@ -486,6 +581,10 @@ class BundledResourceSource:
     A malformed / missing resource degrades to an empty map (logged) so a data
     issue never breaks import; a packaging regression is caught by a resource
     test instead.
+
+    An exact-match facet (:data:`EXACT_MATCH_FACETS`) is read only from the
+    entry naming the model itself, after ``canonical_id``, as in
+    :class:`ConfigOverrideSource`.
     """
 
     def __init__(
@@ -493,9 +592,11 @@ class BundledResourceSource:
         profiles: Mapping[str, ModelProfile],
         *,
         name: str = "bundled_resource",
+        canonical_id: Callable[[str], str] = str.lower,
     ) -> None:
         self.name = name
         self._profiles = {k.lower(): v for k, v in profiles.items()}
+        self._canonical_id = canonical_id
 
     @classmethod
     def from_resource(
@@ -535,9 +636,11 @@ class BundledResourceSource:
 
     def resolve(self, model: str) -> ModelProfile:
         key = match_family_key(model.lower(), self._profiles.keys())
-        if key is None:
+        exact = _exact_key(model, self._profiles, self._canonical_id)
+        if key is None and exact is None:
             return ModelProfile()
-        return self._profiles[key]
+        matched = self._profiles[key] if key else ModelProfile()
+        return _with_exact_facets(matched, self._profiles[exact] if exact else None)
 
 
 def _default_model_id(model_obj: Any) -> str | None:
@@ -635,6 +738,7 @@ class LiveApiSource:
         enabled: bool = True,
         model_id: Callable[[Any], str | None] = _default_model_id,
         match: Callable[[str, Iterable[str]], str | None] = match_family_key,
+        canonical_id: Callable[[str], str] = str.lower,
     ) -> None:
         """Build a live source.
 
@@ -663,6 +767,11 @@ class LiveApiSource:
                 ``nomic-embed-text-v2-moe:latest``) injects its own id-aware
                 matcher so the live cache does not false-resolve — a general
                 consumer-extensibility seam, not an in-substrate special case.
+            canonical_id: ``(model) -> canonical_id`` putting a vendor's
+                equivalent spellings of one model into one form, for the
+                facets resolved by exact id (:data:`EXACT_MATCH_FACETS`).
+                Default ``str.lower``. Ollama passes one that reads a bare
+                name as its ``:latest`` tag, as the server does.
         """
         self.name = name
         self._list_models = list_models
@@ -672,6 +781,7 @@ class LiveApiSource:
         self._enabled = enabled
         self._model_id = model_id
         self._match = match
+        self._canonical_id = canonical_id
         self._cache: dict[str, _LiveEntry] = {}
         self._last_fetch: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
         self._locks: weakref.WeakKeyDictionary[Any, asyncio.Lock] = weakref.WeakKeyDictionary()
@@ -689,13 +799,21 @@ class LiveApiSource:
         facet, so a model reporting only its input window contributes its input
         facet without fabricating an output value. A vendor-specific matcher
         (the ``match=`` constructor arg) governs the id-space rule per facet.
-        Pure cache read (no I/O).
+        An exact-match facet (:data:`EXACT_MATCH_FACETS`) is read only from the
+        entry naming *model* itself, after ``canonical_id``. Pure cache read
+        (no I/O).
         """
         if not self._cache:
             return ModelProfile()
         key = model.lower()
         merged: dict[str, Any] = {}
+        exact = _exact_key(model, self._cache, self._canonical_id)
+        if exact is not None:
+            for facet in EXACT_MATCH_FACETS:
+                merged[facet] = getattr(self._cache[exact].profile, facet)
         for facet in _PROFILE_FACETS:
+            if facet in EXACT_MATCH_FACETS:
+                continue
             known = {
                 cache_key: value
                 for cache_key, entry in self._cache.items()
@@ -850,6 +968,7 @@ class LayeredModelProfileResolver:
 
 __all__ = [
     "CAPABILITY_ORDER",
+    "EXACT_MATCH_FACETS",
     "EMBEDDING_NAME_SUBSTRINGS",
     "EMBEDDING_NAME_TOKENS",
     "RERANKER_NAME_TOKEN",
@@ -858,6 +977,7 @@ __all__ = [
     "ConfigOverrideSource",
     "LayeredModelProfileResolver",
     "LiveApiSource",
+    "ModelBuild",
     "ModelMetadataSource",
     "ModelPricing",
     "ModelProfile",

@@ -39,6 +39,7 @@ from .model_profile import (
     LayeredModelProfileResolver,
     LiveApiSource,
     ModelMetadataSource,
+    ModelBuild,
     ModelPricing,
     ModelProfile,
     PartialModelProfile,
@@ -98,6 +99,7 @@ __all__ = [
     "normalize_llm_config",
     # Model-metadata substrate
     "ModelProfile",
+    "ModelBuild",
     "ModelPricing",
     "PartialModelProfile",
     "ModelMetadataSource",

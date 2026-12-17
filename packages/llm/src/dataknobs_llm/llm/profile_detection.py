@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: Copyright 2022-2026 KBS Labs
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared model-metadata ``_detect_*`` trio for substrate-bound providers.
+"""Shared model-metadata ``_detect_*`` methods for substrate-bound providers.
 
 A provider bound to the model-metadata substrate
-(:mod:`dataknobs_llm.llm.model_profile`) ends its binding with the same three
+(:mod:`dataknobs_llm.llm.model_profile`) ends its binding with the same four
 "read a facet off the resolved :class:`~.model_profile.ModelProfile`" methods:
 :meth:`~.base.LLMProvider._detect_capabilities`,
-:meth:`~.base.LLMProvider._detect_constraints`, and
-:meth:`~.base.LLMProvider._detect_pricing`. :class:`ProfileDetectionMixin`
-implements that trio once, in terms of two per-provider hooks — the existing
+:meth:`~.base.LLMProvider._detect_constraints`,
+:meth:`~.base.LLMProvider._detect_pricing` and
+:meth:`~.base.LLMProvider._detect_model_build`. :class:`ProfileDetectionMixin`
+implements them once, in terms of two per-provider hooks — the existing
 :meth:`_profile_resolver` and the new :meth:`_profile_lookup_key` — so a bound
-provider inherits the trio instead of hand-copying it.
+provider inherits them instead of hand-copying it.
 
 This lives in a dedicated module rather than in :mod:`~.base` deliberately:
 :mod:`~.model_profile` imports from :mod:`~.base` (for ``ModelCapability`` /
@@ -30,21 +31,36 @@ from .base import LLMConfig, LLMProvider, ModelCapability, ModelConstraints
 from .model_profile import (
     CAPABILITY_ORDER,
     LayeredModelProfileResolver,
+    ModelBuild,
     ModelPricing,
     ModelProfile,
 )
 
-__all__ = ["ProfileDetectionMixin"]
+__all__ = ["PROFILE_ACCESSORS", "ProfileDetectionMixin"]
+
+#: The public accessors that answer from a provider's resolved model profile,
+#: each callable with no argument. A provider that wraps another (a cache, a
+#: recorder, the sync adapter) forwards every one of them, together with
+#: ``refresh_model_metadata``; answering from its own class would return the
+#: base defaults for a model the wrapped provider knows. The wrappers' guard
+#: test reads this list, so an accessor added here is checked on every wrapper.
+PROFILE_ACCESSORS: tuple[str, ...] = (
+    "get_capabilities",
+    "get_constraints",
+    "get_pricing",
+    "get_model_build",
+)
 
 
 class ProfileDetectionMixin(LLMProvider):
-    """Implements the model-metadata ``_detect_*`` trio for a bound provider.
+    """Implements the model-metadata ``_detect_*`` methods for a bound provider.
 
     A provider adopting the substrate lists this mixin **first** among its bases
     (``class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider)``) and
     supplies :meth:`_profile_resolver`; it then inherits
-    :meth:`_detect_capabilities`, :meth:`_detect_constraints`, and
-    :meth:`_detect_pricing` with no per-provider copy.
+    :meth:`_detect_capabilities`, :meth:`_detect_constraints`,
+    :meth:`_detect_pricing` and :meth:`_detect_model_build` with no
+    per-provider copy.
 
     Two extension points cover the only real per-provider variance:
 
@@ -119,6 +135,14 @@ class ProfileDetectionMixin(LLMProvider):
     def _detect_pricing(self, config: LLMConfig) -> ModelPricing | None:
         """Read the ``pricing`` facet off the resolved profile (else ``None``)."""
         return self._resolve_profile(config).pricing
+
+    def _detect_model_build(self, config: LLMConfig) -> ModelBuild | None:
+        """Read the ``build`` facet off the resolved profile (else ``None``).
+
+        Resolved by exact model id in every source, never through the family
+        matcher the other facets use (``model_profile.EXACT_MATCH_FACETS``).
+        """
+        return self._resolve_profile(config).build
 
     async def validate_model(self) -> bool:
         """Honor a consumer ``available`` pin, else run the live probe.

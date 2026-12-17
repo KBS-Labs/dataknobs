@@ -90,7 +90,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from .model_profile import ModelPricing
+    from .model_profile import ModelBuild, ModelPricing
 
 from dataknobs_common.clock import utc_now
 from dataknobs_common.exceptions import (
@@ -1994,6 +1994,55 @@ class LLMProvider(ABC):
         """
         return None
 
+    def get_model_build(self, model: str | None = None) -> "ModelBuild | None":
+        """Which build of the model this provider serves, or ``None`` if unknown.
+
+        The ``build`` facet of the resolved model profile: the digest, family,
+        parameter size, quantization, format and size the serving side reports
+        for the model's artifact. A caller recording what answered reads it
+        after a refresh, in two calls::
+
+            await provider.refresh_model_metadata()
+            build = provider.get_model_build()
+
+        The value is as fresh as the last refresh and no fresher: a model
+        re-pulled since then reports its old build until the next one.
+
+        Which providers report one:
+
+        - **Ollama** — from ``/api/tags``, for the installed model named
+          exactly (a bare name is its ``:latest`` tag). A tag that is not
+          installed has no build, though its other facets fall back to an
+          installed sibling's.
+        - **Hosted vendors** (OpenAI, Anthropic, Bedrock, HuggingFace) —
+          ``None``. None of them reports a build outside a response, where the
+          answered ``LLMResponse.model`` is the snapshot that served it.
+
+        A ``model_profile_overrides`` ``build`` entry pins one for any
+        provider, and outranks what a server reports: it is the
+        configuration's declaration of which artifact is served.
+
+        Args:
+            model: The model id to look up; defaults to the configured model.
+                A different id resolves through a config clone, as
+                :meth:`get_pricing` does.
+
+        Returns:
+            The resolved :class:`~dataknobs_llm.llm.model_profile.ModelBuild`,
+            or ``None`` when no source knows it (see :meth:`_detect_model_build`).
+        """
+        cfg = self.config if model is None else self.config.clone(model=model)
+        return self._detect_model_build(cfg)
+
+    def _detect_model_build(self, config: LLMConfig) -> "ModelBuild | None":
+        """Detect which build of *config*'s model is served (hook).
+
+        Default: ``None`` (the base provider reads no model metadata). A provider
+        bound to the model-metadata substrate reads the ``build`` facet off its
+        resolved profile.
+        """
+        return None
+
     def estimate_cost(self, response: "LLMResponse", model: str | None = None) -> float | None:
         """Estimate the USD cost of *response* from this provider's pricing.
 
@@ -3482,6 +3531,19 @@ class AsyncLLMProvider(LLMProvider, ConfigOverrideMixin):
         """Initialize the async LLM client."""
         self._is_initialized = True
 
+    async def refresh_model_metadata(self) -> None:
+        """Re-read every live source of model metadata now, ignoring its TTL.
+
+        A provider whose profile has a live source (Ollama's ``/api/tags`` and
+        ``/api/show``, Anthropic's Models API, Bedrock's opt-in account
+        catalog) polls it here, so the accessors that read the profile
+        (:meth:`get_model_build`, :meth:`get_constraints`, ...) answer as of
+        now. A provider with none does nothing, which is this default.
+
+        Best-effort and never raises: a failed poll leaves the last known
+        values in place. A source switched off in configuration stays off.
+        """
+
     async def close(self) -> None:  # type: ignore[override]
         """Close provider, cancelling in-flight requests.
 
@@ -3773,6 +3835,14 @@ class SyncLLMProvider(LLMProvider, ConfigOverrideMixin):
     def initialize(self) -> None:
         """Initialize the sync LLM client."""
         self._is_initialized = True
+
+    def refresh_model_metadata(self) -> None:
+        """Re-read every live source of model metadata now, ignoring its TTL.
+
+        The synchronous form of :meth:`AsyncLLMProvider.refresh_model_metadata`.
+        A provider with no live source does nothing, which is this default.
+        Best-effort and never raises.
+        """
 
     def close(self) -> None:
         """Close the sync LLM client.

@@ -33,7 +33,9 @@ from ..base import (
     LLMMessage,
     LLMResponse,
     ModelCapability,
+    ModelConstraints,
 )
+from ..model_profile import ModelBuild, ModelPricing
 
 logger = logging.getLogger(__name__)
 
@@ -428,6 +430,29 @@ class CachingEmbedProvider(AsyncLLMProvider):
     def supports_response_schema(self) -> bool:
         """The inner provider's, since the inner sends every completion this serves."""
         return self._inner.supports_response_schema()
+
+    # -- Profile accessors: every one answers what the inner provider answers ---------
+    #
+    # ``profile_detection.PROFILE_ACCESSORS`` lists them, and the wrappers'
+    # guard test checks each against the wrapped provider. Answering from
+    # this class instead would return the base defaults for a model the
+    # wrapped provider knows.
+
+    def get_constraints(self, config: LLMConfig | None = None) -> ModelConstraints:
+        """The wrapped provider's, which sends every request this serves."""
+        return self._inner.get_constraints(config)
+
+    def get_pricing(self, model: str | None = None) -> ModelPricing | None:
+        """The wrapped provider's, which bills every request this serves."""
+        return self._inner.get_pricing(model)
+
+    def get_model_build(self, model: str | None = None) -> ModelBuild | None:
+        """The wrapped provider's, which serves every request this does."""
+        return self._inner.get_model_build(model)
+
+    async def refresh_model_metadata(self) -> None:
+        """Refresh the wrapped provider's model metadata, which the accessors read."""
+        await self._inner.refresh_model_metadata()
 
     # -- Lifecycle ---------------------------------------------------------
 
