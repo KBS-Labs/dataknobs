@@ -2559,7 +2559,8 @@ tool calls during data collection stages that could produce blank responses. The
 list governs every reply the wizard makes about the stage, not only the stage's own:
 a clarification, a validation error, a restart offer, a transform error or a collection-mode help reply
 offers the stage's tools and no others, and runs the calls the model makes in it (see
-[A stage's tool calls](#a-stages-tool-calls)).
+[A stage's tool calls](#a-stages-tool-calls)). So does the reply for the stage a
+`back`, `skip` or `restart` command reaches.
 
 ```yaml
 stages:

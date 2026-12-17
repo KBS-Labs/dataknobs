@@ -413,6 +413,44 @@ class TestALifecycleToolInAReplyMadeBeforeFinalize:
             assert harness.wizard_stage == "first"
             assert result.response == "Back at the first stage."
 
+    async def test_complete_wizard_in_the_restarted_stage_s_reply_completes_it(
+        self, stream: bool
+    ) -> None:
+        """The first stage's reply after a restart runs its calls too, and
+        a lifecycle request made there is applied in the same turn rather
+        than left for a turn that discards it.
+        """
+        config = (
+            WizardConfigBuilder("w")
+            .stage("first", is_start=True, prompt="First.", tools=["complete_wizard"])
+            .transition("talk", "True")
+            .stage("talk", prompt=f"Talk about the {GOAL}.", tools=["restart_wizard"])
+            .field("topic", field_type="string", required=True)
+            .transition("done", "data.get('topic')")
+            .stage("done", is_end=True, prompt="Done.")
+            .build()
+        )
+        async with await BotTestHarness.create(
+            wizard_config=config,
+            main_responses=[
+                text_response("On to talking."),
+                tool_call_response("restart_wizard", {}),
+                text_response("Starting over."),
+                tool_call_response("complete_wizard", {"summary": "wrapped"}),
+                text_response("All done."),
+            ],
+            extraction_results=[[{}]],
+            tools=[CompleteWizardTool(), RestartWizardTool()],
+        ) as harness:
+            send = harness.stream_chat if stream else harness.chat
+            await send("go")
+            assert harness.wizard_stage == "talk"
+            result = await send("hmm")
+            assert result.response == "All done."
+            assert harness.wizard_data.get("_completion_summary") == "wrapped"
+            assert harness.wizard_state is not None
+            assert harness.wizard_state.get("completed") is True
+
     async def test_complete_wizard_in_a_collection_help_reply_completes_it(
         self, stream: bool
     ) -> None:
@@ -444,6 +482,51 @@ class TestALifecycleToolInAReplyMadeBeforeFinalize:
             assert harness.wizard_data.get("_completion_summary") == "wrapped"
             assert harness.wizard_state is not None
             assert harness.wizard_state.get("completed") is True
+
+
+@STREAM
+@pytest.mark.parametrize(
+    ("command", "reached"),
+    [("back", "first"), ("skip", "after"), ("restart", "first")],
+    ids=["back", "skip", "restart"],
+)
+async def test_a_navigation_reply_runs_the_reached_stage_s_call(
+    command: str, reached: str, stream: bool
+) -> None:
+    """The reply a navigation command makes for the stage it reaches
+    offers that stage's tools and runs the model's call, as the stage's
+    own reply does.
+    """
+    config = (
+        WizardConfigBuilder("w")
+        .stage("first", is_start=True, prompt="First.", tools=["lookup"])
+        .transition("talk", "True")
+        .stage("talk", prompt="Talk.", can_skip=True)
+        .field("topic", field_type="string", required=True)
+        .transition("after", "data.get('topic') or data.get('_skipped_talk')")
+        .stage("after", prompt=f"After the {GOAL}.", tools=["lookup"])
+        .transition("done", "False")
+        .stage("done", is_end=True, prompt="Done.")
+        .build()
+    )
+    lookup = Lookup()
+    async with await BotTestHarness.create(
+        wizard_config=config,
+        main_responses=[
+            text_response("On to talking."),
+            tool_call_response("lookup", {"q": "x"}),
+            text_response(REPLY),
+        ],
+        tools=[lookup],
+    ) as harness:
+        send = harness.stream_chat if stream else harness.chat
+        await send("go")
+        assert harness.wizard_stage == "talk"
+        result = await send(command)
+        assert harness.wizard_stage == reached
+        assert result.response == REPLY
+        assert lookup.ran == 1
+        assert _tool_names(harness.provider.calls[1]) == ["lookup"]
 
 
 async def test_a_clarification_offers_only_the_stage_s_tools() -> None:

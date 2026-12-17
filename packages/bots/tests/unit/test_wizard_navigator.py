@@ -310,7 +310,7 @@ class TestHandleNavigation:
         state.history = ["start", "middle"]
         nav._fsm.restore({"current_stage": "middle", "data": {}})
 
-        result = await nav.handle_navigation("back", state, None, None)
+        result = await nav.handle_navigation("back", state, None, None, None)
         assert result is not None  # Got a response
         assert state.current_stage == "start"
 
@@ -319,7 +319,7 @@ class TestHandleNavigation:
         nav = _build_navigator(_three_stage_config(), wizard_loader=wizard_loader)
         state = _make_state(nav)
 
-        result = await nav.handle_navigation("skip", state, None, None)
+        result = await nav.handle_navigation("skip", state, None, None, None)
         assert result is not None
         assert state.current_stage == "middle"
 
@@ -335,7 +335,7 @@ class TestHandleNavigation:
         state.history = ["start", "middle"]
         nav._fsm.restore({"current_stage": "middle", "data": {}})
 
-        result = await nav.handle_navigation("restart", state, None, None)
+        result = await nav.handle_navigation("restart", state, None, None, None)
         assert result is not None
         assert state.current_stage == "start"
         assert state.data == {}
@@ -344,7 +344,7 @@ class TestHandleNavigation:
     async def test_non_navigation_returns_none(self, wizard_loader: WizardConfigLoader) -> None:
         nav = _build_navigator(_two_stage_config(), wizard_loader=wizard_loader)
         state = _make_state(nav)
-        result = await nav.handle_navigation("hello there", state, None, None)
+        result = await nav.handle_navigation("hello there", state, None, None, None)
         assert result is None
 
     @pytest.mark.asyncio
@@ -356,7 +356,7 @@ class TestHandleNavigation:
             wizard_loader=wizard_loader,
         )
         state = _make_state(nav)
-        result = await nav.handle_navigation("skip", state, None, None)
+        result = await nav.handle_navigation("skip", state, None, None, None)
         assert result is None
 
 

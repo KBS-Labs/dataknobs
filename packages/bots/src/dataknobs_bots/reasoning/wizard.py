@@ -2345,6 +2345,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                     wizard_state,
                     handle.user_message,
                     amendment_response,
+                    tools,
                     reason="amendment",
                 )
                 return handle
@@ -2385,7 +2386,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         # Handle navigation commands
         nav_result = await self._navigator.handle_navigation(
-            handle.user_message, wizard_state, manager, llm
+            handle.user_message, wizard_state, manager, llm, tools
         )
         if nav_result:
             handle.early_response = await self._end_turn_early(
@@ -2394,6 +2395,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 wizard_state,
                 handle.user_message,
                 nav_result,
+                tools,
                 reason="navigation",
             )
             return handle
@@ -2538,6 +2540,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 wizard_state,
                 user_message,
                 response,
+                tools,
                 reason="collection_help",
             )
             result.action = "collection_help"
@@ -2603,6 +2606,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                         wizard_state,
                         user_message,
                         response,
+                        tools,
                         reason="clarification",
                     )
                     result.action = "clarification"
@@ -2641,6 +2645,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                             wizard_state,
                             user_message,
                             col_response,
+                            tools,
                             reason="collection_loop",
                         )
                         result.action = "collection_loop"
@@ -2701,6 +2706,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                         wizard_state,
                         user_message,
                         response,
+                        tools,
                         reason="confirmation",
                     )
                     result.action = "confirmation"
@@ -2730,6 +2736,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                             wizard_state,
                             user_message,
                             response,
+                            tools,
                             reason="validation_error",
                         )
                         result.action = "validation_error"
@@ -2961,6 +2968,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 pre.manager,
                 pre.llm,
                 pre.user_message,
+                pre.tools,
                 reply_on_restart=True,
             )
             await self._save_wizard_state(pre.manager, pre.wizard_state)
@@ -2989,6 +2997,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             pre.manager,
             pre.llm,
             pre.user_message,
+            pre.tools,
             reply_on_restart=True,
         )
         if restarted is not None:
@@ -3063,6 +3072,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                     pre.manager,
                     pre.llm,
                     pre.user_message,
+                    pre.tools,
                     reply_on_restart=False,
                 )
                 await self._save_wizard_state(pre.manager, pre.wizard_state)
@@ -3099,6 +3109,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 pre.manager,
                 pre.llm,
                 pre.user_message,
+                pre.tools,
                 reply_on_restart=False,
             )
 
@@ -3534,6 +3545,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         manager: Any,
         llm: Any,
         user_message: str,
+        tools: list[Any] | None,
         *,
         reply_on_restart: bool,
     ) -> Any | None:
@@ -3550,13 +3562,18 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         A restart takes priority over a completion: it clears the state a
         completion would mark. A completion of a wizard already completed
-        is not applied again.
+        is not applied again. The restarted first stage's reply runs its
+        own tool calls, so what it requests is applied in turn, without a
+        reply of its own: a restart it asks for clears the state again and
+        cannot recur.
 
         Args:
             wizard_state: The turn's wizard state.
             manager: ConversationManager instance.
             llm: LLM provider instance.
             user_message: The turn's user message.
+            tools: The turn's tools, offered by the restarted first
+                stage's reply as its ``tools:`` list names them.
             reply_on_restart: Make the restarted first stage's reply, to
                 replace the turn's; ``False`` when the turn's reply has
                 already been streamed and cannot be replaced.
@@ -3570,12 +3587,22 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         if signals.restart_requested:
             logger.info("Wizard restart signaled by restart_wizard tool")
             if reply_on_restart:
-                return await self._navigator.execute_restart(
+                restarted = await self._navigator.execute_restart(
                     user_message,
                     wizard_state,
                     manager,
                     llm,
+                    tools,
                 )
+                await self._apply_lifecycle_signals(
+                    wizard_state,
+                    manager,
+                    llm,
+                    user_message,
+                    tools,
+                    reply_on_restart=False,
+                )
+                return restarted
             await self._navigator.restart_cleanup(wizard_state, user_message)
             return None
         if signals.completion_requested and not wizard_state.completed:
@@ -3597,6 +3624,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         wizard_state: WizardState,
         user_message: str,
         response: Any,
+        tools: list[Any] | None,
         *,
         reason: str,
     ) -> Any:
@@ -3612,6 +3640,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             wizard_state: The turn's wizard state.
             user_message: The turn's user message.
             response: The early reply.
+            tools: The turn's tools, for a restart's reply.
             reason: The ``on_turn_end`` discriminator for this exit.
 
         Returns:
@@ -3619,7 +3648,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             reply when the turn asked for a restart.
         """
         restarted = await self._apply_lifecycle_signals(
-            wizard_state, manager, llm, user_message, reply_on_restart=True
+            wizard_state, manager, llm, user_message, tools, reply_on_restart=True
         )
         await self._save_wizard_state(manager, wizard_state)
         await self._fire_turn_end_hook(manager, wizard_state, reason=reason)
@@ -4507,9 +4536,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         state: WizardState,
         manager: Any,
         llm: Any,
+        tools: list[Any] | None = None,
     ) -> Any | None:
         """Delegate to navigator.  See :meth:`WizardNavigator.handle_navigation`."""
-        return await self._navigator.handle_navigation(message, state, manager, llm)
+        return await self._navigator.handle_navigation(message, state, manager, llm, tools)
 
     async def _navigate_back(
         self,
@@ -4552,9 +4582,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         state: WizardState,
         manager: Any,
         llm: Any,
+        tools: list[Any] | None = None,
     ) -> Any:
         """Delegate to navigator.  See :meth:`WizardNavigator.execute_restart`."""
-        return await self._navigator.execute_restart(message, state, manager, llm)
+        return await self._navigator.execute_restart(message, state, manager, llm, tools)
 
     async def _branch_for_revisited_stage(
         self,

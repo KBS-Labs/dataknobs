@@ -83,7 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each call once through `on_tool_executed`. The same holds for the replies
   the wizard makes about a stage before `finalize_turn`: a clarification, a
   validation error, a restart offer, a transform error and a collection-mode
-  help reply, as well as a post-completion amendment. **This changes
+  help reply, as well as a post-completion amendment and the reply for the
+  stage a `back`, `skip` or `restart` command reaches. **This changes
   behaviour**: a stage that listed tools its model called now executes them.
 
 - **A lifecycle tool called in any of a turn's replies is applied in that
@@ -94,7 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Every reply of a turn now records into the turn's
   `WizardState.lifecycle_signals`, and the wizard applies them once at every
   way a turn ends. A restart asked for in a reply not yet sent replaces it
-  with the first stage's reply.
+  with the first stage's reply, and what that reply asks for is applied in
+  the same turn.
 
 - **A streamed turn no longer leaves an unanswered tool call in history.**
   On `stream_chat()`, a call the bot's tool loop left pending at its cap, or
@@ -105,7 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   others.** A clarification, validation error, restart offer and transform
   error offered the bot's whole tool list, whatever the stage's `tools:`
   said, so a stage listing no tools offered all of them on those replies.
-  They now offer what the stage's own reply offers.
+  The reply for the stage a `back`, `skip` or `restart` command reaches
+  offered none, so a stage listing tools could not use them there. They now
+  offer what the stage's own reply offers.
 
 - **A wizard stage with `reasoning: grounded` replies.** It raised
   `TypeError` on every turn, because the strategy passed the stage prompt on
@@ -392,6 +396,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which each reply takes its stage tools, turn settings and tool runner.
   `FinalizePreambleResult` loses `completed_before`, which nothing reads now
   that the wizard applies lifecycle requests from the state.
+  `WizardNavigator.handle_navigation()` and `execute_restart()` take the
+  turn's `tools` after `llm`, for the reply of the stage they reach.
 
 - **Breaking: a wizard stage's strategy is given the wizard's runtime
   objects as components.** The stage prompt refresher, the `extra_context`

@@ -179,6 +179,7 @@ class WizardNavigator:
         state: WizardState,
         manager: Any,
         llm: Any,
+        tools: list[Any] | None,
     ) -> Any | None:
         """Handle navigation commands (back, skip, restart).
 
@@ -191,6 +192,8 @@ class WizardNavigator:
             state: Current wizard state
             manager: ConversationManager instance
             llm: LLM provider
+            tools: The turn's tools; the stage reached offers those its
+                ``tools:`` list names
 
         Returns:
             Response if navigation handled, None otherwise
@@ -199,13 +202,13 @@ class WizardNavigator:
         nav = self._resolve_navigation_config(state)
 
         if nav.back.enabled and lower in nav.back.keywords:
-            return await self._execute_back(message, state, manager, llm)
+            return await self._execute_back(message, state, manager, llm, tools)
 
         if nav.skip.enabled and lower in nav.skip.keywords:
-            return await self._execute_skip(message, state, manager, llm)
+            return await self._execute_skip(message, state, manager, llm, tools)
 
         if nav.restart.enabled and lower in nav.restart.keywords:
-            return await self.execute_restart(message, state, manager, llm)
+            return await self.execute_restart(message, state, manager, llm, tools)
 
         return None  # Not a navigation command
 
@@ -688,6 +691,7 @@ class WizardNavigator:
         state: WizardState,
         manager: Any,
         llm: Any,
+        tools: list[Any] | None,
     ) -> Any:
         """Execute back navigation.
 
@@ -696,6 +700,8 @@ class WizardNavigator:
             state: Current wizard state
             manager: ConversationManager instance
             llm: LLM provider
+            tools: The turn's tools; the stage reached offers those its
+                ``tools:`` list names
 
         Returns:
             Response for the previous stage, or an explanation if
@@ -704,7 +710,7 @@ class WizardNavigator:
         if await self.navigate_back(state, user_message=message):
             stage = self._fsm_for(state).current_metadata
             await self.branch_for_revisited_stage(manager, state.current_stage)
-            response = await self._generate_stage_response(manager, llm, stage, state, None)
+            response = await self._generate_stage_response(manager, llm, stage, state, tools)
             return response
         # Can't go back - inform user
         return await manager.complete(
@@ -722,6 +728,7 @@ class WizardNavigator:
         state: WizardState,
         manager: Any,
         llm: Any,
+        tools: list[Any] | None,
     ) -> Any:
         """Execute skip navigation.
 
@@ -735,6 +742,8 @@ class WizardNavigator:
             state: Current wizard state
             manager: ConversationManager instance
             llm: LLM provider
+            tools: The turn's tools; the stage reached offers those its
+                ``tools:`` list names
 
         Returns:
             Response for the next stage, or an explanation if skip is
@@ -757,7 +766,7 @@ class WizardNavigator:
         )
 
         stage = self._fsm_for(state).current_metadata
-        response = await self._generate_stage_response(manager, llm, stage, state, None)
+        response = await self._generate_stage_response(manager, llm, stage, state, tools)
         if auto_advance_messages:
             self._prepend_messages_to_response(response, auto_advance_messages)
         return response
@@ -772,6 +781,7 @@ class WizardNavigator:
         state: WizardState,
         manager: Any,
         llm: Any,
+        tools: list[Any] | None,
     ) -> Any:
         """Execute a full conversational restart (cleanup + branch + response).
 
@@ -784,6 +794,8 @@ class WizardNavigator:
             state: Current wizard state
             manager: ConversationManager instance
             llm: LLM provider
+            tools: The turn's tools; the stage reached offers those its
+                ``tools:`` list names
 
         Returns:
             Response for the restarted first stage.
@@ -792,7 +804,7 @@ class WizardNavigator:
 
         stage = self._fsm_for(state).current_metadata
         await self.branch_for_revisited_stage(manager, state.current_stage)
-        response = await self._generate_stage_response(manager, llm, stage, state, None)
+        response = await self._generate_stage_response(manager, llm, stage, state, tools)
         return response
 
     # ------------------------------------------------------------------
