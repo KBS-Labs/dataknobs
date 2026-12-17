@@ -1,16 +1,15 @@
 {
-  "timestamp": "2026-12-17T18:00:04Z",
+  "timestamp": "2026-12-17T18:47:41Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
-  "packages": "bots llm",
+  "packages": "bots",
   "tested_packages": [
-    "bots",
-    "llm"
+    "bots"
   ],
-  "coverage_percent": 92.8,
+  "coverage_percent": 93.9,
   "package_hashes": {
-    "bots": "70713b53b9a3c1ade45bbea7c4b70c972f743a3d8a8d27cb560758a089ed0e3c",
+    "bots": "d9ee9e6b4b439280541f01b5bdbdfe71831a84e676af8448644178729a9a3acd",
     "common": "cc5b6690b6dae0ba5d288ccb72b982486135136b65b2af459061f3cd1caeda9d",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
     "data": "50f1028c0b0ae53b0d20caf290289eb42457a511fc9749193c63c1900412c2c7",
@@ -27,15 +26,15 @@
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
     "workspace_tests": "790211625bfb0fdbbf66d512eb1a1eca3adb673ba230437f2ffe06004c35d8ee",
-    "docs": "a654071d862fcd74f73ad75784b69498f10ea76c65663163bf5c2419ec1dfe85"
+    "docs": "987c4d5220677f72985752feec7832056add78b563753e024b86f85098f9d90d"
   },
-  "total_seconds": 69,
+  "total_seconds": 75,
   "checks": {
     "workflow_lint": {
       "status": "pass",
       "exit_code": 0,
       "tool": "lint-workflows.sh",
-      "duration_seconds": 0
+      "duration_seconds": 1
     },
     "shell_lint": {
       "status": "pass",
@@ -47,31 +46,30 @@
       "status": "pass",
       "exit_code": 0,
       "tool": "quality-contract.py",
-      "duration_seconds": 2
+      "duration_seconds": 5
     },
     "validation": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 13
+      "duration_seconds": 12
     },
     "provisioning": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "quality-contract.py",
-      "duration_seconds": 0
+      "duration_seconds": 1
     },
     "unit_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 37,
-      "workspace_guards_seconds": 34,
+      "duration_seconds": 41,
+      "workspace_guards_seconds": 41,
       "suite_seconds": {
-        "bots": 25,
-        "llm": 23
+        "bots": 22
       }
     },
     "integration_tests": {
@@ -80,8 +78,7 @@
       "skipped": false,
       "duration_seconds": 7,
       "suite_seconds": {
-        "bots": 7,
-        "llm": 6
+        "bots": 7
       }
     },
     "documentation": {
