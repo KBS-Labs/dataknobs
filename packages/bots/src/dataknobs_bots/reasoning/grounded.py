@@ -538,6 +538,8 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
         manager: Any,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        system_prompt_override: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """Execute the grounded retrieval pipeline.
@@ -552,6 +554,9 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
             llm: Bot's main LLM provider.
             tools: Accepted for ABC compliance; unused in this strategy.
                 :class:`HybridReasoning` uses tools in its ReAct phase.
+            system_prompt_override: The prompt the synthesis prompt is
+                built on (a wizard stage's prompt); the conversation's
+                system prompt when ``None``.
             **kwargs: Forwarded to ``manager.complete()`` (temperature, etc.).
         """
         context, provenance = await self.retrieve_context(manager, llm)
@@ -559,7 +564,13 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
         # Expose retrieved context for composed pipelines.
         self._set_pipeline_context(context)
 
-        result = await self._synthesize(context, manager, provenance, **kwargs)
+        result = await self._synthesize(
+            context,
+            manager,
+            provenance,
+            base_prompt=self._base_system_prompt(manager, system_prompt_override),
+            **kwargs,
+        )
 
         if self.config.store_provenance:
             self.store_provenance(manager, provenance)
@@ -575,6 +586,8 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
         manager: Any,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        system_prompt_override: str | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[Any]:
         """Stream the grounded retrieval pipeline.
@@ -596,7 +609,12 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
         # Expose retrieved context for composed pipelines (same as generate).
         self._set_pipeline_context(context)
 
-        plan = self.resolve_synthesis(context, manager, provenance)
+        plan = self.resolve_synthesis(
+            context,
+            manager,
+            provenance,
+            base_prompt=self._base_system_prompt(manager, system_prompt_override),
+        )
 
         if plan.effective_style == "structured" and plan.template_text is not None:
             yield LLMResponse(
@@ -1298,6 +1316,8 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
         context: str,
         manager: Any,
         provenance: dict[str, Any],
+        *,
+        base_prompt: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """Synthesize a response using the resolved synthesis style.
@@ -1307,9 +1327,11 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
         For structured style, no LLM call is needed — the template
         output is the response.  For conversational and hybrid, the
         LLM generates a response which is then formatted via
-        :meth:`SynthesisPlan.apply_to_response`.
+        :meth:`SynthesisPlan.apply_to_response`.  ``base_prompt`` is
+        what the synthesis prompt is built on, as for
+        :meth:`resolve_synthesis`.
         """
-        plan = self.resolve_synthesis(context, manager, provenance)
+        plan = self.resolve_synthesis(context, manager, provenance, base_prompt=base_prompt)
 
         if plan.effective_style == "structured":
             return plan.apply_to_response(None)
@@ -1333,6 +1355,7 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
         provenance: dict[str, Any],
         *,
         system_prompt: str | None = None,
+        base_prompt: str | None = None,
         synthesis_config: GroundedSynthesisConfig | None = None,
     ) -> SynthesisPlan:
         """Resolve the effective synthesis style and pre-compute artifacts.
@@ -1349,6 +1372,10 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
                 provided, skips internal prompt construction — useful
                 when the caller has already built the prompt (e.g.
                 :class:`HybridReasoning` builds it for context injection).
+            base_prompt: What an internally built synthesis prompt is
+                built on — a wizard stage's prompt, say.  The
+                conversation's system prompt when ``None``.  Unused when
+                ``system_prompt`` is given.
             synthesis_config: Optional override for synthesis settings,
                 forwarded to :meth:`build_synthesis_system_prompt` when
                 the prompt is built internally.
@@ -1379,7 +1406,7 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
             if system_prompt is None:
                 system_prompt = self.build_synthesis_system_prompt(
                     context,
-                    manager.system_prompt,
+                    manager.system_prompt if base_prompt is None else base_prompt,
                     synthesis_config=synthesis_config,
                 )
 

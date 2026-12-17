@@ -141,6 +141,9 @@ class StageCall:
         artifact_registry: The wizard's artifact registry, if any.
         review_executor: The wizard's review executor, if any.
         context_builder: The wizard's context builder, if any.
+        llm: The bot's LLM provider, which a stage strategy is called
+            with as a top-level one is (for its own auxiliary calls, such
+            as generating retrieval queries).
     """
 
     stage: dict[str, Any]
@@ -154,6 +157,7 @@ class StageCall:
     artifact_registry: Any | None = None
     review_executor: Any | None = None
     context_builder: Any | None = None
+    llm: Any | None = None
 
     #: Keys of the mutable dicts a lifecycle tool writes its request into.
     COMPLETION_SIGNAL: ClassVar[str] = "_completion_signal"
@@ -175,6 +179,8 @@ class StageCall:
     def components(self) -> dict[str, Any]:
         """The per-reply runtime objects a stage strategy is created with.
 
+        Keyed by the names in
+        :data:`~dataknobs_bots.reasoning.base.STAGE_RUNTIME_COMPONENTS`.
         ``None`` values are dropped, so a strategy reading
         ``self.components.get(name)`` sees an absent wizard collaborator
         exactly as it sees one never given.
@@ -451,7 +457,7 @@ class WizardResponder:
             return StageResponseResult(response=response)
 
         # ── LLM mode ────────────────────────────────────────────
-        call = self._stage_call(manager, stage, state, tools, wizard_snapshot)
+        call = self._stage_call(manager, llm, stage, state, tools, wizard_snapshot)
         logger.debug(
             "Generating response for stage '%s' (tools=%s, strategy=%s)",
             stage_name,
@@ -1526,6 +1532,7 @@ class WizardResponder:
     def _stage_call(
         self,
         manager: Any,
+        llm: Any,
         stage: dict[str, Any],
         state: WizardState,
         tools: list[Any] | None,
@@ -1538,6 +1545,7 @@ class WizardResponder:
 
         Args:
             manager: ConversationManager instance.
+            llm: The bot's LLM provider.
             stage: Current stage metadata.
             state: Current wizard state.
             tools: Available tools from the caller.
@@ -1565,6 +1573,7 @@ class WizardResponder:
             artifact_registry=self._get_artifact_registry(),
             review_executor=self._get_review_executor(),
             context_builder=self._get_context_builder(),
+            llm=llm,
         )
 
     def _render_response_template(
@@ -1839,6 +1848,7 @@ class WizardResponder:
     def _resolve_stage_strategy(
         self,
         stage: dict[str, Any],
+        components: dict[str, Any] | None = None,
     ) -> ReasoningStrategy | None:
         """Resolve the reasoning strategy for a wizard stage.
 
@@ -1851,6 +1861,9 @@ class WizardResponder:
 
         Args:
             stage: Stage metadata dict
+            components: The reply's runtime objects
+                (:meth:`StageCall.components`), passed to the strategy
+                alongside the parent wizard's forwardable collaborators.
 
         Returns:
             A freshly-created strategy instance, or ``None`` for the
@@ -1891,14 +1904,15 @@ class WizardResponder:
 
         from dataknobs_common.exceptions import ConfigurationError, PluginConfigError
 
-        forwarded = self._get_forwardable_components()
+        # The parent wizard's forwardable collaborators (``self.components``
+        # minus the wizard's ``INTERNAL_COMPONENTS``, which include every
+        # runtime-object name, so the two never collide) and this reply's
+        # runtime objects go to the sub-strategy opaquely.
+        # Wizard-stage-safe strategies declare ``**kwargs`` and consume
+        # what they accept; strict-signature strategies surface a clear
+        # TypeError documenting the convention.
+        forwarded = {**self._get_forwardable_components(), **(components or {})}
         try:
-            # Forward the parent wizard's forwardable collaborators
-            # (``self.components`` minus the wizard's
-            # ``INTERNAL_COMPONENTS``) opaquely to the sub-strategy.
-            # Wizard-stage-safe strategies declare ``**kwargs`` and
-            # consume what they accept; strict-signature strategies
-            # surface a clear TypeError documenting the convention.
             return get_registry().create(
                 config=reasoning_config,
                 **forwarded,
@@ -1990,24 +2004,13 @@ class WizardResponder:
         return extra_context
 
     def _stage_strategy(self, call: StageCall) -> ReasoningStrategy | None:
-        """Create the reply's strategy and hand it the wizard's runtime objects.
+        """Create the reply's strategy with the wizard's runtime objects.
 
-        Returns ``None`` for the ``single`` path.
+        They are components (:meth:`StageCall.components`), which the
+        strategy reads from ``self.components``.  Returns ``None`` for
+        the ``single`` path.
         """
-        strategy = self._resolve_stage_strategy(call.stage)
-        if strategy is None:
-            return None
-        # Inject wizard-owned runtime objects into strategies that store
-        # them as private instance attributes.  ReActReasoning accepts
-        # these as constructor args, but strategies created via the
-        # registry's from_config() path receive only serializable config.
-        # We inject post-construction by targeting the private attributes
-        # directly — strategies that don't have these attrs are skipped.
-        for name, value in call.components().items():
-            attr = f"_{name}"
-            if hasattr(strategy, attr):
-                setattr(strategy, attr, value)
-        return strategy
+        return self._resolve_stage_strategy(call.stage, call.components())
 
     async def _stage_reply(self, manager: Any, call: StageCall) -> Any:
         """Make one buffered LLM-mode stage reply.
@@ -2019,7 +2022,7 @@ class WizardResponder:
         strategy = self._stage_strategy(call)
         if strategy is None:
             return await manager.complete(**call.call_kwargs())
-        return await strategy.generate(manager=manager, llm=None, **call.call_kwargs())
+        return await strategy.generate(manager=manager, llm=call.llm, **call.call_kwargs())
 
     async def _stream_stage_reply(
         self,
@@ -2036,7 +2039,7 @@ class WizardResponder:
         chunks: AsyncIterator[Any] = (
             manager.stream_complete(**call.call_kwargs())
             if strategy is None
-            else strategy.stream_generate(manager=manager, llm=None, **call.call_kwargs())
+            else strategy.stream_generate(manager=manager, llm=call.llm, **call.call_kwargs())
         )
         async for chunk in chunks:
             if isinstance(chunk, LLMStreamResponse):
@@ -2137,7 +2140,7 @@ class WizardResponder:
             return
 
         # ── LLM mode ────────────────────────────────────────────
-        call = self._stage_call(manager, stage, state, tools, wizard_snapshot)
+        call = self._stage_call(manager, llm, stage, state, tools, wizard_snapshot)
         logger.debug(
             "Streaming response for stage '%s' (tools=%s, strategy=%s)",
             stage_name,
