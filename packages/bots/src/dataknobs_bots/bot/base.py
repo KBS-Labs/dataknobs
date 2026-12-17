@@ -1947,13 +1947,14 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         # ``get_history()`` materialization on the already-paired majority: an
         # orphan enters history only when the DynaBot tool loop terminated with
         # an unexecuted tool call, which the buffered/streaming tails record on
-        # the turn.  This deliberately narrows Layer A to exactly the
-        # monolithic orphan-producing routes (the fix's scope): a phased
-        # strategy pairs its own orphan before returning (ReAct's Layer B), and
-        # wizard routes tool results through state (no LLM-history orphan), so
-        # neither relies on an unconditional finalize read.  The pure core stays
-        # idempotent, so on the ReAct path (should the gate ever open there) it
-        # no-ops on the already-paired history.
+        # the turn.  The same loop runs a phased strategy's stage-reply calls
+        # through ``_TurnToolRunner``, which records a call it leaves pending
+        # on the turn too; and a phased reply that ends in a call nobody ran
+        # opens the gate from the tails.  A phased strategy that runs its own
+        # calls pairs its own orphan before returning (ReAct's Layer B), so it
+        # does not rely on an unconditional finalize read.  The pure core stays
+        # idempotent, so should the gate open on already-paired history it
+        # no-ops.
         #
         # Lazy import matches the existing ``..reasoning`` deferral pattern
         # (avoids the bot ↔ reasoning circular import).

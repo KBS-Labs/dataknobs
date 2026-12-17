@@ -1470,9 +1470,6 @@ class WizardResponder:
         Returns:
             LLM response
         """
-        stage_context = include_stage_context and bool(
-            self.build_stage_context(stage, wizard_state)
-        )
         call = self._stage_call(
             manager,
             None,
@@ -1481,7 +1478,7 @@ class WizardResponder:
             tools,
             {"wizard": self._build_wizard_metadata(wizard_state)},
             addendum=additional_context,
-            stage_context=stage_context,
+            stage_context=include_stage_context,
             direct=True,
         )
         return await self._stage_reply(manager, call)
@@ -1592,7 +1589,8 @@ class WizardResponder:
             addendum: Text appended to the prompt, for a reply about the
                 stage rather than the stage's own (clarification
                 instructions, validation errors).
-            stage_context: Whether the prompt includes the stage's context.
+            stage_context: Whether the prompt includes the stage's context,
+                when it renders to any text.
             direct: Make the reply with the manager whatever the stage's
                 ``reasoning``, as the wizard's replies about a stage are.
 
@@ -1602,8 +1600,9 @@ class WizardResponder:
 
         def render_prompt() -> str:
             base = manager.system_prompt
-            if stage_context:
-                base = f"{base}\n\n{self.build_stage_context(stage, state)}"
+            context = self.build_stage_context(stage, state) if stage_context else ""
+            if context:
+                base = f"{base}\n\n{context}"
             return f"{base}{addendum}"
 
         # The turn's own signal dicts, not fresh ones per reply: a request
