@@ -43,6 +43,7 @@ FORWARDERS: dict[str, str] = {
     "kwargs": "a strategy's keywords, which are the turn's settings",
     "_recall_kwargs": "the tool loop's re-call keywords, built from the turn's settings",
     "retry_kwargs": "ReAct's truncation retry, built from its kwargs",
+    "call_kwargs": "a wizard stage reply's keywords, built from the turn's settings",
 }
 
 #: ``(module, function, call) -> reason`` for each call that keeps the
@@ -61,8 +62,11 @@ def _forwarded(expression: ast.expr) -> str | None:
     """The last name of the mapping a ``**`` splat passes, or ``None``.
 
     ``a if b else {}`` passes ``a``: the empty mapping is the case with
-    nothing to carry.
+    nothing to carry. ``x.f()`` passes what ``f`` builds, so it is named
+    ``f``.
     """
+    if isinstance(expression, ast.Call) and not expression.args and not expression.keywords:
+        return _forwarded(expression.func)
     if isinstance(expression, ast.Name):
         return expression.id
     if isinstance(expression, ast.Attribute):

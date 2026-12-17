@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-17T18:47:41Z",
+  "timestamp": "2026-12-17T20:07:21Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
@@ -9,7 +9,7 @@
   ],
   "coverage_percent": 93.9,
   "package_hashes": {
-    "bots": "d9ee9e6b4b439280541f01b5bdbdfe71831a84e676af8448644178729a9a3acd",
+    "bots": "8e7d8bcad4482e68ac774ec98fa9374ac206536af43997efa8597063af0526d5",
     "common": "cc5b6690b6dae0ba5d288ccb72b982486135136b65b2af459061f3cd1caeda9d",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
     "data": "50f1028c0b0ae53b0d20caf290289eb42457a511fc9749193c63c1900412c2c7",
@@ -26,9 +26,9 @@
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
     "workspace_tests": "790211625bfb0fdbbf66d512eb1a1eca3adb673ba230437f2ffe06004c35d8ee",
-    "docs": "987c4d5220677f72985752feec7832056add78b563753e024b86f85098f9d90d"
+    "docs": "988673bd57f1ced4a3d4a50fe796c5394b4525509fda8f63d0d1863c8c638a5c"
   },
-  "total_seconds": 75,
+  "total_seconds": 74,
   "checks": {
     "workflow_lint": {
       "status": "pass",
@@ -53,32 +53,32 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 12
+      "duration_seconds": 11
     },
     "provisioning": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "quality-contract.py",
-      "duration_seconds": 1
+      "duration_seconds": 0
     },
     "unit_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 41,
-      "workspace_guards_seconds": 41,
+      "duration_seconds": 39,
+      "workspace_guards_seconds": 39,
       "suite_seconds": {
-        "bots": 22
+        "bots": 23
       }
     },
     "integration_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 7,
+      "duration_seconds": 9,
       "suite_seconds": {
-        "bots": 7
+        "bots": 9
       }
     },
     "documentation": {
@@ -86,21 +86,21 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "mkdocs",
-      "duration_seconds": 36
+      "duration_seconds": 37
     },
     "documentation_versions": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "docs-update-versions.sh",
-      "duration_seconds": 1
+      "duration_seconds": 0
     },
     "documentation_mirrors": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "docs-mirror-check.py",
-      "duration_seconds": 0
+      "duration_seconds": 1
     }
   }
 }

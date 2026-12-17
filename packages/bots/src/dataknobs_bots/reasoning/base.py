@@ -18,6 +18,25 @@ if TYPE_CHECKING:
     from dataknobs_bots.bot.turn import ToolExecution
 
 
+#: The per-reply runtime objects a wizard hands a stage's strategy, as
+#: components: the wizard's ``artifact_registry``, ``review_executor`` and
+#: ``context_builder``; the ``extra_context`` its tools are run with (banks,
+#: artifact, catalog and the lifecycle signal dicts); and a
+#: ``prompt_refresher`` returning the stage prompt rendered from the current
+#: wizard state. A strategy reads them from ``self.components``. A
+#: strategy that builds a child with them passes them on, and a wizard
+#: never forwards a parent-level collaborator under one of these names.
+STAGE_RUNTIME_COMPONENTS: frozenset[str] = frozenset(
+    {
+        "artifact_registry",
+        "review_executor",
+        "context_builder",
+        "extra_context",
+        "prompt_refresher",
+    }
+)
+
+
 @dataclass(frozen=True)
 class StrategyCapabilities:
     """Declares what a reasoning strategy manages autonomously.
@@ -731,12 +750,31 @@ class ReasoningStrategy(ABC):
         them. Called by ``DynaBot.close()``.
         """
 
+    @staticmethod
+    def _base_system_prompt(
+        manager: ReasoningManagerProtocol,
+        system_prompt_override: str | None,
+    ) -> str:
+        """The system prompt a reply is built on.
+
+        ``system_prompt_override`` when the caller gave one (a wizard
+        stage's prompt), otherwise the conversation's own system prompt.
+        A strategy that builds its own prompt — adding what it retrieved,
+        say — builds on this rather than on ``manager.system_prompt``, so
+        the caller's prompt is never replaced.
+        """
+        if system_prompt_override is not None:
+            return system_prompt_override
+        return manager.system_prompt or ""
+
     @abstractmethod
     async def generate(
         self,
         manager: ReasoningManagerProtocol,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        system_prompt_override: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """Generate response using this reasoning strategy.
@@ -758,6 +796,13 @@ class ReasoningStrategy(ABC):
             llm: LLM provider instance
             tools: Optional list of available tools.  Forward to
                 ``manager.complete(tools=tools)`` for LLM visibility.
+            system_prompt_override: The system prompt this reply is
+                built on, when the caller has one — a wizard stage passes
+                its stage prompt.  A strategy that forwards its keywords
+                to the manager passes it on unchanged; a strategy that
+                builds its own prompt builds on it, through
+                :meth:`_base_system_prompt`.  ``None`` means the
+                conversation's own system prompt.
             **kwargs: Additional generation parameters (temperature, max_tokens, etc.)
 
         Returns:
@@ -781,6 +826,8 @@ class ReasoningStrategy(ABC):
         manager: ReasoningManagerProtocol,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        system_prompt_override: str | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[Any]:
         """Stream response using this reasoning strategy.
@@ -794,10 +841,13 @@ class ReasoningStrategy(ABC):
             manager: ConversationManager or compatible manager instance
             llm: LLM provider instance
             tools: Optional list of available tools
+            system_prompt_override: As for :meth:`generate`.
             **kwargs: Additional generation parameters
 
         Yields:
             LLM response or stream chunk objects
         """
+        if system_prompt_override is not None:
+            kwargs["system_prompt_override"] = system_prompt_override
         result = await self.generate(manager, llm, tools=tools, **kwargs)
         yield result

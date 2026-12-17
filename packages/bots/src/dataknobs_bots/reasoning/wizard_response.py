@@ -16,7 +16,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from dataknobs_common.expressions import safe_eval, safe_eval_validate
 from dataknobs_llm import LLMStreamResponse
@@ -114,6 +114,99 @@ class StageResponseResult:
     tool_completion_requested: bool = False
     tool_completion_summary: str = ""
     tool_restart_requested: bool = False
+
+
+@dataclass
+class StageCall:
+    """Everything one LLM-mode stage reply is made with.
+
+    Built once per reply by :meth:`WizardResponder._stage_call`, and read
+    by both twins of the reply (:meth:`WizardResponder._stage_reply` and
+    :meth:`WizardResponder._stream_stage_reply`), so what a stage hands
+    its LLM call or its strategy is decided in one place.
+
+    Attributes:
+        stage: The stage's metadata dict.
+        strategy_name: The stage's ``reasoning`` (or the wizard default),
+            lower-cased; ``"single"`` for a direct manager call.
+        prompt: The stage prompt: the bot's system prompt with the
+            stage's context appended.
+        tools: The stage's tools, or ``None`` when it has none.
+        metadata: The wizard snapshot persisted on the reply's node.
+        settings: The turn's per-call settings (``WizardState.call_settings``).
+        extra_context: Wizard-owned state handed to tools — banks,
+            artifact, catalog — plus the lifecycle signal dicts.
+        render_prompt: Re-renders :attr:`prompt` from the current wizard
+            state, for a strategy that calls the model more than once.
+        artifact_registry: The wizard's artifact registry, if any.
+        review_executor: The wizard's review executor, if any.
+        context_builder: The wizard's context builder, if any.
+        llm: The bot's LLM provider, which a stage strategy is called
+            with as a top-level one is (for its own auxiliary calls, such
+            as generating retrieval queries).
+    """
+
+    stage: dict[str, Any]
+    strategy_name: str
+    prompt: str
+    tools: list[Any] | None
+    metadata: dict[str, Any]
+    settings: dict[str, Any]
+    extra_context: dict[str, Any]
+    render_prompt: Callable[[], str]
+    artifact_registry: Any | None = None
+    review_executor: Any | None = None
+    context_builder: Any | None = None
+    llm: Any | None = None
+
+    #: Keys of the mutable dicts a lifecycle tool writes its request into.
+    COMPLETION_SIGNAL: ClassVar[str] = "_completion_signal"
+    RESTART_SIGNAL: ClassVar[str] = "_restart_signal"
+
+    def refresh_prompt(self) -> str:
+        """Return the stage prompt rendered from the current wizard state."""
+        return self.render_prompt()
+
+    def call_kwargs(self) -> dict[str, Any]:
+        """The keywords of the reply's model call, or of its strategy call."""
+        return {
+            "system_prompt_override": self.prompt,
+            "tools": self.tools,
+            "metadata": self.metadata,
+            **self.settings,
+        }
+
+    def components(self) -> dict[str, Any]:
+        """The per-reply runtime objects a stage strategy is created with.
+
+        Keyed by the names in
+        :data:`~dataknobs_bots.reasoning.base.STAGE_RUNTIME_COMPONENTS`.
+        ``None`` values are dropped, so a strategy reading
+        ``self.components.get(name)`` sees an absent wizard collaborator
+        exactly as it sees one never given.
+        """
+        candidates: dict[str, Any] = {
+            "artifact_registry": self.artifact_registry,
+            "review_executor": self.review_executor,
+            "context_builder": self.context_builder,
+            "extra_context": self.extra_context,
+            "prompt_refresher": self.refresh_prompt,
+        }
+        return {name: value for name, value in candidates.items() if value is not None}
+
+    def signals(self) -> tuple[bool, str, bool]:
+        """Read what lifecycle tools requested during the reply.
+
+        Returns:
+            ``(completion_requested, completion_summary, restart_requested)``.
+        """
+        completion = self.extra_context.get(self.COMPLETION_SIGNAL) or {}
+        restart = self.extra_context.get(self.RESTART_SIGNAL) or {}
+        return (
+            bool(completion.get("requested")),
+            completion.get("summary", ""),
+            bool(restart.get("requested")),
+        )
 
 
 class WizardResponder:
@@ -364,47 +457,19 @@ class WizardResponder:
             return StageResponseResult(response=response)
 
         # ── LLM mode ────────────────────────────────────────────
-        enhanced_prompt, stage_tools, strategy = self._prepare_llm_mode(
-            manager,
-            stage,
-            state,
-            tools,
-        )
-
+        call = self._stage_call(manager, llm, stage, state, tools, wizard_snapshot)
         logger.debug(
             "Generating response for stage '%s' (tools=%s, strategy=%s)",
             stage_name,
-            [getattr(t, "name", str(t)) for t in stage_tools] if stage_tools else None,
-            type(strategy).__name__ if strategy else "single",
+            [getattr(t, "name", str(t)) for t in call.tools] if call.tools else None,
+            call.strategy_name,
         )
-
-        tool_completion_requested = False
-        tool_completion_summary = ""
-        tool_restart_requested = False
-
-        if strategy:
-            (
-                response,
-                tool_completion_requested,
-                tool_completion_summary,
-                tool_restart_requested,
-            ) = await self._strategy_stage_response(
-                strategy,
-                manager,
-                enhanced_prompt,
-                stage,
-                state,
-                stage_tools,
-                metadata=wizard_snapshot,
-            )
-        else:
-            # Single LLM call (default behavior)
-            response = await manager.complete(
-                system_prompt_override=enhanced_prompt,
-                tools=stage_tools,
-                metadata=wizard_snapshot,
-                **state.call_settings,
-            )
+        response = await self._stage_reply(manager, call)
+        (
+            tool_completion_requested,
+            tool_completion_summary,
+            tool_restart_requested,
+        ) = call.signals()
 
         # Log response details
         response_content = getattr(response, "content", str(response))
@@ -1464,34 +1529,52 @@ class WizardResponder:
         )
         return rendered, None
 
-    def _prepare_llm_mode(
+    def _stage_call(
         self,
         manager: Any,
+        llm: Any,
         stage: dict[str, Any],
         state: WizardState,
         tools: list[Any] | None,
-    ) -> tuple[str, list[Any] | None, ReasoningStrategy | None]:
-        """Prepare LLM mode parameters for a stage.
+        metadata: dict[str, Any],
+    ) -> StageCall:
+        """Build what one LLM-mode stage reply is made with.
 
         Shared by :meth:`generate_stage_response` and
-        :meth:`stream_generate_stage_response`.  Builds the
-        enhanced system prompt, filters tools, and resolves the
-        reasoning strategy.
+        :meth:`stream_generate_stage_response`.
 
         Args:
             manager: ConversationManager instance.
+            llm: The bot's LLM provider.
             stage: Current stage metadata.
             state: Current wizard state.
             tools: Available tools from the caller.
+            metadata: The wizard snapshot persisted on the reply's node.
 
         Returns:
-            Tuple of ``(enhanced_prompt, stage_tools, strategy)``.
+            The reply's :class:`StageCall`.
         """
-        stage_context = self.build_stage_context(stage, state)
-        enhanced_prompt = f"{manager.system_prompt}\n\n{stage_context}"
-        stage_tools = self.filter_tools_for_stage(stage, tools)
-        strategy = self._resolve_stage_strategy(stage)
-        return enhanced_prompt, stage_tools, strategy
+
+        def render_prompt() -> str:
+            return f"{manager.system_prompt}\n\n{self.build_stage_context(stage, state)}"
+
+        extra_context = self._build_extra_context()
+        extra_context[StageCall.COMPLETION_SIGNAL] = {"requested": False}
+        extra_context[StageCall.RESTART_SIGNAL] = {"requested": False}
+        return StageCall(
+            stage=stage,
+            strategy_name=self._stage_strategy_name(stage),
+            prompt=render_prompt(),
+            tools=self.filter_tools_for_stage(stage, tools),
+            metadata=metadata,
+            settings=state.call_settings,
+            extra_context=extra_context,
+            render_prompt=render_prompt,
+            artifact_registry=self._get_artifact_registry(),
+            review_executor=self._get_review_executor(),
+            context_builder=self._get_context_builder(),
+            llm=llm,
+        )
 
     def _render_response_template(
         self,
@@ -1757,9 +1840,15 @@ class WizardResponder:
 
         return "\n".join(lines)
 
+    def _stage_strategy_name(self, stage: dict[str, Any]) -> str:
+        """The stage's ``reasoning``, or the wizard default, lower-cased."""
+        name: str = stage.get("reasoning") or self._default_tool_reasoning
+        return name.lower()
+
     def _resolve_stage_strategy(
         self,
         stage: dict[str, Any],
+        components: dict[str, Any] | None = None,
     ) -> ReasoningStrategy | None:
         """Resolve the reasoning strategy for a wizard stage.
 
@@ -1772,6 +1861,9 @@ class WizardResponder:
 
         Args:
             stage: Stage metadata dict
+            components: The reply's runtime objects
+                (:meth:`StageCall.components`), passed to the strategy
+                alongside the parent wizard's forwardable collaborators.
 
         Returns:
             A freshly-created strategy instance, or ``None`` for the
@@ -1779,8 +1871,7 @@ class WizardResponder:
         """
         from .registry import get_registry
 
-        name = stage.get("reasoning") or self._default_tool_reasoning
-        name = name.lower()
+        name = self._stage_strategy_name(stage)
 
         if name == "single":
             return None
@@ -1813,14 +1904,15 @@ class WizardResponder:
 
         from dataknobs_common.exceptions import ConfigurationError, PluginConfigError
 
-        forwarded = self._get_forwardable_components()
+        # The parent wizard's forwardable collaborators (``self.components``
+        # minus the wizard's ``INTERNAL_COMPONENTS``, which include every
+        # runtime-object name, so the two never collide) and this reply's
+        # runtime objects go to the sub-strategy opaquely.
+        # Wizard-stage-safe strategies declare ``**kwargs`` and consume
+        # what they accept; strict-signature strategies surface a clear
+        # TypeError documenting the convention.
+        forwarded = {**self._get_forwardable_components(), **(components or {})}
         try:
-            # Forward the parent wizard's forwardable collaborators
-            # (``self.components`` minus the wizard's
-            # ``INTERNAL_COMPONENTS``) opaquely to the sub-strategy.
-            # Wizard-stage-safe strategies declare ``**kwargs`` and
-            # consume what they accept; strict-signature strategies
-            # surface a clear TypeError documenting the convention.
             return get_registry().create(
                 config=reasoning_config,
                 **forwarded,
@@ -1867,8 +1959,7 @@ class WizardResponder:
         """
         from .registry import get_registry
 
-        name = stage.get("reasoning") or self._default_tool_reasoning
-        name = name.lower()
+        name = self._stage_strategy_name(stage)
         if name == "single":
             return False
 
@@ -1912,129 +2003,55 @@ class WizardResponder:
             extra_context["catalog"] = catalog
         return extra_context
 
-    def _prepare_strategy_stage(
+    def _stage_strategy(self, call: StageCall) -> ReasoningStrategy | None:
+        """Create the reply's strategy with the wizard's runtime objects.
+
+        They are components (:meth:`StageCall.components`), which the
+        strategy reads from ``self.components``.  Returns ``None`` for
+        the ``single`` path.
+        """
+        return self._resolve_stage_strategy(call.stage, call.components())
+
+    async def _stage_reply(self, manager: Any, call: StageCall) -> Any:
+        """Make one buffered LLM-mode stage reply.
+
+        A ``single`` stage calls the manager; any other stage calls its
+        strategy, with the same keywords.  Lifecycle signals are read
+        from ``call`` afterwards.
+        """
+        strategy = self._stage_strategy(call)
+        if strategy is None:
+            return await manager.complete(**call.call_kwargs())
+        return await strategy.generate(manager=manager, llm=call.llm, **call.call_kwargs())
+
+    async def _stream_stage_reply(
         self,
-        strategy: ReasoningStrategy,
         manager: Any,
-        stage: dict[str, Any],
-        state: WizardState,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Shared setup for strategy-based stage response generation.
+        call: StageCall,
+    ) -> AsyncIterator[LLMStreamResponse]:
+        """Stream one LLM-mode stage reply.
 
-        Builds the extra context with lifecycle signal dicts, creates
-        the prompt refresher closure, and injects wizard-owned runtime
-        objects into the strategy instance.
-
-        Returns:
-            Tuple of (completion_signal, restart_signal) — mutable dicts
-            that lifecycle tools populate during generation.
+        Streaming counterpart of :meth:`_stage_reply`.  A strategy that
+        yields a complete response rather than chunks has it wrapped as
+        one final chunk.
         """
-        extra_context = self._build_extra_context()
-
-        # Mutable signal dicts for lifecycle tools to communicate back
-        completion_signal: dict[str, Any] = {"requested": False}
-        extra_context["_completion_signal"] = completion_signal
-        restart_signal: dict[str, Any] = {"requested": False}
-        extra_context["_restart_signal"] = restart_signal
-
-        # Build a prompt refresher so loop-based strategies can re-render
-        # the system prompt between iterations.  Strategies that don't
-        # support prompt refreshing simply ignore this kwarg.
-        def prompt_refresher() -> str:
-            fresh_context = self.build_stage_context(stage, state)
-            return f"{manager.system_prompt}\n\n{fresh_context}"
-
-        # Inject wizard-owned runtime objects into strategies that store
-        # them as private instance attributes.  ReActReasoning accepts
-        # these as constructor args, but strategies created via the
-        # registry's from_config() path receive only serializable config.
-        # We inject post-construction by targeting the private attributes
-        # directly — strategies that don't have these attrs are skipped.
-        artifact_registry = self._get_artifact_registry()
-        review_executor = self._get_review_executor()
-        context_builder = self._get_context_builder()
-        _injections: dict[str, Any] = {
-            "_artifact_registry": artifact_registry,
-            "_review_executor": review_executor,
-            "_context_builder": context_builder,
-            "_extra_context": extra_context,
-            "_prompt_refresher": prompt_refresher,
-        }
-        for attr, value in _injections.items():
-            if value is not None and hasattr(strategy, attr):
-                setattr(strategy, attr, value)
-
-        return completion_signal, restart_signal
-
-    @staticmethod
-    def _read_lifecycle_signals(
-        completion_signal: dict[str, Any],
-        restart_signal: dict[str, Any],
-    ) -> tuple[bool, str, bool]:
-        """Read lifecycle tool signals after strategy execution.
-
-        Returns:
-            Tuple of (completion_requested, completion_summary,
-            restart_requested).
-        """
-        return (
-            bool(completion_signal.get("requested")),
-            completion_signal.get("summary", ""),
-            bool(restart_signal.get("requested")),
+        strategy = self._stage_strategy(call)
+        chunks: AsyncIterator[Any] = (
+            manager.stream_complete(**call.call_kwargs())
+            if strategy is None
+            else strategy.stream_generate(manager=manager, llm=call.llm, **call.call_kwargs())
         )
-
-    async def _strategy_stage_response(
-        self,
-        strategy: ReasoningStrategy,
-        manager: Any,
-        enhanced_prompt: str,
-        stage: dict[str, Any],
-        state: WizardState,
-        tools: list[Any] | None,
-        metadata: dict[str, Any] | None = None,
-    ) -> tuple[Any, bool, str, bool]:
-        """Generate response by delegating to a registered strategy.
-
-        Injects wizard context as kwargs that strategies may use or
-        ignore.  Lifecycle signals (completion / restart) are communicated
-        via mutable dicts inside ``extra_context``.
-
-        Args:
-            strategy: The resolved reasoning strategy instance.
-            manager: ConversationManager instance.
-            enhanced_prompt: Stage-aware system prompt.
-            stage: Stage metadata dict.
-            state: Current wizard state.
-            tools: Available tools for this stage, or ``None`` when
-                the stage has none — ``filter_tools_for_stage``
-                normalises an empty result to ``None``.
-            metadata: Optional metadata to persist on conversation nodes.
-
-        Returns:
-            Tuple of (response, completion_requested, completion_summary,
-            restart_requested).
-        """
-        completion_signal, restart_signal = self._prepare_strategy_stage(
-            strategy,
-            manager,
-            stage,
-            state,
-        )
-
-        response = await strategy.generate(
-            manager=manager,
-            llm=None,
-            tools=tools,
-            system_prompt_override=enhanced_prompt,
-            metadata=metadata,
-            **state.call_settings,
-        )
-
-        comp_req, comp_summary, restart_req = self._read_lifecycle_signals(
-            completion_signal,
-            restart_signal,
-        )
-        return response, comp_req, comp_summary, restart_req
+        async for chunk in chunks:
+            if isinstance(chunk, LLMStreamResponse):
+                yield chunk
+            else:
+                content = getattr(chunk, "content", str(chunk))
+                yield LLMStreamResponse(
+                    delta=content,
+                    is_final=True,
+                    finish_reason="stop",
+                    metadata=getattr(chunk, "metadata", {}),
+                )
 
     # =================================================================
     # Streaming response generation
@@ -2054,13 +2071,12 @@ class WizardResponder:
 
         Streaming counterpart of :meth:`generate_stage_response`, and
         selects its template through the same
-        :meth:`_select_active_template`.  Three response paths:
+        :meth:`_select_active_template`.  Two response paths:
 
         1. **Template mode** — renders template, yields single chunk.
-        2. **Strategy mode** — delegates to
-           :meth:`_stream_strategy_stage_response`.
-        3. **Single LLM call** — streams via
-           ``manager.stream_complete()``.
+        2. **LLM mode** — streams the reply through
+           :meth:`_stream_stage_reply`: the manager for a ``single``
+           stage, the stage's strategy otherwise.
 
         Early returns (template, ``llm_assist``) emit as single final
         chunks because they are short, scoped responses that don't
@@ -2124,41 +2140,20 @@ class WizardResponder:
             return
 
         # ── LLM mode ────────────────────────────────────────────
-        enhanced_prompt, stage_tools, strategy = self._prepare_llm_mode(
-            manager,
-            stage,
-            state,
-            tools,
-        )
-
+        call = self._stage_call(manager, llm, stage, state, tools, wizard_snapshot)
         logger.debug(
             "Streaming response for stage '%s' (tools=%s, strategy=%s)",
             stage_name,
-            [getattr(t, "name", str(t)) for t in stage_tools] if stage_tools else None,
-            type(strategy).__name__ if strategy else "single",
+            [getattr(t, "name", str(t)) for t in call.tools] if call.tools else None,
+            call.strategy_name,
         )
-
-        if strategy:
-            async for chunk in self._stream_strategy_stage_response(
-                strategy,
-                manager,
-                enhanced_prompt,
-                stage,
-                state,
-                stage_tools,
-                stream_ctx,
-                metadata=wizard_snapshot,
-            ):
-                yield chunk
-        else:
-            # Single LLM call — stream via manager
-            async for chunk in manager.stream_complete(
-                system_prompt_override=enhanced_prompt,
-                tools=stage_tools,
-                metadata=wizard_snapshot,
-                **state.call_settings,
-            ):
-                yield chunk
+        async for chunk in self._stream_stage_reply(manager, call):
+            yield chunk
+        (
+            stream_ctx.tool_completion_requested,
+            stream_ctx.tool_completion_summary,
+            stream_ctx.tool_restart_requested,
+        ) = call.signals()
 
         # Increment after final yield — only reached when stream is
         # fully consumed.  If the caller abandons via aclose(),
@@ -2170,73 +2165,6 @@ class WizardResponder:
         # is a no-op.
         if track_render and self._stage_tracks_renders(stage):
             state.increment_render_count(stage_name)
-
-    async def _stream_strategy_stage_response(
-        self,
-        strategy: ReasoningStrategy,
-        manager: Any,
-        enhanced_prompt: str,
-        stage: dict[str, Any],
-        state: WizardState,
-        tools: list[Any] | None,
-        stream_ctx: StreamStageContext,
-        metadata: dict[str, Any] | None = None,
-    ) -> AsyncIterator[LLMStreamResponse]:
-        """Stream response by delegating to a registered strategy.
-
-        Streaming counterpart of :meth:`_strategy_stage_response`.
-        Uses the same :meth:`_prepare_strategy_stage` setup, then
-        iterates ``strategy.stream_generate()``.  After iteration
-        completes, reads lifecycle signals into ``stream_ctx``.
-
-        Args:
-            strategy: The resolved reasoning strategy instance.
-            manager: ConversationManager instance.
-            enhanced_prompt: Stage-aware system prompt.
-            stage: Stage metadata dict.
-            state: Current wizard state.
-            tools: Available tools for this stage, or ``None`` when
-                the stage has none — ``filter_tools_for_stage``
-                normalises an empty result to ``None``.
-            stream_ctx: Mutable context populated with lifecycle signals.
-            metadata: Optional metadata to persist on conversation nodes.
-
-        Yields:
-            :class:`LLMStreamResponse` chunks.
-        """
-        completion_signal, restart_signal = self._prepare_strategy_stage(
-            strategy,
-            manager,
-            stage,
-            state,
-        )
-
-        async for chunk in strategy.stream_generate(
-            manager=manager,
-            llm=None,
-            tools=tools,
-            system_prompt_override=enhanced_prompt,
-            metadata=metadata,
-            **state.call_settings,
-        ):
-            if isinstance(chunk, LLMStreamResponse):
-                yield chunk
-            else:
-                # Strategy yielded a complete LLMResponse — wrap as chunk
-                content = getattr(chunk, "content", str(chunk))
-                yield LLMStreamResponse(
-                    delta=content,
-                    is_final=True,
-                    finish_reason="stop",
-                    metadata=getattr(chunk, "metadata", {}),
-                )
-
-        # Read lifecycle signals into the mutable stream context
-        (
-            stream_ctx.tool_completion_requested,
-            stream_ctx.tool_completion_summary,
-            stream_ctx.tool_restart_requested,
-        ) = self._read_lifecycle_signals(completion_signal, restart_signal)
 
     def render_departing_stage(self, stage: dict[str, Any], state: WizardState) -> str | None:
         """Render the template a stage shows as the turn leaves it.

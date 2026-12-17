@@ -2153,11 +2153,21 @@ clear `ConfigurationError` if the outer wizard forwards an
 unrecognized key. The convention for wizard-stage-safe strategies is
 `def from_config(cls, config, **kwargs)`.
 
-**The wizard's own FSM is never forwarded.** `WizardReasoning`
-declares `INTERNAL_COMPONENTS = frozenset({"wizard_fsm"})`, so the
-outer wizard's FSM handle stays on `self.components` for the wizard's
-own consumption but is excluded from the
-`forwardable_components()` view used at sub-strategy construction.
+**The wizard's own FSM is never forwarded, and nor is a collaborator
+under a per-reply runtime-object name.** `WizardReasoning`'s
+`INTERNAL_COMPONENTS` holds `"wizard_fsm"` and the names in
+`STAGE_RUNTIME_COMPONENTS`, so the outer wizard's FSM handle stays on
+`self.components` for the wizard's own consumption, and each stage
+reply's own runtime objects are never shadowed by a parent-level one.
+Both are excluded from the `forwardable_components()` view used at
+sub-strategy construction.
+
+**Each stage reply also passes its runtime objects.** Alongside the
+parent's collaborators, every sub-strategy is created with the reply's
+`prompt_refresher`, `extra_context` (which carries the lifecycle
+signal dicts), and the wizard's `artifact_registry`,
+`review_executor` and `context_builder` when it has them. See
+[Custom Strategies](custom-strategies.md#used-as-a-wizard-stage).
 
 #### Writing a wizard-stage-safe sub-strategy
 
@@ -2165,7 +2175,10 @@ If you ship a `ReasoningStrategy` that consumers will use as a wizard
 per-stage `reasoning:` strategy, the wizard will forward its
 parent-level shared collaborators (typically `knowledge_base`,
 `prompt_resolver`, `prompt_envelope`, and any consumer-supplied
-`reasoning_components`) into your `from_config` at construction time.
+`reasoning_components`) into your `from_config` at construction time,
+together with the reply's runtime objects (`prompt_refresher` and
+`extra_context` always; `artifact_registry`, `review_executor` and
+`context_builder` when the wizard has them).
 Your strategy doesn't have to *use* all of those — but it does have
 to *accept* them. Otherwise the wizard's `_resolve_stage_strategy`
 surfaces a `ConfigurationError` whose underlying cause is a
@@ -2214,6 +2227,10 @@ wizard sub-strategy — the `from_config` signature is the
 load-bearing surface, and the `**kwargs` opt-in is the simplest way
 to be wizard-stage-safe regardless of which collaborators a future
 wizard release decides to forward.
+
+Because every stage reply passes `prompt_refresher` and
+`extra_context`, a strict signature now fails under a wizard stage
+even when the bot forwards no collaborators of its own.
 
 The standalone, no-wizard construction path is unaffected: when no
 caller supplies the extra collaborators, the absorbed `**kwargs` is

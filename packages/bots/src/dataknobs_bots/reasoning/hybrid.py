@@ -25,12 +25,16 @@ pipeline:
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from dataknobs_common.structured_config import StructuredConfigConsumer
 
-from dataknobs_bots.reasoning.base import ReasoningStrategy, StrategyCapabilities
+from dataknobs_bots.reasoning.base import (
+    STAGE_RUNTIME_COMPONENTS,
+    ReasoningStrategy,
+    StrategyCapabilities,
+)
 
 if TYPE_CHECKING:
     from dataknobs_bots.prompts.resolver import PromptResolver
@@ -112,8 +116,17 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
         :meth:`_build_augmented_prompt`. The already-typed
         ``config.grounded`` is passed through
         ``GroundedReasoning.from_config`` without a dict round-trip.
-        The ReAct child takes a typed ``ReActReasoningConfig`` directly
-        (no collaborators).  When a ``knowledge_base`` is injected and
+        The ReAct child is built from a typed ``ReActReasoningConfig``
+        with the wizard's per-reply runtime objects
+        (:data:`~dataknobs_bots.reasoning.base.STAGE_RUNTIME_COMPONENTS`)
+        when this strategy is a wizard stage's: its tools then run with
+        the wizard's ``extra_context``, so a lifecycle tool reaches the
+        wizard.  The stage's ``prompt_refresher`` is wrapped, so every
+        iteration after the first is built on the stage's fresh prompt
+        *with this reply's retrieved context* — handed through bare, it
+        would replace the retrieved context from the second iteration on.
+        A stage strategy is created per reply, so the context the wrapper
+        reads belongs to one reply.  When a ``knowledge_base`` is injected and
         the config does not already declare a ``vector_kb`` source, it
         is auto-wrapped through the grounded child — the same guard the
         former ``from_config`` applied.
@@ -132,12 +145,25 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
             prompt_resolver=prompt_resolver,
             prompt_envelope=prompt_envelope,
         )
-        self._react = ReActReasoning(
+        #: What the current reply retrieved, read by the wrapped refresher.
+        self._retrieved_context = ""
+        runtime = {
+            name: value
+            for name, value in self.components.items()
+            if name in STAGE_RUNTIME_COMPONENTS
+        }
+        stage_refresher: Callable[[], str] | None = runtime.pop("prompt_refresher", None)
+        if stage_refresher is not None:
+            runtime["prompt_refresher"] = lambda: self._build_augmented_prompt(
+                self._retrieved_context, stage_refresher()
+            )
+        self._react = ReActReasoning.from_config(
             ReActReasoningConfig(
                 max_iterations=config.react_max_iterations,
                 verbose=config.react_verbose,
                 store_trace=config.react_store_trace,
-            )
+            ),
+            **runtime,
         )
 
         # Auto-wrap knowledge_base — same guard as GroundedReasoning.
@@ -207,6 +233,8 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
         manager: Any,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        system_prompt_override: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """Execute the hybrid pipeline: grounded retrieval → ReAct tool loop.
@@ -223,6 +251,9 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
             manager: Conversation manager (ReasoningManagerProtocol).
             llm: Bot's main LLM provider.
             tools: Optional tools for the ReAct phase.
+            system_prompt_override: The prompt the retrieved context is
+                built on (a wizard stage's prompt); the conversation's
+                system prompt when ``None``.
             **kwargs: Forwarded to ``manager.complete()``.
         """
         # Defensive clear — same pattern as ReActReasoning.generate().
@@ -232,15 +263,18 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
         # Phase 1: Grounded retrieval (always runs)
         context, provenance = await self._grounded.retrieve_context(manager, llm)
 
-        # Phase 2: Context injection via system_prompt_override
-        augmented_prompt = self._build_augmented_prompt(manager, context)
-        kwargs["system_prompt_override"] = augmented_prompt
+        # Phase 2: Context injection, built on the caller's prompt
+        self._retrieved_context = context
+        augmented_prompt = self._build_augmented_prompt(
+            context, self._base_system_prompt(manager, system_prompt_override)
+        )
 
         # Phase 3: ReAct tool loop
         response = await self._react.generate(
             manager,
             llm,
             tools=tools,
+            system_prompt_override=augmented_prompt,
             **kwargs,
         )
 
@@ -271,6 +305,8 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
         manager: Any,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        system_prompt_override: str | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[Any]:
         """Stream the hybrid pipeline.
@@ -292,9 +328,11 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
         # Phase 1: Grounded retrieval
         context, provenance = await self._grounded.retrieve_context(manager, llm)
 
-        # Phase 2: Context injection
-        augmented_prompt = self._build_augmented_prompt(manager, context)
-        kwargs["system_prompt_override"] = augmented_prompt
+        # Phase 2: Context injection, built on the caller's prompt
+        self._retrieved_context = context
+        augmented_prompt = self._build_augmented_prompt(
+            context, self._base_system_prompt(manager, system_prompt_override)
+        )
 
         if tools:
             # Tools available — must run full ReAct loop (buffered)
@@ -302,6 +340,7 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
                 manager,
                 llm,
                 tools=tools,
+                system_prompt_override=augmented_prompt,
                 **kwargs,
             )
             react_executions = self._react.get_and_clear_tool_executions()
@@ -331,7 +370,9 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
                 yield plan.apply_to_response(None)
             elif plan.effective_style == "hybrid":
                 # Hybrid: stream LLM narrative, then yield template appendix
-                async for chunk in manager.stream_complete(**kwargs):
+                async for chunk in manager.stream_complete(
+                    system_prompt_override=augmented_prompt, **kwargs
+                ):
                     yield chunk
                 from dataknobs_llm import LLMResponse as _LLMResponse
 
@@ -343,7 +384,9 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
                     )
             else:
                 # Conversational: true token streaming
-                async for chunk in manager.stream_complete(**kwargs):
+                async for chunk in manager.stream_complete(
+                    system_prompt_override=augmented_prompt, **kwargs
+                ):
                     yield chunk
 
     # ------------------------------------------------------------------
@@ -382,16 +425,21 @@ class HybridReasoning(StructuredConfigConsumer[HybridReasoningConfig], Reasoning
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _build_augmented_prompt(self, manager: Any, context: str) -> str:
-        """Build system prompt with KB context via grounded's prompt builder.
+    def _build_augmented_prompt(self, context: str, base_prompt: str) -> str:
+        """Build ``base_prompt`` plus KB context via grounded's prompt builder.
 
         When ``context`` is non-empty, delegates to
         :meth:`GroundedReasoning.build_synthesis_system_prompt` so that
         grounding instructions (citation format, parametric knowledge
         policy, custom instructions) from the grounded config are honoured.
-        When ``context`` is empty, returns the base system prompt unchanged.
+        When ``context`` is empty, returns ``base_prompt`` unchanged.
+
+        Args:
+            context: The retrieved context.
+            base_prompt: What the context is built on — the caller's
+                ``system_prompt_override`` or the conversation's system
+                prompt (:meth:`_base_system_prompt`).
         """
-        base_prompt = manager.system_prompt or ""
         if not context.strip():
             return base_prompt
         return self._grounded.build_synthesis_system_prompt(context, base_prompt)

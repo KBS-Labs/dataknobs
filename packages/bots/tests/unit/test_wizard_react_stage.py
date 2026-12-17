@@ -279,7 +279,7 @@ class TestGetMaxIterations:
 
 
 class TestStrategyStageResponse:
-    """Tests for _strategy_stage_response method (full ReAct loop via registry)."""
+    """A stage reply under a ReAct strategy (full loop via the registry)."""
 
     async def _run_strategy_response(
         self,
@@ -288,19 +288,14 @@ class TestStrategyStageResponse:
         stage: dict[str, Any],
         tools: list[Any],
     ) -> Any:
-        """Helper: resolve strategy and delegate to _strategy_stage_response."""
-        strategy = reasoning._resolve_stage_strategy(stage)
-        assert strategy is not None, "Expected a non-single strategy"
-        state = WizardState(current_stage=stage.get("name", "test"), data={})
-        response, *_ = await reasoning._strategy_stage_response(
-            strategy,
-            manager,
-            "Test prompt",
-            stage,
-            state,
-            tools,
+        """Helper: make the stage's reply through the wizard's stage-reply path."""
+        assert reasoning._resolve_stage_strategy(stage) is not None, (
+            "Expected a non-single strategy"
         )
-        return response
+        state = WizardState(current_stage=stage.get("name", "test"), data={})
+        # The stage offers the tools it is given, as a stage listing them does.
+        stage = {**stage, "tools": [t.name for t in tools]}
+        return await reasoning._generate_stage_response(manager, None, stage, state, tools)
 
     @pytest.mark.asyncio
     async def test_react_loop_no_tool_calls_returns_immediately(

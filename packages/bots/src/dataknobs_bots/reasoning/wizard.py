@@ -37,6 +37,7 @@ from dataknobs_llm.conversations.storage import ConversationNode, get_node_by_id
 from dataknobs_llm.tools.context import ToolWizardState
 
 from .base import (
+    STAGE_RUNTIME_COMPONENTS,
     ProcessResult,
     ReasoningManagerProtocol,
     ReasoningStrategy,
@@ -260,13 +261,19 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     #: Collaborators excluded from the inherited
     #: :meth:`StructuredConfigConsumer.forwardable_components` so per-stage
     #: sub-strategies built via :meth:`WizardResponder._resolve_stage_strategy`
-    #: never receive them. Only contains collaborators that are semantically
-    #: *not shareable* with children — today just the outer wizard's FSM
-    #: handle. Shared infrastructure the wizard also consumes (e.g.
+    #: never receive them. Only contains names that are semantically *not
+    #: shareable* with children: the outer wizard's FSM handle, and the
+    #: per-reply runtime objects
+    #: (:data:`~dataknobs_bots.reasoning.base.STAGE_RUNTIME_COMPONENTS`),
+    #: which each stage reply hands its strategy itself — a parent-level
+    #: collaborator under one of those names is never forwarded over the
+    #: reply's own. Shared infrastructure the wizard also consumes (e.g.
     #: ``prompt_resolver``, ``knowledge_base``) is intentionally NOT listed
     #: here: it flows through ``forwardable_components()`` to sub-strategies
     #: that need it.
-    INTERNAL_COMPONENTS: ClassVar[frozenset[str]] = frozenset({"wizard_fsm"})
+    INTERNAL_COMPONENTS: ClassVar[frozenset[str]] = (
+        frozenset({"wizard_fsm"}) | STAGE_RUNTIME_COMPONENTS
+    )
 
     def __init__(
         self,
@@ -4861,27 +4868,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     ) -> ReasoningStrategy | None:
         """Delegate to responder.  See :meth:`WizardResponder._resolve_stage_strategy`."""
         return self._response._resolve_stage_strategy(stage)
-
-    async def _strategy_stage_response(
-        self,
-        strategy: ReasoningStrategy,
-        manager: Any,
-        enhanced_prompt: str,
-        stage: dict[str, Any],
-        state: WizardState,
-        tools: list[Any],
-        metadata: dict[str, Any] | None = None,
-    ) -> tuple[Any, bool, str, bool]:
-        """Delegate to responder.  See :meth:`WizardResponder._strategy_stage_response`."""
-        return await self._response._strategy_stage_response(
-            strategy,
-            manager,
-            enhanced_prompt,
-            stage,
-            state,
-            tools,
-            metadata=metadata,
-        )
 
     def _get_max_iterations(self, stage: dict[str, Any]) -> int:
         """Delegate to responder.  See :meth:`WizardResponder._get_max_iterations`."""

@@ -71,6 +71,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A wizard stage with `reasoning: grounded` replies.** It raised
+  `TypeError` on every turn, because the strategy passed the stage prompt on
+  beside its own synthesis prompt and the manager refused the duplicate
+  keyword. Its synthesis prompt is now built on the stage prompt.
+
+- **A wizard stage's strategy is called with the bot's LLM.** It was called
+  with `llm=None`, so a `grounded` or `hybrid` stage in `intent: {mode:
+  extract}` (the default) could not ask the model for search queries; it
+  logged a warning and searched for the raw message. Its queries are now
+  generated as a top-level strategy's are.
+
 - **A memory bank reads its records' stamps as Unix times whatever its
   database stored.** The S3 backends stamp ISO 8601 text, so a `BankRecord`
   over one carried text in `updated_at`, and on the sync one in `created_at`,
@@ -329,6 +340,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package that lives in.
 
 ### Changed
+
+- **Breaking: a wizard stage's strategy is given the wizard's runtime
+  objects as components.** The stage prompt refresher, the `extra_context`
+  the wizard's tools run with (which carries the lifecycle signal dicts), and
+  the wizard's artifact registry, review executor and context builder are
+  passed to the strategy's `from_config` on every stage reply, named in the
+  new `STAGE_RUNTIME_COMPONENTS` (`dataknobs_bots.reasoning.base`). They were
+  set on the instance as private attributes after construction, and reached
+  only a strategy that happened to have attributes of those names. A strategy
+  built on `StructuredConfigConsumer` reads them from `self.components`. A
+  stage strategy whose `from_config` takes no `**kwargs` now fails when the
+  stage replies, with a hint naming the keys, even where the bot forwards no
+  collaborators. `WizardReasoning.INTERNAL_COMPONENTS` gains the five names,
+  so a parent-level collaborator under one of them is not forwarded.
+
+- **A `hybrid` wizard stage replies on the stage prompt.** It replaced the
+  stage prompt with the bot's system prompt plus what it retrieved, so the
+  stage's goal never reached the model; it now builds what it retrieved onto
+  the stage prompt. Its ReAct loop receives the wizard's runtime objects, so
+  each iteration after the first is built on the stage prompt re-rendered
+  from the wizard's state with this reply's retrieved context, and a
+  lifecycle tool it runs (`complete_wizard`, `restart_wizard`) reaches the
+  wizard.
+
+- **`ReasoningStrategy.generate()` and `stream_generate()` declare a
+  keyword-only `system_prompt_override`**: the system prompt a reply is built
+  on, when the caller has one. A strategy that builds its own prompt builds
+  on `ReasoningStrategy._base_system_prompt(manager, system_prompt_override)`,
+  which falls back to the conversation's system prompt. `grounded` and
+  `hybrid` do; at the top level nothing is passed and both build on the
+  bot's system prompt as before. `GroundedReasoning.resolve_synthesis()`
+  gains `base_prompt`, and `HybridReasoning._build_augmented_prompt()` takes
+  `(context, base_prompt)`.
 
 - **Breaking: a `DynaBot` sends the `temperature` and `max_tokens` a caller
   or its configuration set, and no others.** It filled in `0.7` and `1000`
