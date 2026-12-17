@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Union
 
 from .llm.base import (
     AsyncLLMProvider,
+    LLMConfig,
     LLMMessage,
     LLMResponse,
     LLMStreamResponse,
@@ -956,6 +957,10 @@ class CapturingProvider(AsyncLLMProvider):
     def embedding_overflow_policy(self) -> str:
         """The wrapped provider's, so capturing does not change what is honoured."""
         return self._delegate.embedding_overflow_policy()
+
+    def prompt_overflow_policy(self, config: LLMConfig | None = None) -> str:
+        """The wrapped provider's, so capturing does not change what is honoured."""
+        return self._delegate.prompt_overflow_policy(config)
 
     def supports_response_schema(self) -> bool:
         """The wrapped provider's, so capturing does not change what is honoured."""

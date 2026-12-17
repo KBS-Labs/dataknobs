@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`LLMConfig.prompt_overflow`: what a chat request does with a prompt
+  longer than the window.** `"refuse"` (the default) raises
+  `ContextLengthExceededError`; `"truncate"` lets the provider cut the
+  prompt, logs one `WARNING` with the model and both counts (never the
+  prompt) and sets `metadata["prompt_truncated"] = {"prompt_tokens": N,
+  "context_window": M}` on the response, or on the final chunk when
+  streaming. Honoured or refused by name, never ignored, as
+  `embedding_overflow` is: Ollama and `EchoProvider` honour `"truncate"`;
+  OpenAI, Anthropic, Bedrock and HuggingFace refuse it with
+  `ValidationError` before any request. `LLMProvider.prompt_overflow_policy()`
+  says which, and a wrapping provider answers from the provider it wraps. An
+  unknown value is refused when the config is built. It is a per-call
+  override (`ALLOWED_CONFIG_OVERRIDES`). Exported with `PromptOverflow` and
+  `PROMPT_OVERFLOW_POLICIES`.
+- **`ContextLengthExceededError.prompt_tokens` and `.context_window`**: the
+  prompt's length and the window it was refused against, where the provider
+  can state them (Ollama's chat refusal, `EchoProvider`); `None` otherwise.
+  Both are optional keyword arguments, so constructing the error from a
+  message alone still works.
+- **Ollama `options["num_ctx"]`**: the window a chat request asks the server
+  to load, a positive whole number (an `int` or a string of digits). Anything
+  else is refused with `ValidationError` when the provider is built, or
+  before a call is sent when it comes through `config_overrides`. With it
+  set, `get_constraints().max_input_tokens` is the smaller of the model's
+  trained window and `num_ctx`, so a budget read from it (ReAct's history
+  compaction) matches the window the request runs in; the model profile's
+  `context_window` still reports the trained window.
+- **`EchoProvider` `options["prompt_window"]`**: a synthetic chat window,
+  counted in words across the conversation. A longer conversation is refused
+  under `"refuse"`, and under `"truncate"` answered from its last words and
+  reported, so a caller that compacts on an overflow can be tested offline.
+  Without it, Echo behaves as before.
+
 - **A classifier config that does not fit its class names the classifier.**
   `create_intent_classifier` and `create_intent_classifier_async` raise the
   `PluginConfigError` a `PluginRegistry` builds for a refusal
@@ -308,6 +341,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synchronous helpers still answer over it.
 
 ### Changed
+
+- **Breaking: an Ollama chat whose prompt is longer than the loaded window
+  raises `ContextLengthExceededError`** (a `ValidationError`), from
+  `complete` and from `stream_complete` before any chunk. It used to return an
+  answer to whatever part of the prompt the server kept, because a chat
+  request did not say `truncate`, and the server cuts silently when it is not
+  told otherwise. Every chat request now sends `truncate: false`. To keep
+  long prompts working, raise `options["num_ctx"]`, compact the history, or
+  set `prompt_overflow="truncate"` to have them cut and reported. A refused
+  prompt is logged at `DEBUG`, not `ERROR`, since the typed error is the
+  signal. `truncate: false` covers the prompt only: a long *answer* can still
+  run past the window, because the server shifts its context as it generates.
+- **Ollama `stream_complete` with tools, on a model without tool support,
+  raises `ToolsNotSupportedError`**, as `complete` does, where it used to
+  raise a plain `ValidationError`.
 
 - **Every aware timestamp the llm package writes reads
   `dataknobs_common.clock`**, so `use_clock` fixes it in a test: prompt

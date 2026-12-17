@@ -10,6 +10,7 @@ import hashlib
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Union, AsyncIterator
 
 from ..base import (
@@ -117,6 +118,11 @@ class EchoProvider(AsyncLLMProvider):
     # the gate, the report, the vector identity --- is testable offline.
     _embedding_overflow_policies = frozenset({"refuse", "truncate"})
 
+    # Both prompt-overflow policies too, against a synthetic chat window
+    # (``options["prompt_window"]``), so a refusal a real server would make
+    # can be driven offline --- by a caller that compacts on it, say.
+    _prompt_overflow_policies = frozenset({"refuse", "truncate"})
+
     # Accepts a schema, as the providers it stands in for in tests do, so a
     # consumer's test does not see a refusal production would not raise. It
     # constrains nothing: a scripted response is returned as scripted.
@@ -178,6 +184,10 @@ class EchoProvider(AsyncLLMProvider):
         # (the default) is no window at all.
         window = llm_config.options.get("embedding_window")
         self.embedding_window: int | None = None if window is None else int(window)
+        # A synthetic window for complete() and stream_complete(), counted in
+        # words across the conversation; ``None`` (the default) is no window.
+        window = llm_config.options.get("prompt_window")
+        self.prompt_window: int | None = None if window is None else int(window)
         self.mock_tokens = llm_config.options.get("mock_tokens", True)
         self.stream_delay = llm_config.options.get("stream_delay", 0.0)  # seconds per char
 
@@ -698,16 +708,26 @@ class EchoProvider(AsyncLLMProvider):
 
         Returns:
             LLMResponse (scripted or echo)
+
+        Raises:
+            ContextLengthExceededError: ``options["prompt_window"]`` is set,
+                the conversation has more words than it, and the policy is
+                ``"refuse"``.
         """
         if not self._is_initialized:
             await self.initialize()
 
         # Get runtime config (with overrides applied if provided)
         runtime_config = self._get_runtime_config(config_overrides)
+        truncate = self.prompt_overflow_policy(runtime_config) == "truncate"
 
         # Convert to message list
         if isinstance(messages, str):
             messages = [LLMMessage(role="user", content=messages)]
+
+        messages, prompt_truncated = self._fit_prompt_window(
+            messages, runtime_config.model, truncate=truncate
+        )
 
         # Simulate provider response latency (0.0 = no delay).
         delay = self._resolve_delay_seconds(messages)
@@ -778,6 +798,11 @@ class EchoProvider(AsyncLLMProvider):
             )
 
         response = self._analyze_response(response)
+        if prompt_truncated is not None:
+            # A copy, so a scripted response reused across calls is not marked.
+            response = replace(
+                response, metadata={**response.metadata, "prompt_truncated": prompt_truncated}
+            )
 
         # Validate tool_calls vs tools consistency
         if self._strict_tools and getattr(response, "tool_calls", None) and not tools:
@@ -821,7 +846,8 @@ class EchoProvider(AsyncLLMProvider):
             **kwargs: Additional parameters (ignored)
 
         Yields:
-            Streaming response chunks with tool_calls on final chunk
+            Streaming response chunks with tool_calls on final chunk, and
+            ``metadata["prompt_truncated"]`` there when the prompt was cut.
         """
         if not self._is_initialized:
             await self.initialize()
@@ -829,6 +855,12 @@ class EchoProvider(AsyncLLMProvider):
         # Get full response (forwards tools to complete())
         response = await self.complete(
             messages, config_overrides=config_overrides, tools=tools, **kwargs
+        )
+
+        final_metadata = (
+            {"prompt_truncated": response.metadata["prompt_truncated"]}
+            if "prompt_truncated" in response.metadata
+            else {}
         )
 
         # Handle empty content (e.g. tool_call_response with content="")
@@ -841,6 +873,7 @@ class EchoProvider(AsyncLLMProvider):
                 usage=response.usage,
                 tool_calls=response.tool_calls,
                 model=response.model,
+                metadata=final_metadata,
             )
             return
 
@@ -856,6 +889,7 @@ class EchoProvider(AsyncLLMProvider):
                 usage=response.usage if is_final else None,
                 tool_calls=response.tool_calls if is_final else None,
                 model=response.model if is_final else None,
+                metadata=final_metadata if is_final else {},
             )
 
             # Optional delay for realistic streaming
@@ -863,6 +897,52 @@ class EchoProvider(AsyncLLMProvider):
                 import asyncio
 
                 await asyncio.sleep(self.stream_delay)
+
+    def _fit_prompt_window(
+        self, messages: List[LLMMessage], model: str, *, truncate: bool
+    ) -> tuple[List[LLMMessage], Dict[str, Any] | None]:
+        """Hold a conversation to ``options["prompt_window"]``, counted in words.
+
+        Synthetic, as the embedding window is: it claims nothing about how any
+        server counts or cuts. A conversation that fits, or no window at all,
+        is returned unchanged. Over the window, ``"refuse"`` raises and
+        ``"truncate"`` keeps the last *window* words --- whole messages from the
+        end, then the tail of the one at the boundary --- and reports the cut.
+
+        Returns:
+            The messages to answer, and the ``metadata["prompt_truncated"]``
+            value when they were cut.
+
+        Raises:
+            ContextLengthExceededError: Over the window, and not *truncate*.
+        """
+        window = self.prompt_window
+        if window is None:
+            return messages, None
+        counts = [len((message.content or "").split()) for message in messages]
+        total = sum(counts)
+        if total <= window:
+            return messages, None
+        if not truncate:
+            raise ContextLengthExceededError(
+                f"EchoProvider prompt has {total} words, over the {window}-word window",
+                prompt_tokens=total,
+                context_window=window,
+            )
+        kept: List[LLMMessage] = []
+        budget = window
+        for message, count in zip(reversed(messages), reversed(counts), strict=True):
+            if budget <= 0:
+                break
+            if count <= budget:
+                kept.append(message)
+                budget -= count
+            else:
+                tail = " ".join((message.content or "").split()[-budget:])
+                kept.append(replace(message, content=tail))
+                budget = 0
+        kept.reverse()
+        return kept, self._report_prompt_truncated(model, total, window)
 
     async def embed(
         self, texts: Union[str, List[str]], **kwargs: Any

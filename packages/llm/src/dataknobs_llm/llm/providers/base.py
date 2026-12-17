@@ -11,6 +11,7 @@ from dataknobs_common import SyncBridgeAdapter, SyncLoopBridge
 
 from ..base import (
     AsyncLLMProvider,
+    LLMConfig,
     LLMMessage,
     LLMResponse,
     LLMStreamResponse,
@@ -259,6 +260,10 @@ class SyncProviderAdapter(SyncBridgeAdapter):
     def embedding_overflow_policy(self) -> str:
         """The overflow policy the async provider honours, or its refusal by name."""
         return self.async_provider.embedding_overflow_policy()
+
+    def prompt_overflow_policy(self, config: LLMConfig | None = None) -> str:
+        """The prompt-overflow policy the async provider honours, or its refusal by name."""
+        return self.async_provider.prompt_overflow_policy(config)
 
     def supports_response_schema(self) -> bool:
         """Whether the async provider's requests can constrain a reply to a schema."""

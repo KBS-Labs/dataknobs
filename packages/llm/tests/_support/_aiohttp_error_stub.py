@@ -13,6 +13,7 @@ Underscore-prefixed so pytest does not collect it as a test module.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any
 
 import aiohttp
@@ -42,11 +43,31 @@ def make_client_response_error(
     )
 
 
+class _StreamedLines:
+    """Stand-in for ``ClientResponse.content`` iterated line by line.
+
+    ``async for line in response.content`` yields the body's lines as bytes,
+    each ending in a newline, as aiohttp's ``StreamReader`` does.
+    """
+
+    def __init__(self, lines: list[str]) -> None:
+        self._lines = [f"{line}\n".encode() for line in lines]
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._iterate()
+
+    async def _iterate(self) -> AsyncIterator[bytes]:
+        for line in self._lines:
+            yield line
+
+
 class FakeResponse:
     """Stand-in for an ``aiohttp.ClientResponse``.
 
     ``raise_for_status()`` raises *raise_exc* when set (a real
     ``ClientResponseError``); ``text()`` / ``json()`` return the scripted body.
+    *lines*, when given, is a streamed body (NDJSON, one object per line)
+    served through ``content``.
     """
 
     def __init__(
@@ -56,11 +77,13 @@ class FakeResponse:
         text: str = "",
         json_data: Any = None,
         raise_exc: Exception | None = None,
+        lines: list[str] | None = None,
     ) -> None:
         self.status = status
         self._text = text
         self._json = json_data
         self._raise_exc = raise_exc
+        self.content = _StreamedLines(lines or [])
 
     async def text(self) -> str:
         return self._text

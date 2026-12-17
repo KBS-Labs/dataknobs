@@ -700,6 +700,16 @@ EmbeddingOverflow = Literal["refuse", "truncate"]
 #: The values :data:`EmbeddingOverflow` admits, in the order they are listed.
 EMBEDDING_OVERFLOW_POLICIES: tuple[str, ...] = get_args(EmbeddingOverflow)
 
+#: What a chat request does with a prompt longer than the window.
+#: ``"refuse"`` raises :class:`~dataknobs_llm.exceptions.ContextLengthExceededError`;
+#: ``"truncate"`` lets the provider cut the prompt and report the cut. A separate
+#: alias from :data:`EmbeddingOverflow`, so neither setting reads as the other.
+#: See :attr:`LLMConfig.prompt_overflow`.
+PromptOverflow = Literal["refuse", "truncate"]
+
+#: The values :data:`PromptOverflow` admits, in the order they are listed.
+PROMPT_OVERFLOW_POLICIES: tuple[str, ...] = get_args(PromptOverflow)
+
 #: How many cut positions one truncation warning lists. Every cut is counted;
 #: past this many the rest are summarised as "and N more", so an ingest batch
 #: of thousands of long texts still logs one readable line.
@@ -919,6 +929,14 @@ class LLMConfig(StructuredConfig):
     # embeddings so it cannot be read as a policy for chat, which it is not.
     embedding_overflow: EmbeddingOverflow = "refuse"
 
+    # What a chat request (``complete`` / ``stream_complete``) does with a
+    # prompt longer than the window. ``"refuse"`` (the default) raises
+    # ``ContextLengthExceededError``; ``"truncate"`` lets the provider cut the
+    # prompt, logs one warning and sets ``metadata["prompt_truncated"]`` on the
+    # response. A provider whose API cannot be told to cut refuses
+    # ``"truncate"`` by name (``LLMProvider.prompt_overflow_policy``).
+    prompt_overflow: PromptOverflow = "refuse"
+
     # Capability overrides — when set, these override the provider's
     # auto-detected capabilities.  Accepts string values matching
     # ModelCapability enum names (e.g. "json_mode", "function_calling").
@@ -958,7 +976,7 @@ class LLMConfig(StructuredConfig):
     # ``clone`` and ``generation_params`` below are LLM-specific and retained.
 
     def __post_init__(self) -> None:
-        """Refuse an ``embedding_overflow`` or ``response_schema`` no provider could send.
+        """Refuse an overflow policy or ``response_schema`` no provider could send.
 
         Checked here, when the config is built, so a typo fails where it was
         written rather than as a provider refusing an unknown policy on its
@@ -968,14 +986,21 @@ class LLMConfig(StructuredConfig):
 
         Raises:
             ValidationError: *embedding_overflow* is not one of
-                :data:`EMBEDDING_OVERFLOW_POLICIES`, or *response_schema* is
-                not a non-empty mapping that serializes as JSON.
+                :data:`EMBEDDING_OVERFLOW_POLICIES`, *prompt_overflow* is not
+                one of :data:`PROMPT_OVERFLOW_POLICIES`, or *response_schema*
+                is not a non-empty mapping that serializes as JSON.
         """
         if self.embedding_overflow not in EMBEDDING_OVERFLOW_POLICIES:
             raise ValidationError(
                 f"embedding_overflow must be one of "
                 f"{', '.join(repr(p) for p in EMBEDDING_OVERFLOW_POLICIES)}; "
                 f"got {self.embedding_overflow!r}"
+            )
+        if self.prompt_overflow not in PROMPT_OVERFLOW_POLICIES:
+            raise ValidationError(
+                f"prompt_overflow must be one of "
+                f"{', '.join(repr(p) for p in PROMPT_OVERFLOW_POLICIES)}; "
+                f"got {self.prompt_overflow!r}"
             )
         if self.response_schema is not None:
             _check_response_schema(self.response_schema)
@@ -1068,6 +1093,7 @@ _CONTEXT_LENGTH_MARKERS: frozenset[str] = frozenset(
         "too many input tokens",  # Bedrock variant
         "context window",  # generic
         "exceeds the context length",  # Ollama, /api/embed
+        "exceeds the available context size",  # Ollama /api/chat (llama.cpp wording)
     }
 )
 
@@ -1189,6 +1215,13 @@ class LLMProvider(ABC):
     #: provider whose API can be told to truncate declares ``"truncate"`` too.
     #: :meth:`embedding_overflow_policy` refuses the rest by name.
     _embedding_overflow_policies: ClassVar[frozenset[str]] = frozenset({"refuse"})
+
+    #: The :data:`PromptOverflow` policies this provider's chat requests can
+    #: carry out. ``{"refuse"}`` by default, for the same reason as
+    #: :attr:`_embedding_overflow_policies`: a vendor that cannot be told to
+    #: cut a prompt refuses an over-long one itself.
+    #: :meth:`prompt_overflow_policy` refuses the rest by name.
+    _prompt_overflow_policies: ClassVar[frozenset[str]] = frozenset({"refuse"})
 
     #: Whether this provider's requests can constrain a reply to
     #: :attr:`LLMConfig.response_schema`. ``False`` by default, so a provider
@@ -1425,12 +1458,35 @@ class LLMProvider(ABC):
             # Named, unlike the other 400s: this is the one the caller can act
             # on (compact history, switch model), and naming it needs none of
             # the vendor's words — the type is already decided by here.
+            prompt_tokens, context_window = self._context_length_details(detail)
             return ContextLengthExceededError(
-                f"{message}: request exceeds the model's context window"
+                f"{message}: request exceeds the model's context window",
+                prompt_tokens=prompt_tokens,
+                context_window=context_window,
             )
         if status == 400:
             return ValidationError(message)
         return OperationError(message)  # 401/403 and everything else
+
+    def _context_length_details(self, detail: str) -> tuple[int | None, int | None]:
+        """Read ``(prompt_tokens, context_window)`` from a vendor's overflow wording.
+
+        Called by :meth:`_dataknobs_error_for_status` once an error is known to
+        be an overflow, so the counts reach the caller as
+        :attr:`~dataknobs_llm.exceptions.ContextLengthExceededError.prompt_tokens`
+        and ``.context_window`` while the vendor's words stay out of the
+        message. ``(None, None)`` by default: a provider overrides this only
+        for a wording measured against its vendor, since a pattern pinned to a
+        wording the vendor never sends would report nothing and pass its tests.
+
+        Args:
+            detail: The vendor's rendering of the failure, as passed to
+                :meth:`_dataknobs_error_for_status`.
+
+        Returns:
+            The prompt's length and the window, each ``None`` when not stated.
+        """
+        return None, None
 
     def _translate_api_error(self, exc: Exception) -> Exception | None:
         """Translate a raw vendor SDK error into a dataknobs exception.
@@ -1995,6 +2051,69 @@ class LLMProvider(ABC):
             f"or use a provider that can."
         )
 
+    # ---- Prompt overflow --------------------------------------------------
+    # The chat counterpart of the embedding rule above: what an over-long
+    # prompt becomes is the config's to say (LLMConfig.prompt_overflow),
+    # honoured or refused by name. The gate is called from
+    # ``_shape_request_params``, so every provider's request builder refuses
+    # before anything is sent and both chat methods agree.
+
+    def prompt_overflow_policy(self, config: LLMConfig | None = None) -> str:
+        """The configured prompt-overflow policy, if this provider can carry it out.
+
+        Public because a provider that wraps another answers with the wrapped
+        provider's, as for :meth:`embedding_overflow_policy`.
+
+        Args:
+            config: The config the request is made under, with any per-call
+                ``config_overrides`` applied; ``self.config`` when ``None``.
+                Taken because the setting can be overridden per call.
+
+        Returns:
+            ``"refuse"`` or ``"truncate"``.
+
+        Raises:
+            ValidationError: The policy is not in :attr:`_prompt_overflow_policies`.
+        """
+        cfg = config if config is not None else self.config
+        policy = getattr(cfg, "prompt_overflow", "refuse")
+        if policy in self._prompt_overflow_policies:
+            return str(policy)
+        model = getattr(cfg, "model", None) or "unknown"
+        raise ValidationError(
+            f"{type(self).__name__} cannot {policy} a prompt for {model}: its API "
+            f"has no way to be told to. Set `prompt_overflow` to one of "
+            f"{', '.join(repr(p) for p in sorted(self._prompt_overflow_policies))}, "
+            f"or use a provider that can."
+        )
+
+    def _report_prompt_truncated(
+        self, model: str, prompt_tokens: int | None, context_window: int | None
+    ) -> Dict[str, Any]:
+        """Log one cut prompt, and return what a response's metadata carries.
+
+        Counts only, never the prompt: it is the caller's. At ``WARNING``
+        because a reply to a cut prompt answers less than was asked, with
+        nothing else to show it.
+
+        Args:
+            model: The model the request went to.
+            prompt_tokens: How long the prompt was, where known.
+            context_window: The window it was cut to, where known.
+
+        Returns:
+            The value for ``metadata["prompt_truncated"]``.
+        """
+        logger.warning(
+            "%s truncated a prompt of %s token(s) for %s to its %s-token window; "
+            "the reply answers only what was kept",
+            type(self).__name__,
+            "an unknown number of" if prompt_tokens is None else prompt_tokens,
+            model,
+            "unknown" if context_window is None else context_window,
+        )
+        return {"prompt_tokens": prompt_tokens, "context_window": context_window}
+
     # ---- Response schema --------------------------------------------------
     # A stated ``response_schema`` follows the overflow rule: honoured or
     # refused by name, never ignored. The gate lives in
@@ -2129,6 +2248,8 @@ class LLMProvider(ABC):
         or refused: a provider that cannot send one refuses it here, before any
         request, and where one is set a per-call ``response_format`` kwarg is
         dropped with a warning, because the schema is the narrower request.
+        A stated :attr:`LLMConfig.prompt_overflow` is checked here too
+        (:meth:`prompt_overflow_policy`), so it is refused before any request.
 
         Args:
             config: Runtime config (with any ``config_overrides`` applied).
@@ -2141,9 +2262,11 @@ class LLMProvider(ABC):
 
         Raises:
             ValidationError: *config* states a ``response_schema`` this
-                provider cannot send.
+                provider cannot send, or a ``prompt_overflow`` it cannot carry
+                out.
         """
         self._refuse_unsupported_response_schema(config)
+        self.prompt_overflow_policy(config)
         if extra and config.response_schema is not None and "response_format" in extra:
             logger.warning(
                 "%s: dropping the per-call response_format %r because response_schema "
@@ -2299,6 +2422,7 @@ class ConfigOverrideMixin:
         "logit_bias",
         "response_format",
         "response_schema",
+        "prompt_overflow",
         # Function calling (dynamic)
         "functions",
         "function_call",

@@ -421,6 +421,10 @@ class CachingEmbedProvider(AsyncLLMProvider):
         """
         return self._inner.embedding_overflow_policy()
 
+    def prompt_overflow_policy(self, config: LLMConfig | None = None) -> str:
+        """The inner provider's, since the inner sends every completion this serves."""
+        return self._inner.prompt_overflow_policy(config)
+
     def supports_response_schema(self) -> bool:
         """The inner provider's, since the inner sends every completion this serves."""
         return self._inner.supports_response_schema()
