@@ -414,12 +414,17 @@ class ReActReasoning(
         await manager.branch_from(truncated_node_id)
         # Merge the larger budget into any caller-supplied overrides rather
         # than passing a second ``llm_config_overrides`` (kwargs may already
-        # carry one); the retry's max_tokens wins.
+        # carry one); the retry's max_tokens wins. A ``max_tokens`` keyword is
+        # dropped: given beside the override with another value, the provider
+        # would refuse the call.
         retry_overrides = {
             **(kwargs.get("llm_config_overrides") or {}),
             "max_tokens": budget,
         }
-        retry_kwargs = {**kwargs, "llm_config_overrides": retry_overrides}
+        retry_kwargs = {
+            **{k: v for k, v in kwargs.items() if k != "max_tokens"},
+            "llm_config_overrides": retry_overrides,
+        }
         try:
             retry = await manager.complete(tools=tools, **retry_kwargs)
         except Exception as e:

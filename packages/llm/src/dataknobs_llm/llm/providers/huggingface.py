@@ -130,6 +130,9 @@ _HF_HEURISTIC_SOURCE = CallableModelMetadataSource("hf_heuristic", _hf_heuristic
 class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
     """HuggingFace Inference API provider."""
 
+    #: The generation settings its requests carry: what ``_build_hf_parameters`` reads.
+    sent_config_fields = frozenset({"temperature", "max_tokens", "top_p"})
+
     def __init__(
         self,
         config: Union[LLMConfig, "Config", Dict[str, Any]],
@@ -286,7 +289,9 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects (not supported — raises
                 ToolsNotSupportedError if provided)
-            **kwargs: Additional provider-specific parameters
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; any other is refused by name, since this provider
+                sends no other parameter (:meth:`_resolve_call`).
         """
         if tools:
             from ...exceptions import ToolsNotSupportedError
@@ -299,8 +304,9 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings: config-field keywords applied as overrides. This
+        # provider sends no other keyword, so any other is refused here.
+        runtime_config, _ = self._resolve_call(config_overrides, kwargs)
 
         # Convert to prompt
         if isinstance(messages, str):
@@ -351,7 +357,9 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects (not supported — raises
                 ToolsNotSupportedError if provided)
-            **kwargs: Additional provider-specific parameters
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; any other is refused by name, since this provider
+                sends no other parameter (:meth:`_resolve_call`).
         """
         # Simulate streaming by yielding complete response (tools forwarded to
         # complete(), which raises ToolsNotSupportedError if tools are passed)

@@ -51,7 +51,8 @@ class TestDynaBot:
         bot = await DynaBot.from_config(config)
         assert bot is not None
         assert bot.default_temperature == 0.7
-        assert bot.default_max_tokens == 1000
+        # Not configured, so not invented: the provider's own budget applies.
+        assert bot.default_max_tokens is None
 
     @pytest.mark.asyncio
     async def test_from_config_with_memory(self):

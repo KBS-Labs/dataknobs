@@ -40,7 +40,7 @@ from dataknobs_llm.llm.base import LLMConfig
 from dataknobs_llm.llm.providers import anthropic as anthropic_module
 from dataknobs_llm.llm.providers.anthropic import AnthropicProvider
 
-from _anthropic_stubs import make_anthropic_response
+from _anthropic_stubs import as_sent, make_anthropic_response
 
 
 # ---------------------------------------------------------------------------
@@ -81,7 +81,7 @@ class _RaisingClient:
         self.messages = self
 
     async def create(self, **kwargs: Any) -> object:
-        self.calls.append(dict(kwargs))
+        self.calls.append(as_sent("create", kwargs))
         outcome = self._outcomes.pop(0) if self._outcomes else None
         if outcome is not None:
             raise outcome
@@ -126,7 +126,7 @@ class _RaisingStreamClient:
         self.messages = self
 
     def stream(self, **kwargs: Any) -> _StreamCtx:
-        self.calls.append(dict(kwargs))
+        self.calls.append(as_sent("stream", kwargs))
         outcome = self._outcomes.pop(0) if self._outcomes else None
         return _StreamCtx(outcome)
 

@@ -85,6 +85,27 @@ _provider_registry: PluginRegistry[AsyncLLMProvider] = PluginRegistry(
 )
 
 
+def option_key_readers() -> dict[str, tuple[str, ...]]:
+    """Every ``LLMConfig.options`` key a registered provider reads, and who reads it.
+
+    Built from each registered provider's ``option_keys``, so it includes a
+    consumer's provider registered through
+    :meth:`LLMProviderFactory.register_provider` that declares its own. A
+    provider that refuses an ``options`` key it does not read asks this
+    first: a key some other provider reads is a config written for that
+    provider, or for several, and is tolerated rather than refused.
+
+    Returns:
+        Each key, mapped to the sorted family keys of the providers that read it.
+    """
+    readers: dict[str, list[str]] = {}
+    for name in sorted(_provider_registry.list_keys()):
+        factory = _provider_registry.get_factory(name)
+        for key in getattr(factory, "option_keys", ()):
+            readers.setdefault(key, []).append(name)
+    return {key: tuple(names) for key, names in readers.items()}
+
+
 def _resolve_llm_config_cls(
     raw: Mapping[str, Any],
 ) -> type[StructuredConfig] | None:
@@ -563,4 +584,5 @@ __all__ = [
     "reads_nested_embedding",
     "FLAT_EMBEDDING_PASSTHROUGHS",
     "normalize_llm_config",
+    "option_key_readers",
 ]

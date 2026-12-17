@@ -3,15 +3,17 @@
 The request-shaping *primitives* have long been shared on the base
 (``LLMProvider._apply_request_constraints`` in canonical config space,
 ``LLMProvider._apply_param_remaps`` at the wire). The *orchestration* around
-them — resolve constraints once, split per-call kwargs into shaped-field folds
-vs wire-only passthroughs, run the canonical drop/clamp — was re-implemented
+them — resolve constraints once, separate per-call kwargs from the config,
+run the canonical drop/clamp — was re-implemented
 verbatim in each provider's build method (two providers carried a byte-identical
 ``shaped_fields`` split, the other three re-derived the resolve→shape spine).
 
 That orchestration is now a single base method,
 ``LLMProvider._shape_request_params(config, extra) -> _ShapedRequest``, and every
 provider's build method routes through it, supplying only its vendor-specific
-wire assembly + the final ``_apply_param_remaps``.
+wire assembly + the final ``_apply_param_remaps``. A config-field keyword is
+applied before it, as a per-call override, by ``_resolve_call``; the parity
+pins below go through that the way ``complete`` does.
 
 This module has three parts:
 
@@ -23,7 +25,7 @@ This module has three parts:
   mocks — real provider instances, real adapters; the build methods are pure
   (no network), so they are exercised directly.
 - **Unit block** (``TestShapeRequestParams``): the shared method's own contract
-  — the shaped-field fold vs wire-only split, ``extra=None`` → empty
+  — a config field in ``extra`` refused, wire-only kwargs returned, ``extra=None`` → empty
   ``wire_extra``, resolve-once, and the ``constraints`` object threaded back.
 - **Recurrence guard** (``TestOrchestrationSharedOnBase``): a structural guard,
   modeled on ``test_profile_detection_mixin_adoption.py``. Because the build
@@ -40,7 +42,10 @@ import inspect
 import re
 from typing import Any
 
-from dataknobs_llm.llm.base import LLMConfig, LLMProvider, _ShapedRequest
+import pytest
+
+from dataknobs_common.exceptions import ValidationError
+from dataknobs_llm.llm.base import AsyncLLMProvider, LLMConfig, LLMProvider, _ShapedRequest
 from dataknobs_llm.llm.providers.anthropic import AnthropicProvider
 from dataknobs_llm.llm.providers.bedrock import BedrockProvider
 from dataknobs_llm.llm.providers.huggingface import HuggingFaceProvider
@@ -83,6 +88,12 @@ def _huggingface(model: str, **cfg: Any) -> HuggingFaceProvider:
     return HuggingFaceProvider(LLMConfig(provider="huggingface", model=model, **cfg))
 
 
+def _resolved(p: AsyncLLMProvider, **kwargs: Any) -> tuple[LLMConfig, dict[str, Any]]:
+    """A call's config and wire-only kwargs, resolved as ``complete`` resolves them."""
+    config, wire = p._resolve_call(None, kwargs)
+    return config, wire
+
+
 # ---------------------------------------------------------------------------
 # Parity pins — byte-identical cross-provider output (P1-P8)
 # ---------------------------------------------------------------------------
@@ -92,7 +103,7 @@ class TestRequestShapingParity:
     """The hoist is byte-identical: every provider shapes exactly as before."""
 
     def test_p1_openai_folds_clamps_and_remaps_shaped_kwarg(self) -> None:
-        """P1: an over-ceiling ``max_tokens`` kwarg is folded → clamped → remapped.
+        """P1: an over-ceiling ``max_tokens`` kwarg is applied → clamped → remapped.
 
         The reasoning family clamps to its ceiling, drops ``temperature``, and
         renames ``max_tokens`` -> ``max_completion_tokens``; the raw canonical key
@@ -101,7 +112,7 @@ class TestRequestShapingParity:
         p = _openai(_OPENAI_REASONING)
         ceiling = p.get_constraints().max_tokens_ceiling
         assert ceiling is not None
-        wire = p._build_api_kwargs(p.config, {"max_tokens": ceiling + 50_000})
+        wire = p._build_api_kwargs(*_resolved(p, max_tokens=ceiling + 50_000))
         assert wire["max_completion_tokens"] == ceiling
         assert "max_tokens" not in wire
         assert wire.get("temperature") is None
@@ -109,7 +120,7 @@ class TestRequestShapingParity:
     def test_p2_openai_wire_only_kwargs_pass_through(self) -> None:
         """P2: wire-only kwargs ride through untouched (the ``wire_extra`` merge).
 
-        ``user`` (a genuine wire-only param) and a ``response_format`` dict
+        ``n`` (a genuine wire-only param) and a ``response_format`` dict
         (richer than the narrow ``str`` config field) are not shaped fields, so
         they land on the wire verbatim. This pins passthrough, not merge order:
         the merge point is unobservable through the public build method here,
@@ -118,8 +129,8 @@ class TestRequestShapingParity:
         """
         p = _openai(_OPENAI_REASONING)
         rf = {"type": "json_object"}
-        wire = p._build_api_kwargs(p.config, {"user": "u", "response_format": rf})
-        assert wire["user"] == "u"
+        wire = p._build_api_kwargs(p.config, {"n": 2, "response_format": rf})
+        assert wire["n"] == 2
         assert wire["response_format"] == rf
 
     def test_p3_bedrock_drops_rejected_and_merges_wire_only_last(self) -> None:
@@ -142,19 +153,18 @@ class TestRequestShapingParity:
         p = _bedrock(_BEDROCK_CLAUDE45)
         ceiling = p.get_constraints().max_tokens_ceiling
         assert ceiling is not None
-        req = p._build_converse_request("hi", p.config, None, {"max_tokens": ceiling + 10_000})
+        config, wire = _resolved(p, max_tokens=ceiling + 10_000)
+        req = p._build_converse_request("hi", config, None, wire)
         assert req["inferenceConfig"]["maxTokens"] == ceiling
 
     def test_p4_bedrock_system_and_guardrail_read_unshaped_fields(self) -> None:
-        """P4: ``system`` / guardrail reflect the config after a shaped fold.
+        """P4: ``system`` / guardrail reflect the config after a shaped ``max_tokens``.
 
-        The Bedrock preservation subtlety: after the hoist the local
-        ``runtime_config`` is no longer reassigned to the folded clone, so
-        ``adapt_messages(system_prompt=...)`` and ``_guardrail_config(...)`` read
-        the original config. This is byte-identical because folding only ever
-        moves *shaped* fields (sampling / ``max_tokens``), never ``system_prompt``
-        or any guardrail field — so folded-vs-original agree on exactly the fields
-        these two calls read. A shaped ``max_tokens`` fold is present to force the
+        The Bedrock preservation subtlety: ``adapt_messages(system_prompt=...)``
+        and ``_guardrail_config(...)`` read the unshaped runtime config, not the
+        shaped clone. This is byte-identical because shaping only ever moves
+        *shaped* fields (sampling / ``max_tokens``), never ``system_prompt`` or
+        any guardrail field. A per-call ``max_tokens`` is present to force the
         clone path; ``system`` and ``guardrailConfig`` must still land.
         """
         p = _bedrock(
@@ -166,13 +176,14 @@ class TestRequestShapingParity:
                 "guardrail_version": "DRAFT",
             },
         )
-        req = p._build_converse_request("hi", p.config, None, {"max_tokens": 512})
+        config, wire = _resolved(p, max_tokens=512)
+        req = p._build_converse_request("hi", config, None, wire)
         assert req["system"] == [{"text": "SYS"}]
         assert req["guardrailConfig"] == {
             "guardrailIdentifier": "gid-1",
             "guardrailVersion": "DRAFT",
         }
-        # The shaped fold still took effect on the sampling side.
+        # The per-call max_tokens still took effect on the sampling side.
         assert req["inferenceConfig"]["maxTokens"] == 512
 
     def test_p5_anthropic_drops_temperature(self) -> None:
@@ -216,21 +227,26 @@ class TestShapeRequestParams:
         assert isinstance(result, _ShapedRequest)
         assert result._fields == ("config", "wire_extra", "constraints")
 
-    def test_shaped_field_kwarg_is_folded_not_wire(self) -> None:
-        """A kwarg naming a shaped field (``max_tokens``) folds into the config."""
+    def test_config_field_kwarg_resolved_first_is_shaped(self) -> None:
+        """A ``max_tokens`` kwarg, applied as an override, is clamped like one."""
         p = _openai(_OPENAI_REASONING)
         ceiling = p.get_constraints().max_tokens_ceiling
         assert ceiling is not None
-        result = p._shape_request_params(p.config, {"max_tokens": ceiling + 1000})
-        # Folded + clamped in canonical config space; not left in wire_extra.
-        assert "max_tokens" not in result.wire_extra
+        result = p._shape_request_params(*_resolved(p, max_tokens=ceiling + 1000))
+        assert result.wire_extra == {}
         assert result.config.max_tokens == ceiling
+
+    def test_config_field_in_extra_is_refused(self) -> None:
+        """The fold has one home: a config field reaching ``extra`` skipped it."""
+        p = _openai(_OPENAI_REASONING)
+        with pytest.raises(ValidationError, match="max_tokens"):
+            p._shape_request_params(p.config, {"max_tokens": 5})
 
     def test_wire_only_kwarg_is_split_out(self) -> None:
         """A non-shaped kwarg is returned in ``wire_extra``, untouched."""
         p = _openai(_OPENAI_REASONING)
-        result = p._shape_request_params(p.config, {"user": "u"})
-        assert result.wire_extra == {"user": "u"}
+        result = p._shape_request_params(p.config, {"n": 2})
+        assert result.wire_extra == {"n": 2}
 
     def test_extra_none_yields_empty_wire_extra(self) -> None:
         p = _anthropic(_ANTHROPIC_CLAUDE5)
@@ -252,7 +268,7 @@ class TestShapeRequestParams:
             return original(config)
 
         p.get_constraints = _counting  # type: ignore[method-assign]
-        p._shape_request_params(p.config, {"max_tokens": 999_999})
+        p._shape_request_params(p.config, {"n": 2})
         assert calls["n"] == 1
 
     def test_constraints_threaded_back_for_remap(self) -> None:

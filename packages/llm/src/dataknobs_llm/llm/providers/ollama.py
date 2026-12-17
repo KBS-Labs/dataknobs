@@ -90,6 +90,7 @@ See Also:
 """
 
 import asyncio
+import difflib
 import json
 import logging
 import os
@@ -98,6 +99,8 @@ from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Union, AsyncIterator
+
+from dataknobs_common.exceptions import ValidationError
 
 from ..base import (
     LLMAdapter,
@@ -111,6 +114,7 @@ from ..base import (
     normalize_llm_config,
     positive_whole_option,
 )
+
 from ..model_profile import (
     CallableModelMetadataSource,
     ConfigOverrideSource,
@@ -419,6 +423,16 @@ def _coerce_ttl(value: Any, *, default: float) -> float:
     return ttl if ttl >= 0 else default
 
 
+def _error_detail(body: str) -> str:
+    """The ``error`` text of an Ollama error body, else the body as sent."""
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return body
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    return error if isinstance(error, str) else body
+
+
 def _num_ctx(options: Dict[str, Any]) -> int | None:
     """Read ``options["num_ctx"]``, the window a chat request asks the server for.
 
@@ -430,6 +444,58 @@ def _num_ctx(options: Dict[str, Any]) -> int | None:
         ValidationError: The value is set but is not a positive whole number.
     """
     return positive_whole_option(options, "num_ctx", "tokens")
+
+
+#: Every option name Ollama 0.40.11's ``/api/chat`` accepts. Measured, not
+#: recalled: each candidate was sent alone and the server log read for
+#: ``invalid option provided``, which is all an unknown option gets (the request
+#: itself succeeds). Seventeen names older documentation lists were refused
+#: that way, among them ``mirostat``, ``tfs_z``, ``penalize_newline`` and
+#: ``use_mlock``. A live test sends these and keeps the list a measurement.
+_OLLAMA_CHAT_OPTIONS = frozenset(
+    {
+        "num_ctx",
+        "num_batch",
+        "num_gpu",
+        "main_gpu",
+        "use_mmap",
+        "num_thread",
+        "num_keep",
+        "seed",
+        "num_predict",
+        "top_k",
+        "top_p",
+        "min_p",
+        "typical_p",
+        "repeat_last_n",
+        "temperature",
+        "repeat_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+        "stop",
+    }
+)
+
+#: Option names the adapter builds from an ``LLMConfig`` field, and that field.
+#: One setting has one name, so the option name is refused in ``options``.
+_OLLAMA_CONFIG_DERIVED_OPTIONS: Dict[str, str] = {
+    "temperature": "temperature",
+    "top_p": "top_p",
+    "seed": "seed",
+    "num_predict": "max_tokens",
+    "stop": "stop_sequences",
+    "presence_penalty": "presence_penalty",
+    "frequency_penalty": "frequency_penalty",
+}
+
+#: The options forwarded by name from ``LLMConfig.options``: the rest of what
+#: the server accepts, less ``num_ctx``, which has its own reader
+#: (:func:`_num_ctx`).
+_OLLAMA_RUNTIME_OPTIONS = _OLLAMA_CHAT_OPTIONS - set(_OLLAMA_CONFIG_DERIVED_OPTIONS) - {"num_ctx"}
+
+#: Ollama's answer to an option of the wrong type: a 500, read here as the
+#: caller's input rather than the server's failure.
+_OPTION_TYPE_REFUSAL = re.compile(r'option "([^"]+)" must be of type (\w+)')
 
 
 #: Ollama's chat refusal of a prompt longer than the loaded window, sent when
@@ -597,6 +663,10 @@ class OllamaAdapter(LLMAdapter):
         Args:
             config: Standard LLMConfig.
 
+        Built from the generation fields, ``options["num_ctx"]``, and each
+        runtime option in ``config.options`` (``top_k``, ``repeat_penalty``,
+        ...: :data:`_OLLAMA_RUNTIME_OPTIONS`), forwarded by name.
+
         Returns:
             Dictionary of Ollama options.
 
@@ -617,9 +687,17 @@ class OllamaAdapter(LLMAdapter):
             options["num_predict"] = int(gen["max_tokens"])
         if "stop_sequences" in gen:
             options["stop"] = list(gen["stop_sequences"])
+        if "presence_penalty" in gen:
+            options["presence_penalty"] = float(gen["presence_penalty"])
+        if "frequency_penalty" in gen:
+            options["frequency_penalty"] = float(gen["frequency_penalty"])
         num_ctx = _num_ctx(config.options)
         if num_ctx is not None:
             options["num_ctx"] = num_ctx
+        # The server's other runtime options, by name and as given: it checks
+        # their types itself (a wrong one is refused, see _refused_chat).
+        for key in sorted(_OLLAMA_RUNTIME_OPTIONS & config.options.keys()):
+            options[key] = config.options[key]
 
         return options
 
@@ -838,8 +916,12 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         super().__init__(llm_config, prompt_builder=prompt_builder)
 
         self.adapter = OllamaAdapter()
-        # A bad ``num_ctx`` fails where it was written, not on the first call.
+        # Keys another provider reads, already logged once by this instance.
+        self._tolerated_option_keys: set[str] = set()
+        # A bad ``num_ctx``, or an options key nothing reads, fails where it
+        # was written, not on the first call.
         _num_ctx(llm_config.options)
+        self._check_options(llm_config.options)
 
         # Check for Docker environment and adjust URL accordingly
         default_url = "http://localhost:11434"
@@ -1114,6 +1196,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         *,
         stream: bool,
         truncate: bool = False,
+        extra: Dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Build the ``/api/chat`` request body ``complete`` and ``stream_complete`` send.
 
@@ -1130,10 +1213,16 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             stream: Whether the server streams the reply.
             truncate: Whether the server may cut a prompt longer than the
                 window. Always sent: omitted, the server cuts without a word.
+            extra: The wire-only keywords :meth:`_resolve_call` returned
+                (``keep_alive``), placed at the top level of the body.
 
         Returns:
             The request body.
         """
+        # Every call's options are checked, as the configured ones were at
+        # construction: a per-call ``options`` override reaches here merged.
+        self._check_options(config.options)
+
         if isinstance(messages, str):
             messages = [LLMMessage(role="user", content=messages)]
 
@@ -1177,7 +1266,87 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if think is not None:
             payload["think"] = bool(think)
 
+        payload.update(self._check_wire_kwargs(config, extra))
         return payload
+
+    #: The generation settings its requests carry: what ``OllamaAdapter.adapt_config`` puts in the request's ``options``.
+    sent_config_fields = frozenset(
+        {
+            "temperature",
+            "max_tokens",
+            "top_p",
+            "stop_sequences",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+        }
+    )
+
+    option_keys = _OLLAMA_RUNTIME_OPTIONS | frozenset(
+        {
+            "think",
+            "num_ctx",
+            "model_metadata_live",
+            "model_metadata_ttl",
+            "model_metadata_refresh_timeout",
+        }
+    )
+
+    def _check_options(self, options: Dict[str, Any]) -> None:
+        """Refuse an ``options`` key this provider would ignore, unless another reads it.
+
+        - A key Ollama reads (:attr:`option_keys`) is used.
+        - A key the adapter builds from an ``LLMConfig`` field (``temperature``,
+          ``num_predict``, ...) is refused, naming the field: one setting, one
+          name.
+        - A key another registered provider reads is tolerated, with one
+          ``INFO`` line per key per provider: the config may be written for
+          several providers.
+        - Any other key is refused by name, with the closest key Ollama reads.
+
+        Raises:
+            ValidationError: As above.
+        """
+        readers: Dict[str, tuple[str, ...]] | None = None
+        for key in options:
+            if key in self.option_keys:
+                continue
+            field = _OLLAMA_CONFIG_DERIVED_OPTIONS.get(key)
+            if field is not None:
+                raise ValidationError(
+                    f"options[{key!r}] is built from LLMConfig.{field}: set {field} "
+                    f"instead, so the setting has one name"
+                )
+            if readers is None:
+                from . import option_key_readers
+
+                readers = option_key_readers()
+            if key in readers:
+                if key not in self._tolerated_option_keys:
+                    self._tolerated_option_keys.add(key)
+                    logger.info(
+                        "options[%r] is read by %s; OllamaProvider does not use it",
+                        key,
+                        ", ".join(readers[key]),
+                    )
+                continue
+            known = sorted(self.option_keys | set(_OLLAMA_CONFIG_DERIVED_OPTIONS))
+            close = difflib.get_close_matches(key, known, n=1)
+            hint = f" Did you mean {close[0]!r}?" if close else ""
+            raise ValidationError(
+                f"OllamaProvider does not read options[{key!r}], and no registered "
+                f"provider does.{hint} Ollama reads: {', '.join(sorted(self.option_keys))}"
+            )
+
+    def _placeable_wire_kwargs(self) -> frozenset[str]:
+        """``keep_alive``: how long the server keeps the model loaded after the call.
+
+        Declared rather than read from a schema, since Ollama publishes none
+        a client can load; the live test sends it. ``format`` and ``think``
+        are built from the config, and the rest of the chat body is the
+        request's frame.
+        """
+        return frozenset({"keep_alive"})
 
     # ``/api/embed`` takes a ``truncate`` flag, so both policies are honoured.
     _embedding_overflow_policies = frozenset({"refuse", "truncate"})
@@ -1270,6 +1439,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         tools: list[Any] | None,
         *,
         stream: bool,
+        extra: Dict[str, Any] | None = None,
     ) -> AsyncIterator[_OpenedChat]:
         """POST ``/api/chat`` with ``truncate: false``; resend a refused prompt if allowed.
 
@@ -1296,7 +1466,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             The accepted response, and the cut made to get it, if any.
         """
         truncating = self.prompt_overflow_policy(config) == "truncate"
-        payload = self._build_chat_payload(config, messages, tools, stream=stream, truncate=False)
+        payload = self._build_chat_payload(
+            config, messages, tools, stream=stream, truncate=False, extra=extra
+        )
         url = f"{self.base_url}/api/chat"
         try:
             async with self._session.post(url, json=payload) as response:
@@ -1339,9 +1511,18 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             ToolsNotSupportedError: The model does not support tools.
             ContextLengthExceededError: The prompt is longer than the window
                 and *truncating* is false.
+            ValidationError: An option has the wrong type. Ollama answers that
+                with a 500, which would otherwise read as its own failure.
             DataknobsError: Any other refusal, as its dataknobs type.
         """
         body = await response.text()
+        wrong_type = _OPTION_TYPE_REFUSAL.search(_error_detail(body))
+        if wrong_type is not None:
+            # A 500, but the caller's input: an option of the wrong type.
+            raise ValidationError(
+                f"Ollama refused options[{wrong_type.group(1)!r}] for {config.model}: "
+                f"it must be of type {wrong_type.group(2)}"
+            )
         if response.status == 400 and "does not support tools" in body:
             raise ToolsNotSupportedError(
                 model=config.model,
@@ -1398,7 +1579,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling
-            **kwargs: Additional provider-specific parameters
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; ``keep_alive`` is sent in the request body; any other
+                is refused by name (:meth:`_resolve_call`).
 
         Raises:
             ContextLengthExceededError: The prompt is longer than the window
@@ -1408,15 +1591,18 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings: config-field keywords applied as overrides,
+        # every other keyword checked as one Ollama's chat endpoint takes.
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
 
         # Keep the live model-metadata cache fresh (TTL-gated, ≤1 poll per TTL
         # per loop) so the constraint reads in _build_shaped_options see current
         # context-window / (consumer-overridden) shaping rules.
         await self._live_source.refresh_if_stale()
 
-        async with self._open_chat(runtime_config, messages, tools, stream=False) as opened:
+        async with self._open_chat(
+            runtime_config, messages, tools, stream=False, extra=wire_extra
+        ) as opened:
             data = await opened.response.json()
 
         parsed = self.adapter.adapt_response(data)
@@ -1446,7 +1632,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling.
-            **kwargs: Additional provider-specific parameters.
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; ``keep_alive`` is sent in the request body; any other
+                is refused by name (:meth:`_resolve_call`).
 
         Raises:
             ContextLengthExceededError: The prompt is longer than the window
@@ -1456,14 +1644,17 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings: config-field keywords applied as overrides,
+        # every other keyword checked as one Ollama's chat endpoint takes.
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
 
         # Keep the live model-metadata cache fresh before shaping (mirrors
         # complete()) — same choke point, TTL-gated.
         await self._live_source.refresh_if_stale()
 
-        async with self._open_chat(runtime_config, messages, tools, stream=True) as opened:
+        async with self._open_chat(
+            runtime_config, messages, tools, stream=True, extra=wire_extra
+        ) as opened:
             async for line in opened.response.content:
                 if not line:
                     continue

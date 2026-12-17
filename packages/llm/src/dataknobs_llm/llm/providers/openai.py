@@ -47,6 +47,7 @@ See Also:
     - openai Python package: https://github.com/openai/openai-python
 """
 
+import functools
 import json
 import logging
 import os
@@ -60,7 +61,9 @@ from ..base import (
     AsyncLLMProvider,
     ModelCapability,
     LLMAdapter,
+    check_caller_payload,
     normalize_llm_config,
+    sdk_parameters,
 )
 from ..model_profile import (
     BundledResourceSource,
@@ -330,6 +333,46 @@ class OpenAIAdapter(LLMAdapter):
         ]
 
 
+#: What ``_build_api_kwargs`` builds itself: the request's frame, and the wire
+#: names of config fields. A keyword naming one is not placeable, so a config
+#: field reaches the wire only as the config field. ``response_format`` is
+#: absent: its dict form is OpenAI's own parameter.
+_OPENAI_BUILT = frozenset(
+    {
+        "model",
+        "messages",
+        "tools",
+        "stream",
+        "stream_options",
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "max_completion_tokens",
+        "stop",
+        "user",
+        "seed",
+        "presence_penalty",
+        "frequency_penalty",
+        "logit_bias",
+        "functions",
+        "function_call",
+    }
+)
+
+
+@functools.cache
+def _openai_sdk_arguments() -> frozenset[str]:
+    """The parameters ``chat.completions.create`` takes."""
+    from openai.resources.chat.completions import AsyncCompletions
+
+    return sdk_parameters(AsyncCompletions.create)
+
+
+def _openai_placeable() -> frozenset[str]:
+    """The parameters ``chat.completions.create`` takes that a caller may set."""
+    return _openai_sdk_arguments() - _OPENAI_BUILT
+
+
 class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
     """OpenAI LLM provider with full API support.
 
@@ -511,6 +554,15 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
             ]
         )
 
+    def _placeable_wire_kwargs(self) -> frozenset[str]:
+        """What ``chat.completions.create`` takes, less what this provider builds.
+
+        Read from the SDK's signature, which is closed, so it is OpenAI's own
+        list: ``user``, ``n``, ``logprobs``, a dict ``response_format`` and the
+        rest. Placed at the top level of the request.
+        """
+        return _openai_placeable()
+
     def _build_api_kwargs(
         self, config: LLMConfig, extra: Dict[str, Any] | None = None
     ) -> Dict[str, Any]:
@@ -519,25 +571,31 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         Single choke point shared by ``complete`` and ``stream_complete``.
         Delegates the request-shaping front-half to the base
         :meth:`~..base.LLMProvider._shape_request_params` (resolves constraints
-        once, folds shaped per-call kwargs into the config, drops family-rejected
-        sampling params, clamps ``max_tokens`` to the ceiling — all in canonical
-        config space), then adapts the shaped config to OpenAI wire params, merges
-        the wire-only kwarg remainder, and applies any wire-level
+        once, drops family-rejected sampling params, clamps ``max_tokens`` to the
+        ceiling — all in canonical config space, and checks *extra*), then adapts
+        the shaped config to OpenAI wire params, merges the wire-only keywords,
+        and applies any wire-level
         :meth:`~..base.LLMProvider._apply_param_remaps` (e.g. the reasoning-family
         ``max_tokens`` → ``max_completion_tokens`` rename).
 
-        The vendor-specific tail: ``wire_extra`` is merged **before** the remap,
-        so a wire-only ``response_format`` dict like ``{"type": "json_object"}``
-        (richer than the narrow ``str`` config field) or a genuine wire-only param
-        (``user``) rides through untouched, while the fold-before-shape in the base
-        closes the double-key footgun — a raw ``max_tokens`` kwarg appended after
-        the remap would collide with the already-renamed ``max_completion_tokens``
-        (an OpenAI 400), and a raw ``temperature`` would bypass the
-        reasoning-family drop. An unknown model resolves an all-permissive profile,
-        so this is a pass-through for it (the historical behavior).
+        *config* comes from :meth:`_resolve_call`, which has already applied a
+        config-field keyword (``max_tokens=``, ``temperature=``) as an override,
+        so it is clamped, dropped and renamed like one. *extra* holds only
+        keywords OpenAI takes that are not config fields (``n``, a
+        ``response_format`` dict such as ``{"type": "json_object"}``); they are
+        merged **before** the remap. A caller's ``extra_body`` may not carry a
+        field the request builds or the SDK takes as an argument
+        (:func:`~..base.check_caller_payload`). An unknown model resolves an
+        all-permissive profile, so this is a pass-through for it.
         """
         shaped_config, wire_extra, constraints = self._shape_request_params(config, extra)
         wire = self.adapter.adapt_config(shaped_config)
+        if "extra_body" in wire_extra:
+            wire_extra["extra_body"] = check_caller_payload(
+                "extra_body",
+                wire_extra["extra_body"],
+                _OPENAI_BUILT | _openai_sdk_arguments(),
+            )
         wire.update(wire_extra)
         return self._apply_param_remaps(wire, constraints.param_remaps)
 
@@ -594,13 +652,17 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling
-            **kwargs: Additional provider-specific parameters
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; any other must be a parameter ``chat.completions.create``
+                takes (``user``, a ``response_format`` dict, ...), or it is
+                refused by name (:meth:`_resolve_call`).
         """
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings: config-field keywords applied as overrides,
+        # every other keyword checked as one OpenAI takes.
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
 
         # Convert string to message list
         if isinstance(messages, str):
@@ -613,7 +675,7 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # Adapt messages and config (drops rejected params, clamps max_tokens,
         # applies the family's wire-param remaps — no-op for permissive models).
         adapted_messages = self.adapter.adapt_messages(messages)
-        params = self._build_api_kwargs(runtime_config, kwargs)
+        params = self._build_api_kwargs(runtime_config, wire_extra)
 
         # Handle tools if provided
         if tools:
@@ -640,13 +702,17 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling.
-            **kwargs: Additional provider-specific parameters
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; any other must be a parameter ``chat.completions.create``
+                takes (``user``, a ``response_format`` dict, ...), or it is
+                refused by name (:meth:`_resolve_call`).
         """
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings: config-field keywords applied as overrides,
+        # every other keyword checked as one OpenAI takes.
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
 
         # Convert string to message list
         if isinstance(messages, str):
@@ -659,7 +725,7 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # Adapt messages and config (drops rejected params, clamps max_tokens,
         # applies the family's wire-param remaps — no-op for permissive models).
         adapted_messages = self.adapter.adapt_messages(messages)
-        params = self._build_api_kwargs(runtime_config, kwargs)
+        params = self._build_api_kwargs(runtime_config, wire_extra)
         params["stream"] = True
 
         # Handle tools if provided

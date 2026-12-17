@@ -234,11 +234,11 @@ class TestRequestShaping:
             LLMConfig(provider="bedrock", model="amazon.nova-pro-v1:0"),
             client,
         )
-        extra = {"guardrailConfig": {"guardrailIdentifier": "g", "guardrailVersion": "1"}}
+        extra = {"requestMetadata": {"tenant": "acme"}}
         await provider.complete("hi", additionalModelRequestFields={"x": 1}, **extra)
         sent = client.converse_calls[0]
         assert sent["additionalModelRequestFields"] == {"x": 1}
-        assert sent["guardrailConfig"] == extra["guardrailConfig"]
+        assert sent["requestMetadata"] == extra["requestMetadata"]
 
 
 # ---------------------------------------------------------------------------

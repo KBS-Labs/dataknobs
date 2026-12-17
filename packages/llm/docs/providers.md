@@ -1237,6 +1237,126 @@ that wants the record exactly as written already has it, in the dictionary
 being loaded.
 
 
+<!-- --8<-- [start:per-call-kwargs] -->
+## Per-call settings: honoured or refused, never ignored
+
+A setting given to a provider means one thing on every provider: it is applied,
+or it is refused by name. None is dropped without a word.
+
+### Keyword arguments to `complete` and `stream_complete`
+
+Keyword arguments to `complete()` and `stream_complete()` are read in one of
+two ways:
+
+- **A config field** (`temperature`, `max_tokens`, `top_p`, `stop_sequences`,
+  `seed`, `presence_penalty`, `frequency_penalty`, `user_id`, `options`,
+  `preset`, …) is a per-call override, exactly as if it were in
+  `config_overrides`. It is validated and applied, and the provider's own
+  adapter turns it into the vendor's wire form: Bedrock's `inferenceConfig`,
+  Ollama's `options`, Anthropic's top-level fields. `response_format` is the config field when it is a string, which
+  must be `"text"` or `"json"` (any other raises `ValidationError`); a vendor
+  dictionary is sent as it is.
+- **Anything else** must be a parameter the vendor's request takes and the
+  provider does not already build, such as OpenAI's `n`, Anthropic's
+  `metadata`, Bedrock's `additionalModelRequestFields` or Ollama's
+  `keep_alive`. The provider reads its list from the vendor's SDK (OpenAI,
+  Anthropic) or service model (Bedrock), so a parameter the SDK adds is
+  accepted with no change here. A name that is not on the list raises
+  `ValidationError` naming it and what can be sent, before any request. A
+  vendor's name for a config field, such as OpenAI's `stop` and `user` or
+  Ollama's `num_predict`, is refused naming the field to use
+  (`stop_sequences`, `user_id`, `max_tokens`). A config field that is set only
+  when the provider is built, such as `system_prompt` (or Anthropic's `system`,
+  its vendor name), is refused as one, with the per-call route where there is
+  one: for a system prompt, a message with role `system`. A raw vendor payload (OpenAI's
+  and Anthropic's `extra_body`, Bedrock's `additionalModelRequestFields`) may
+  add request fields, but not one the provider builds (`temperature`,
+  `max_tokens`, …) or the SDK takes as an argument.
+
+Not every provider can send every generation setting. Each declares the ones
+its requests carry as `sent_config_fields`, out of `GENERATION_FIELDS`
+(`dataknobs_llm.llm.base`):
+
+| Provider | Sends |
+|---|---|
+| OpenAI, Echo | all of them |
+| Ollama | `temperature`, `max_tokens`, `top_p`, `stop_sequences`, `seed`, `presence_penalty`, `frequency_penalty` |
+| Anthropic, Bedrock | `temperature`, `max_tokens`, `top_p`, `stop_sequences` |
+| HuggingFace | `temperature`, `max_tokens`, `top_p` |
+
+One given for a call, as a keyword, in `config_overrides` or through a preset,
+that the provider does not send raises `ValidationError` naming it. One set in
+the provider's configuration is logged once, as a warning, when the provider is
+built, so a configuration shared by several providers still builds each.
+`response_format` is outside this check: a provider without a JSON mode takes it
+as a request it may not honour. A consumer provider that declares nothing is
+taken to send them all.
+
+```python
+# A config field: applied the same way on every provider.
+await llm.complete(messages, temperature=0.2, max_tokens=256)
+
+# A vendor parameter: sent as given.
+await llm.complete(messages, n=2)                           # OpenAI
+await llm.complete(messages, keep_alive="10m")              # Ollama
+
+# A misspelling is refused, not silently sent or dropped.
+await llm.complete(messages, temprature=0.2)                # ValidationError
+
+# So is a setting the provider cannot send.
+await bedrock_llm.complete(messages, seed=42)               # ValidationError
+```
+
+Giving one field both as a keyword and in `config_overrides` with different
+values raises `ValidationError`; the same value twice is accepted.
+
+HuggingFace and Echo take no vendor parameters, so on them every keyword must
+be a config field. Echo applies the same check as the others, so a test against
+Echo refuses what production would.
+
+### Provider `options`
+
+`LLMConfig.options` carries settings that belong to one provider. Each provider
+declares the keys it reads as `option_keys`, and
+`option_key_readers()` (`dataknobs_llm.llm.providers`) maps every declared key
+to the providers that read it.
+
+#### Ollama runtime options
+
+Ollama's provider forwards these keys to the server's request `options`, from
+the configuration or a call's `options` override:
+
+`main_gpu`, `min_p`, `num_batch`, `num_gpu`, `num_keep`, `num_thread`,
+`repeat_last_n`, `repeat_penalty`, `top_k`, `typical_p`, `use_mmap`, and
+`num_ctx` (see [Ollama: `num_ctx`](#ollama-num_ctx)).
+
+```python
+config = LLMConfig(
+    provider="ollama",
+    model="llama3.2:3b",
+    temperature=0.3,
+    options={"top_k": 40, "repeat_penalty": 1.1},
+)
+```
+
+An option Ollama's server does not recognise is answered as if it were
+absent, so the provider checks names itself, when it is built and when a call
+overrides `options`, and refuses with `ValidationError`:
+
+- **A name with an `LLMConfig` field** (`temperature`, `top_p`, `seed`,
+  `num_predict`, `stop`, `presence_penalty`, `frequency_penalty`) is refused
+  with the field to set instead (`num_predict` is `max_tokens`, `stop` is
+  `stop_sequences`), so one setting has one place.
+- **A name no provider reads** is refused with the closest known name.
+  `mirostat`, `mirostat_tau` and `mirostat_eta` are among them: the Ollama
+  server the list was measured against (0.40.11) does not recognise them.
+- **A key another provider reads** (one shared configuration serving several
+  providers) is accepted and logged once, at INFO.
+
+A value of the wrong type, which the server answers with an error, raises
+`ValidationError` too.
+<!-- --8<-- [end:per-call-kwargs] -->
+
 <!-- --8<-- [start:prompt-overflow] -->
 ## A prompt longer than the window
 
@@ -1311,9 +1431,8 @@ the request runs in. Since the server may load more, it is a floor. The model
 profile's `context_window` stays the trained window, because that is a fact
 about the model, and `LLMConfig.constraints` still overrides the result.
 
-Other keys Ollama accepts in its request `options` (`top_k`, `repeat_penalty`,
-…) are not sent: dataknobs reads `options` keys by name, and `num_ctx` is the
-only one it sends among Ollama's.
+`num_ctx` is one of the request `options` Ollama's provider forwards; the
+others are listed under [Ollama runtime options](#ollama-runtime-options).
 
 **Not covered:** `truncate: false` governs the prompt only. A long *answer* can
 still run past the window, because the server shifts its context as it

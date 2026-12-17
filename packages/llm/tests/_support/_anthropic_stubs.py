@@ -19,12 +19,14 @@ process-global cache at module scope, so running it twice was not free.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from typing import Any
 
 from dataknobs_llm.llm.base import LLMConfig
 from dataknobs_llm.llm.providers.anthropic import AnthropicProvider
 
 __all__ = [
+    "as_sent",
     "_AsyncModelPage",
     "_CaptureAnthropicClient",
     "_ModelsStub",
@@ -34,6 +36,23 @@ __all__ = [
     "_provider_with_capture",
     "make_anthropic_response",
 ]
+
+
+def as_sent(method: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """What the real SDK would send for *kwargs* to ``messages.<method>``.
+
+    Binds *kwargs* against the installed SDK's own signature first, so a
+    stand-in raises ``TypeError`` for an argument the SDK does not take, as
+    the SDK does: a stand-in that accepted anything is how a provider sending
+    one went unnoticed. Then merges ``extra_body`` into the body, as the SDK
+    does, so a test reads the request as the API receives it.
+    """
+    from anthropic.resources.messages import AsyncMessages
+
+    inspect.signature(getattr(AsyncMessages, method)).bind(None, **kwargs)
+    body = {key: value for key, value in kwargs.items() if key != "extra_body"}
+    body.update(kwargs.get("extra_body") or {})
+    return body
 
 
 def make_anthropic_response(
@@ -148,7 +167,7 @@ class _SlowModelsStub:
 
 
 class _CaptureAnthropicClient:
-    """Records the kwargs passed to ``messages.create``.
+    """Records the request ``messages.create`` would send (:func:`as_sent`).
 
     Minimal stand-in for ``anthropic.AsyncAnthropic`` — a sanctioned SDK
     stand-in (no dataknobs testing construct returns a real Anthropic
@@ -167,7 +186,7 @@ class _CaptureAnthropicClient:
         self.models = _ModelsStub()
 
     async def create(self, **kwargs: Any) -> object:
-        self.captured_kwargs = kwargs
+        self.captured_kwargs = as_sent("create", kwargs)
         return make_anthropic_response([{"type": "text", "text": "ok"}])
 
 

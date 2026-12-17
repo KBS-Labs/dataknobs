@@ -129,6 +129,20 @@ class EchoProvider(AsyncLLMProvider):
     # constrains nothing: a scripted response is returned as scripted.
     _response_schema_supported = True
 
+    option_keys = frozenset(
+        {
+            "echo_prefix",
+            "echo_system",
+            "cycle_responses",
+            "mock_tokens",
+            "stream_delay",
+            "strict",
+            "embedding_dim",
+            "embedding_window",
+            "prompt_window",
+        }
+    )
+
     # Class-level instance tracking
     _last_instance: EchoProvider | None = None
     _instance_collectors: ClassVar[list[list[EchoProvider]]] = []
@@ -445,7 +459,10 @@ class EchoProvider(AsyncLLMProvider):
             index: Call index (supports negative indexing)
 
         Returns:
-            Call record with 'messages', 'response', 'kwargs'
+            Call record with 'messages', 'response', 'config_overrides',
+            'runtime_config' (the config the call resolved to: the provider's
+            config with its overrides and config-field keywords applied),
+            'tools' and 'kwargs' (as given)
         """
         return self._call_history[index]
 
@@ -705,7 +722,11 @@ class EchoProvider(AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects (recorded in call history)
-            **kwargs: Additional parameters (ignored)
+            **kwargs: A keyword naming a config field (``temperature``,
+                ``max_tokens``, ...) is applied as a per-call override, as on
+                every provider. Echo sends nothing, so any other keyword is
+                refused by name, as a provider that cannot send it would.
+                Recorded in call history as given.
 
         Returns:
             LLMResponse (scripted or echo)
@@ -718,8 +739,10 @@ class EchoProvider(AsyncLLMProvider):
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings, resolved as every provider resolves them:
+        # config-field keywords applied as overrides, any other refused, so a
+        # test on Echo refuses what production refuses.
+        runtime_config, _ = self._resolve_call(config_overrides, kwargs)
         truncate = self.prompt_overflow_policy(runtime_config) == "truncate"
 
         # Convert to message list
@@ -745,6 +768,7 @@ class EchoProvider(AsyncLLMProvider):
                     "messages": messages,
                     "response": None,
                     "config_overrides": config_overrides,
+                    "runtime_config": runtime_config,
                     "tools": tools,
                     "kwargs": kwargs,
                     "error": True,
@@ -760,6 +784,7 @@ class EchoProvider(AsyncLLMProvider):
                     "messages": messages,
                     "response": None,
                     "config_overrides": config_overrides,
+                    "runtime_config": runtime_config,
                     "tools": tools,
                     "kwargs": kwargs,
                     "error": True,
@@ -823,6 +848,7 @@ class EchoProvider(AsyncLLMProvider):
                 "messages": messages,
                 "response": response,
                 "config_overrides": config_overrides,
+                "runtime_config": runtime_config,
                 "tools": tools,
                 "kwargs": kwargs,
             }
@@ -844,7 +870,7 @@ class EchoProvider(AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects (forwarded to complete())
-            **kwargs: Additional parameters (ignored)
+            **kwargs: As in :meth:`complete`.
 
         Yields:
             Streaming response chunks with tool_calls on final chunk, and
