@@ -31,7 +31,8 @@ from dataknobs_bots.reasoning.registry import (
 )
 from dataknobs_bots.reasoning.simple import SimpleReasoning
 from dataknobs_bots.testing import BotTestHarness, WizardConfigBuilder
-from dataknobs_llm.testing import text_response
+from dataknobs_llm.testing import text_response, tool_call_response
+from dataknobs_llm.tools.base import Tool
 
 GOAL = "GOALMARK"
 TEMPERATURE = 0.3
@@ -115,6 +116,90 @@ def test_the_guard_covers_every_built_in_strategy() -> None:
     for.
     """
     assert {"single", "simple", "react", "grounded", "hybrid"} <= set(STAGE_STRATEGIES)
+
+
+#: Strategies whose stage offers no tools: ``grounded`` replies from what it
+#: retrieves and never offers tools (its documented contract), so a script
+#: in which the model calls one cannot apply to it.
+OFFERS_NO_TOOLS = frozenset({"grounded"})
+
+#: Stage config that keeps a strategy from making a model call of its own
+#: before the reply (``hybrid`` asks the model for search queries by default),
+#: so the script's first response, the tool call, is the reply's.
+NO_AUXILIARY_CALLS: dict[str, dict[str, Any]] = {
+    "hybrid": {
+        "reasoning_config": {
+            "grounded": {"intent": {"mode": "static", "include_message_as_query": True}}
+        }
+    },
+}
+
+
+class Lookup(Tool):
+    """A tool that counts its runs."""
+
+    def __init__(self) -> None:
+        super().__init__(name="lookup", description="Looks a thing up")
+        self.ran = 0
+
+    @property
+    def schema(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {"q": {"type": "string"}}}
+
+    async def execute(self, **kwargs: Any) -> dict[str, Any]:
+        self.ran += 1
+        return {"found": "it"}
+
+
+async def _tool_problems(reasoning: str, *, stream: bool) -> list[str]:
+    """What a stage under ``reasoning`` did with a tool call, or nothing."""
+    config = (
+        WizardConfigBuilder("w")
+        .stage(
+            "talk",
+            is_start=True,
+            prompt=f"Talk about the {GOAL}.",
+            reasoning=reasoning,
+            tools=["lookup"],
+            **NO_AUXILIARY_CALLS.get(reasoning, {}),
+        )
+        .transition("done", "False")
+        .stage("done", is_end=True, prompt="Done.")
+        .build()
+    )
+    lookup = Lookup()
+    async with await BotTestHarness.create(
+        wizard_config=config,
+        main_responses=[
+            tool_call_response("lookup", {"q": "x"}),
+            *(text_response(REPLY) for _ in range(3)),
+        ],
+        tools=[lookup],
+    ) as harness:
+        if stream:
+            reply = "".join(
+                [
+                    chunk.delta or ""
+                    async for chunk in harness.bot.stream_chat("hello", harness.context)
+                ]
+            )
+        else:
+            reply = await harness.bot.chat("hello", harness.context)
+        problems = []
+        if lookup.ran != 1:
+            problems.append(f"ran the tool {lookup.ran} times")
+        if reply != REPLY:
+            problems.append(f"replied {reply!r}")
+        return problems
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream_chat"])
+@pytest.mark.parametrize("reasoning", sorted(set(STAGE_STRATEGIES) - OFFERS_NO_TOOLS))
+async def test_a_stage_runs_the_tool_call_in_its_reply(reasoning: str, stream: bool) -> None:
+    """Whoever runs the call (the strategy, or the bot's loop for one that
+    does not), it runs once and the reply is the model's answer after it.
+    """
+    assert await _tool_problems(reasoning, stream=stream) == []
 
 
 class _DropsTheStagePrompt(SimpleReasoning):

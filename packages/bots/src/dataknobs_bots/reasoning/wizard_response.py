@@ -22,7 +22,7 @@ from dataknobs_common.expressions import safe_eval, safe_eval_validate
 from dataknobs_llm import LLMStreamResponse
 from jinja2 import TemplateError
 
-from .base import ReasoningStrategy, StreamStageContext
+from .base import ReasoningStrategy, StreamStageContext, ToolCallRunner
 from .observability import create_transition_record
 from .wizard_derivations import DerivationRule
 from .wizard_types import StageSchema, TurnContext, WizardState, field_is_present
@@ -104,10 +104,10 @@ class _TemplateResponse:
 class StageResponseResult:
     """Result from :meth:`WizardResponder.generate_stage_response`.
 
-    Carries the LLM response alongside lifecycle signals that
-    ``generate()`` checks after response generation.  Replaces the
-    mutable ``_tool_completion_requested`` / ``_tool_restart_requested``
-    bridge on ``WizardReasoning``.
+    Carries the LLM response alongside what lifecycle tools have requested
+    this turn.  The wizard applies those requests itself, from
+    ``WizardState.lifecycle_signals``, when the turn ends; these fields
+    report them to a caller of the stage response.
     """
 
     response: Any
@@ -144,6 +144,10 @@ class StageCall:
         llm: The bot's LLM provider, which a stage strategy is called
             with as a top-level one is (for its own auxiliary calls, such
             as generating retrieval queries).
+        runner: Runs the tool calls in the reply that its strategy does not
+            run itself (``WizardState.tool_runner``); ``None`` when the
+            wizard is driven without a bot, and the calls are then returned
+            to the caller with the reply.
     """
 
     stage: dict[str, Any]
@@ -158,6 +162,7 @@ class StageCall:
     review_executor: Any | None = None
     context_builder: Any | None = None
     llm: Any | None = None
+    runner: ToolCallRunner | None = None
 
     #: Keys of the mutable dicts a lifecycle tool writes its request into.
     COMPLETION_SIGNAL: ClassVar[str] = "_completion_signal"
@@ -194,8 +199,28 @@ class StageCall:
         }
         return {name: value for name, value in candidates.items() if value is not None}
 
+    def tool_context(self) -> dict[str, Any]:
+        """Extra context the reply's tools are executed with.
+
+        The artifact registry and review executor, then the wizard-owned
+        state and lifecycle signal dicts of :attr:`extra_context`: the shape
+        ReAct executes its own calls with, so a tool reads the same keys
+        whoever runs it, and a lifecycle tool's request reaches
+        :meth:`signals`.
+        """
+        context: dict[str, Any] = {}
+        if self.artifact_registry is not None:
+            context["artifact_registry"] = self.artifact_registry
+        if self.review_executor is not None:
+            context["review_executor"] = self.review_executor
+        context.update(self.extra_context)
+        return context
+
     def signals(self) -> tuple[bool, str, bool]:
-        """Read what lifecycle tools requested during the reply.
+        """Read what lifecycle tools have requested this turn.
+
+        The signal dicts are the turn's (``WizardState.lifecycle_signals``),
+        so this includes a request made in an earlier reply of the turn.
 
         Returns:
             ``(completion_requested, completion_summary, restart_requested)``.
@@ -510,7 +535,8 @@ class WizardResponder:
         stage: dict[str, Any],
         issues: list[str],
         tools: list[Any] | None = None,
-        wizard_state: WizardState | None = None,
+        *,
+        wizard_state: WizardState,
     ) -> Any:
         """Generate response asking for clarification.
 
@@ -593,7 +619,8 @@ class WizardResponder:
         stage: dict[str, Any],
         errors: list[str],
         tools: list[Any] | None = None,
-        wizard_state: WizardState | None = None,
+        *,
+        wizard_state: WizardState,
     ) -> Any:
         """Generate response asking for corrections.
 
@@ -643,7 +670,8 @@ class WizardResponder:
         stage: dict[str, Any],
         error: str,
         tools: list[Any] | None = None,
-        wizard_state: WizardState | None = None,
+        *,
+        wizard_state: WizardState,
     ) -> Any:
         """Generate response when a transition transform fails.
 
@@ -698,7 +726,8 @@ class WizardResponder:
         stage: dict[str, Any],
         issues: list[str],
         tools: list[Any] | None = None,
-        wizard_state: WizardState | None = None,
+        *,
+        wizard_state: WizardState,
     ) -> Any:
         """Generate response offering to restart after multiple failures.
 
@@ -1414,45 +1443,45 @@ class WizardResponder:
         manager: Any,
         additional_context: str,
         stage: dict[str, Any],
-        wizard_state: WizardState | None,
+        wizard_state: WizardState,
         tools: list[Any] | None = None,
         *,
         include_stage_context: bool = True,
     ) -> Any:
         """Complete an LLM call with standard wizard context.
 
-        Shared helper for clarification, validation, restart, and error
-        response methods.  Builds the wizard metadata snapshot, optionally
-        prepends stage context, and appends the caller-specific context
-        block to the system prompt.
+        Shared helper for clarification, validation, restart, error and
+        help replies.  The reply is a stage reply made with the manager
+        (:meth:`_stage_call` with ``direct=True``): the stage prompt with
+        the caller-specific context block appended, the stage's tools, and
+        the turn's settings; tool calls the model makes are run by the
+        turn's runner.
 
         Args:
             manager: ConversationManager instance
             additional_context: Caller-specific context (e.g. clarification
                 instructions, validation errors)
             stage: Current stage metadata
-            wizard_state: Current wizard state (None skips snapshot/context)
-            tools: Available tools passed through to ``manager.complete``
+            wizard_state: Current wizard state
+            tools: Available tools; the stage's ``tools:`` list filters them
             include_stage_context: Whether to prepend stage context
                 (default True; False for transform errors which lack it)
 
         Returns:
             LLM response
         """
-        wizard_snapshot = (
-            {"wizard": self._build_wizard_metadata(wizard_state)} if wizard_state else None
+        call = self._stage_call(
+            manager,
+            None,
+            stage,
+            wizard_state,
+            tools,
+            {"wizard": self._build_wizard_metadata(wizard_state)},
+            addendum=additional_context,
+            stage_context=include_stage_context,
+            direct=True,
         )
-        base = manager.system_prompt
-        if include_stage_context and wizard_state:
-            stage_context = self.build_stage_context(stage, wizard_state)
-            if stage_context:
-                base = f"{base}\n\n{stage_context}"
-        return await manager.complete(
-            system_prompt_override=base + additional_context,
-            tools=tools,
-            metadata=wizard_snapshot,
-            **(wizard_state.call_settings if wizard_state else {}),
-        )
+        return await self._stage_reply(manager, call)
 
     async def _resolve_template_content(
         self,
@@ -1537,11 +1566,18 @@ class WizardResponder:
         state: WizardState,
         tools: list[Any] | None,
         metadata: dict[str, Any],
+        *,
+        addendum: str = "",
+        stage_context: bool = True,
+        direct: bool = False,
     ) -> StageCall:
         """Build what one LLM-mode stage reply is made with.
 
-        Shared by :meth:`generate_stage_response` and
-        :meth:`stream_generate_stage_response`.
+        Shared by :meth:`generate_stage_response`,
+        :meth:`stream_generate_stage_response` and the replies the wizard
+        makes about the stage (a clarification, a validation error, a
+        help reply), so every reply that offers the stage's tools offers
+        the same ones and has its calls run the same way.
 
         Args:
             manager: ConversationManager instance.
@@ -1550,20 +1586,35 @@ class WizardResponder:
             state: Current wizard state.
             tools: Available tools from the caller.
             metadata: The wizard snapshot persisted on the reply's node.
+            addendum: Text appended to the prompt, for a reply about the
+                stage rather than the stage's own (clarification
+                instructions, validation errors).
+            stage_context: Whether the prompt includes the stage's context,
+                when it renders to any text.
+            direct: Make the reply with the manager whatever the stage's
+                ``reasoning``, as the wizard's replies about a stage are.
 
         Returns:
             The reply's :class:`StageCall`.
         """
 
         def render_prompt() -> str:
-            return f"{manager.system_prompt}\n\n{self.build_stage_context(stage, state)}"
+            base = manager.system_prompt
+            context = self.build_stage_context(stage, state) if stage_context else ""
+            if context:
+                base = f"{base}\n\n{context}"
+            return f"{base}{addendum}"
 
+        # The turn's own signal dicts, not fresh ones per reply: a request
+        # made in a reply before ``finalize_turn`` (a clarification, a help
+        # reply) is applied when the turn ends, as one made in the stage's
+        # own reply is.
         extra_context = self._build_extra_context()
-        extra_context[StageCall.COMPLETION_SIGNAL] = {"requested": False}
-        extra_context[StageCall.RESTART_SIGNAL] = {"requested": False}
+        extra_context[StageCall.COMPLETION_SIGNAL] = state.lifecycle_signals.completion
+        extra_context[StageCall.RESTART_SIGNAL] = state.lifecycle_signals.restart
         return StageCall(
             stage=stage,
-            strategy_name=self._stage_strategy_name(stage),
+            strategy_name="single" if direct else self._stage_strategy_name(stage),
             prompt=render_prompt(),
             tools=self.filter_tools_for_stage(stage, tools),
             metadata=metadata,
@@ -1574,6 +1625,7 @@ class WizardResponder:
             review_executor=self._get_review_executor(),
             context_builder=self._get_context_builder(),
             llm=llm,
+            runner=state.tool_runner,
         )
 
     def _render_response_template(
@@ -1957,9 +2009,17 @@ class WizardResponder:
 
         Returns ``False`` for ``"single"`` or unregistered strategies.
         """
+        return self._strategy_manages_tools(self._stage_strategy_name(stage))
+
+    @staticmethod
+    def _strategy_manages_tools(name: str) -> bool:
+        """Whether the strategy registered as *name* runs its own tool calls.
+
+        ``False`` for ``"single"`` (the manager call) and for a name the
+        registry does not hold.
+        """
         from .registry import get_registry
 
-        name = self._stage_strategy_name(stage)
         if name == "single":
             return False
 
@@ -2016,13 +2076,33 @@ class WizardResponder:
         """Make one buffered LLM-mode stage reply.
 
         A ``single`` stage calls the manager; any other stage calls its
-        strategy, with the same keywords.  Lifecycle signals are read
-        from ``call`` afterwards.
+        strategy, with the same keywords.  Tool calls left in the reply,
+        which its strategy did not run, are run by ``call.runner`` before
+        the reply is returned, so lifecycle signals read from ``call``
+        afterwards include what those tools requested. A strategy that
+        declares ``manages_tools`` runs its own (:meth:`_runner_for`).
         """
         strategy = self._stage_strategy(call)
         if strategy is None:
-            return await manager.complete(**call.call_kwargs())
-        return await strategy.generate(manager=manager, llm=call.llm, **call.call_kwargs())
+            response = await manager.complete(**call.call_kwargs())
+        else:
+            response = await strategy.generate(manager=manager, llm=call.llm, **call.call_kwargs())
+        runner = self._runner_for(call)
+        if runner is not None and getattr(response, "tool_calls", None):
+            response = await runner.run_calls(response, call)
+        return response
+
+    def _runner_for(self, call: StageCall) -> ToolCallRunner | None:
+        """The runner for the calls left in *call*'s reply, if any.
+
+        ``None`` when the reply was made by a strategy that declares
+        ``manages_tools``: it runs its calls itself, so any it returns
+        were already answered or left by its own cap. A reply the wizard
+        makes with the manager (``"single"``) has its calls run.
+        """
+        if self._strategy_manages_tools(call.strategy_name):
+            return None
+        return call.runner
 
     async def _stream_stage_reply(
         self,
@@ -2033,8 +2113,23 @@ class WizardResponder:
 
         Streaming counterpart of :meth:`_stage_reply`.  A strategy that
         yields a complete response rather than chunks has it wrapped as
-        one final chunk.
+        one final chunk, keeping its tool calls.  The chunks stream through
+        ``call.runner`` when there is one, which runs the calls they carry
+        and streams the re-calls after them.
         """
+        chunks = self._stage_chunks(manager, call)
+        runner = self._runner_for(call)
+        if runner is not None:
+            chunks = runner.stream_calls(chunks, call)
+        async for chunk in chunks:
+            yield chunk
+
+    async def _stage_chunks(
+        self,
+        manager: Any,
+        call: StageCall,
+    ) -> AsyncIterator[LLMStreamResponse]:
+        """Stream the reply's model call, or its strategy's, as chunks."""
         strategy = self._stage_strategy(call)
         chunks: AsyncIterator[Any] = (
             manager.stream_complete(**call.call_kwargs())
@@ -2050,6 +2145,7 @@ class WizardResponder:
                     delta=content,
                     is_final=True,
                     finish_reason="stop",
+                    tool_calls=getattr(chunk, "tool_calls", None),
                     metadata=getattr(chunk, "metadata", {}),
                 )
 

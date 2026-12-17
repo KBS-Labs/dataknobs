@@ -47,6 +47,10 @@ CLARIFICATION_WIZARD_CONFIG: dict[str, Any] = {
             "name": "collect_info",
             "is_start": True,
             "prompt": "Tell me your name and topic.",
+            # The tools a reply about this stage offers: a clarification
+            # or a restart offer offers the stage's tools, as the stage's
+            # own reply does.
+            "tools": ["list_catalog", "list_bank_records"],
             "schema": {
                 "type": "object",
                 "properties": {

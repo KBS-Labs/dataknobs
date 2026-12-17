@@ -1069,11 +1069,12 @@ This is a preview — the artifact is not locked and can still be edited.
 are allowed after finalization. Distinct from compile: compile = preview, finalize = commit.
 
 **`complete_wizard`** — Signal that the wizard workflow is complete. Auto-finalizes
-the artifact if not already finalized. The wizard checks for this signal after the
-ReAct loop returns and transitions to the completion state.
+the artifact if not already finalized. Whichever of the turn's stage replies the model
+calls it in, whoever runs the call (a `react` loop or the bot's tool loop), the wizard
+marks itself completed when the turn ends.
 
-**`restart_wizard`** — Signal a fresh start. The wizard clears all banks, resets
-the artifact, and returns to the first stage.
+**`restart_wizard`** — Signal a fresh start. When the turn ends, the wizard clears all
+banks, resets the artifact, and returns to the first stage.
 
 ### Catalog Tools
 

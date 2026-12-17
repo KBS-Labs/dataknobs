@@ -162,6 +162,83 @@ class ProcessResult:
     action: str = ""
 
 
+class StageCallLike(Protocol):
+    """What a :class:`ToolCallRunner` reads from the reply it runs calls for.
+
+    A wizard stage's reply (:class:`~dataknobs_bots.reasoning.wizard_response.StageCall`)
+    is one. Declared here, beside the runner, so the bot can run a stage's
+    calls without importing the wizard.
+    """
+
+    @property
+    def tools(self) -> list[Any] | None:
+        """The tools the reply offered the model.
+
+        Only these are run; a call to any other is answered as not
+        offered.
+        """
+        ...
+
+    def call_kwargs(self) -> dict[str, Any]:
+        """The keywords the reply's model call was made with."""
+        ...
+
+    def refresh_prompt(self) -> str:
+        """The reply's system prompt, rendered again from current state.
+
+        A re-call after the tools ran is made with this, so what a tool
+        changed is in the prompt the model sees next.
+        """
+        ...
+
+    def tool_context(self) -> dict[str, Any]:
+        """Extra context the reply's tools are executed with."""
+        ...
+
+
+@runtime_checkable
+class ToolCallRunner(Protocol):
+    """Runs the tool calls in a reply the strategy itself does not run.
+
+    The bot hands one to a phased strategy's :meth:`~PhasedReasoningProtocol.begin_turn`
+    for each turn. A strategy that makes a reply offering tools it does not
+    execute (a wizard stage under ``single`` or ``simple``) passes the reply
+    through the runner, which runs the calls with the bot's tools and
+    re-calls the model, up to the bot's iteration cap and time budget,
+    before the strategy goes on to save its state.
+
+    The re-calls go to the conversation manager, as the bot's own loop
+    does. A strategy that wants to control its tool loop runs its calls
+    itself and declares ``manages_tools``.
+    """
+
+    async def run_calls(self, response: Any, call: StageCallLike) -> Any:
+        """Run ``response``'s tool calls and return the final response.
+
+        Args:
+            response: A reply whose ``tool_calls`` are to be run.
+            call: The reply's call, for its keywords and tool context.
+
+        Returns:
+            The last response the model made; it carries ``tool_calls``
+            only when the loop stopped with calls still pending.
+        """
+        ...
+
+    def stream_calls(self, chunks: AsyncIterator[Any], call: StageCallLike) -> AsyncIterator[Any]:
+        """Stream ``chunks``, then run their tool calls and stream the re-calls.
+
+        Args:
+            chunks: The reply as it streams.
+            call: The reply's call, for its keywords and tool context.
+
+        Yields:
+            The reply's chunks, then each re-call's. A chunk carrying
+            calls the runner will run is yielded with ``is_final=False``.
+        """
+        ...
+
+
 @runtime_checkable
 class PhasedReasoningProtocol(Protocol):
     """Opt-in protocol for strategies that support phased turn execution.
@@ -201,6 +278,8 @@ class PhasedReasoningProtocol(Protocol):
         manager: ReasoningManagerProtocol,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        tool_runner: ToolCallRunner | None = None,
         **kwargs: Any,
     ) -> TurnHandle:
         """Phase A: Restore state, handle navigation and amendments.
@@ -213,6 +292,10 @@ class PhasedReasoningProtocol(Protocol):
             manager: Conversation manager for this turn.
             llm: LLM provider instance.
             tools: Optional list of available tools.
+            tool_runner: Runs the tool calls in a reply this strategy makes
+                and does not run itself, for the rest of the turn. A
+                strategy that runs its own calls (ReAct) ignores it. Never
+                part of ``kwargs``, so it never reaches a model call.
             **kwargs: Additional generation parameters.
 
         Returns:
@@ -273,8 +356,10 @@ class StreamStageContext:
     """Mutable context for lifecycle signals from streaming stage response.
 
     Populated by ``stream_generate_stage_response`` after the LLM stream
-    completes.  ``stream_finalize_turn`` reads it to handle tool-initiated
-    completion/restart signals.
+    completes, with what lifecycle tools have requested this turn.  The
+    wizard itself applies those requests from
+    ``WizardState.lifecycle_signals`` when the turn ends; this reports
+    them to a caller of the stage response.
 
     Attributes:
         tool_completion_requested: ``True`` when the CompleteWizardTool

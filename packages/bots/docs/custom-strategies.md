@@ -347,7 +347,7 @@ saving), the `PhasedReasoningProtocol` splits the turn into three phases:
 
 ```
 DynaBot.chat()
-  → strategy.begin_turn(manager, llm, tools, **kwargs)
+  → strategy.begin_turn(manager, llm, tools, tool_runner=..., **kwargs)
       ← TurnHandle (or early_response for navigation/amendments)
   LOOP:
     → strategy.process_input(handle)
@@ -409,7 +409,7 @@ from dataknobs_bots.reasoning.base import (
 
 class MyPhasedStrategy(ReasoningStrategy):
 
-    async def begin_turn(self, manager, llm, tools=None, **kwargs):
+    async def begin_turn(self, manager, llm, tools=None, *, tool_runner=None, **kwargs):
         handle = TurnHandle(manager=manager, llm=llm, tools=tools, kwargs=kwargs)
         # Restore state, handle navigation...
         # Set handle.early_response to short-circuit
@@ -439,6 +439,19 @@ class MyPhasedStrategy(ReasoningStrategy):
             return result.early_response
         return await self.finalize_turn(handle)
 ```
+
+**`tool_runner`.** DynaBot passes every phased strategy's `begin_turn` a
+`ToolCallRunner` (`dataknobs_bots.reasoning.base`) as `tool_runner`. It runs
+the tool calls in a reply the strategy makes during the turn and does not run
+itself: `await tool_runner.run_calls(response, call)` executes them with the
+bot's tools and middleware, re-calls the model up to `max_tool_iterations`, and
+returns the final response; `tool_runner.stream_calls(chunks, call)` does the
+same for a streamed reply. `call` supplies the re-calls' keywords and the tools'
+context (`call_kwargs()`, `refresh_prompt()`, `tool_context()`).
+`WizardReasoning` uses it for every stage reply; `ReActReasoning` runs its own
+calls and ignores it. Name the parameter, as above: a `begin_turn` that only
+takes `**kwargs` receives it there, and a strategy that forwards its keywords
+to a model call would forward the runner with them.
 
 `WizardReasoning` and `ReActReasoning` are the built-in strategies that
 implement the phased protocol.  Subclass `TurnHandle` to carry
@@ -485,7 +498,9 @@ for every stage reply, through `from_config`, and calls `generate()` /
   or build on it through `_base_system_prompt()`; a strategy that replaces it
   replies without the stage's goal. `grounded` and `hybrid` build what they
   retrieve onto it.
-- **`tools`** — the stage's tools, filtered by its `tools:` list.
+- **`tools`** — the stage's tools, filtered by its `tools:` list. See
+  [Tool calls in a stage reply](#tool-calls-in-a-stage-reply) for who runs
+  the calls the model makes.
 - **`metadata`** — the wizard snapshot persisted on the reply's node.
 - **the turn's settings** — `temperature`, `max_tokens`,
   `llm_config_overrides` and any keywords passed to `chat()` / `stream_chat()`.
@@ -514,6 +529,23 @@ receives them as `self.components`, which is how `ReActReasoning` reads them;
 `from_config` receives them in its `**kwargs`. Either way `from_config` must
 accept keywords it does not use — a `from_config` without `**kwargs` fails
 when the wizard creates it, with a hint naming the keys it was given.
+
+### Tool calls in a stage reply
+
+A strategy that passes `tools` on to the model and returns the reply with the
+model's `tool_calls`, as `single` and `simple` do, needs no tool handling of its
+own: the bot runs the calls inside the stage reply, with its own tool loop,
+before the wizard saves its state. The re-calls are made with the stage prompt
+rendered afresh and with the turn's settings, and the tools run with
+`extra_context`, so `complete_wizard` and `restart_wizard` reach the wizard. The
+reply the wizard keeps is the model's final answer. A streamed reply works the
+same way: return the calls on the final chunk of `stream_generate()`.
+
+A strategy that runs its calls itself, as `react` and `hybrid` do, declares
+`manages_tools` in its `capabilities()`, and the bot then runs none of the calls
+its reply carries: any it returns were answered by the strategy or left by its own
+cap. It passes `extra_context` to the tools it runs, and re-renders the prompt
+between iterations with `prompt_refresher`.
 
 ## Registry API
 

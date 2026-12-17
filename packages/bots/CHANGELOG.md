@@ -71,6 +71,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A wizard stage runs the tool calls in its reply.** A stage that lists
+  `tools` offered them to the model, but under `single` (the default),
+  `simple` or a custom strategy that returns the model's calls, the calls were
+  never run: the reply was the call's empty text or the model's preamble, and
+  on `stream_chat()` the call was left in history with no result, which a
+  provider such as Anthropic refuses on the next turn. The bot now runs them
+  inside the stage reply with its own tool loop, capped by
+  `max_tool_iterations` for each reply and by the turn's `tool_loop_timeout`,
+  re-calling the model with the stage prompt rendered afresh, and the wizard
+  saves its state after the loop. Only the tools the stage offered run; a
+  call naming another registered tool is answered as not offered. A strategy
+  that declares `manages_tools` runs its own calls, and the bot runs none of
+  those its reply carries. Middleware hears each call the bot runs once
+  through `on_tool_executed`. The same holds for the replies the wizard makes
+  about a stage before `finalize_turn`: a clarification, a validation error,
+  a restart offer and a collection-mode help reply, as well as a post-completion amendment and the reply for the
+  stage a `back`, `skip` or `restart` command reaches. **This changes
+  behaviour**: a stage that listed tools its model called now executes them.
+
+- **A lifecycle tool called in any of a turn's replies is applied in that
+  turn.** `complete_wizard` and `restart_wizard` requests were read only from
+  the stage reply `finalize_turn` makes, so one made in a reply that ended the
+  turn early, or in the first reply of a pushed subflow, was dropped: the
+  model told the user the wizard was done while it stayed open on its stage.
+  Every reply of a turn now records into the turn's
+  `WizardState.lifecycle_signals`, and the wizard applies them once at every
+  way a turn ends. A restart asked for in a reply not yet sent replaces it
+  with the first stage's reply, and what that reply asks for is applied in
+  the same turn.
+
+- **A streamed turn no longer leaves an unanswered tool call in history.**
+  On `stream_chat()`, a call the bot's tool loop left pending at its cap, or
+  one a phased strategy's reply still carried, early or streamed, was not
+  paired with a result before the next turn, as it is on `chat()`. On both,
+  a call a stage reply's tool was still answering when the turn's budget ran
+  out is paired too.
+
+- **The replies a wizard makes about a stage offer the stage's tools, and no
+  others.** A clarification, validation error and restart offer, and the
+  reply `WizardResponder.generate_transform_error_response()` makes, offered
+  the bot's whole tool list, whatever the stage's `tools:` said, so a stage
+  listing no tools offered all of them on those replies.
+  The reply for the stage a `back`, `skip` or `restart` command reaches
+  offered none, so a stage listing tools could not use them there. They now
+  offer what the stage's own reply offers.
+
 - **A wizard stage with `reasoning: grounded` replies.** It raised
   `TypeError` on every turn, because the strategy passed the stage prompt on
   beside its own synthesis prompt and the manager refused the duplicate
@@ -340,6 +386,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package that lives in.
 
 ### Changed
+
+- **Breaking: `PhasedReasoningProtocol.begin_turn()` takes a keyword-only
+  `tool_runner`**, a `ToolCallRunner` (`dataknobs_bots.reasoning.base`) that
+  runs the tool calls in a reply the strategy makes and does not run itself
+  (`run_calls()`, `stream_calls()`). `DynaBot` passes one to every phased
+  strategy. A custom phased strategy must accept it; one whose `begin_turn`
+  takes only `**kwargs` receives it there, and must not forward it to a model
+  call with its other keywords. `ReActReasoning` ignores it;
+  `WizardReasoning` keeps it on `WizardState.tool_runner` for the turn.
+
+- **Breaking: `WizardResponder.generate_clarification_response()`,
+  `generate_validation_response()`, `generate_transform_error_response()` and
+  `generate_restart_offer()` require a keyword-only `wizard_state`**, from
+  which each reply takes its stage tools, turn settings and tool runner.
+  `FinalizePreambleResult` loses `completed_before`, which nothing reads now
+  that the wizard applies lifecycle requests from the state.
+  `WizardNavigator.handle_navigation()` and `execute_restart()` take the
+  turn's `tools` after `llm`, for the reply of the stage they reach.
 
 - **Breaking: a wizard stage's strategy is given the wizard's runtime
   objects as components.** The stage prompt refresher, the `extra_context`

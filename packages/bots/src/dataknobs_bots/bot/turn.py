@@ -103,6 +103,14 @@ class TurnState:
     # ``tests/unit/test_finalize_orphan_pairing.py``'s T1-T8.
     tool_loop_left_pending_call: bool = False
 
+    # The ``time.monotonic()`` instant a phased turn's tool loops must stop
+    # by: the end of the process loop's budget, then of the finalize's,
+    # which the bot bounds from outside. A stage reply's tool loop runs to
+    # this deadline rather than a clock of its own, so it stops when the
+    # turn's budget does. ``None`` outside those phases: the loop then
+    # starts its own clock.
+    tool_loop_deadline: float | None = None
+
     # --- Usage / observability ---
     usage: dict[str, int] | None = None  # token usage from response
     model: str | None = None  # model that generated the response

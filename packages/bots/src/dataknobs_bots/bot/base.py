@@ -51,7 +51,14 @@ from ..middleware.factory import (
 )
 from .config import DynaBotConfig
 from .context import BotContext
-from .tool_loop import _BufferedDelivery, _StreamingDelivery, _ToolLoopDelivery
+from .tool_loop import (
+    _BufferedDelivery,
+    _hold_back_tool_calls,
+    _record_stream_chunk,
+    _StreamingDelivery,
+    _ToolLoopDelivery,
+    _TurnToolRunner,
+)
 from .turn import ToolExecution, TurnMode, TurnState
 
 if TYPE_CHECKING:
@@ -1771,6 +1778,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         add_observations: bool = True,
         executions_out: list[ToolExecution] | None = None,
         extra_context: dict[str, Any] | None = None,
+        offered: frozenset[str] | None = None,
     ) -> None:
         """Execute tool calls and optionally add observations to the conversation.
 
@@ -1798,6 +1806,11 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 ``ToolExecutionContext`` via ``with_extra()``.  Used by
                 strategies (e.g. ReAct) that inject artifact registries,
                 review executors, or other infrastructure into tool calls.
+            offered: The names of the tools the reply offered, when it
+                offered fewer than the registry holds (a wizard stage's
+                ``tools:`` list). A call to any other tool is answered as
+                not offered and is not run. ``None`` runs any registered
+                tool.
         """
         target_list = executions_out if executions_out is not None else turn.tool_executions
         for tool_call in tool_calls:
@@ -1810,7 +1823,23 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             except NotFoundError:
                 tool = None
 
-            if tool is None:
+            if tool is not None and offered is not None and tool_name not in offered:
+                observation = f"Tool '{tool_name}' is not offered here"
+                target_list.append(
+                    ToolExecution(
+                        tool_name=tool_name,
+                        parameters=tool_call.parameters,
+                        error="Tool not offered",
+                    )
+                )
+                logger.warning(
+                    "Tool not offered to the reply that called it: %s",
+                    tool_name,
+                    extra={
+                        "conversation_id": getattr(turn.manager, "conversation_id", None),
+                    },
+                )
+            elif tool is None:
                 observation = "Tool not found"
                 target_list.append(
                     ToolExecution(
@@ -1940,13 +1969,14 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         # ``get_history()`` materialization on the already-paired majority: an
         # orphan enters history only when the DynaBot tool loop terminated with
         # an unexecuted tool call, which the buffered/streaming tails record on
-        # the turn.  This deliberately narrows Layer A to exactly the
-        # monolithic orphan-producing routes (the fix's scope): a phased
-        # strategy pairs its own orphan before returning (ReAct's Layer B), and
-        # wizard routes tool results through state (no LLM-history orphan), so
-        # neither relies on an unconditional finalize read.  The pure core stays
-        # idempotent, so on the ReAct path (should the gate ever open there) it
-        # no-ops on the already-paired history.
+        # the turn.  The same loop runs a phased strategy's stage-reply calls
+        # through ``_TurnToolRunner``, which records a call it leaves pending
+        # on the turn too; and a phased reply that ends in a call nobody ran
+        # opens the gate from the tails.  A phased strategy that runs its own
+        # calls pairs its own orphan before returning (ReAct's Layer B), so it
+        # does not rely on an unconditional finalize read.  The pure core stays
+        # idempotent, so should the gate open on already-paired history it
+        # no-ops.
         #
         # Lazy import matches the existing ``..reasoning`` deferral pattern
         # (avoids the bot ↔ reasoning circular import).
@@ -2092,6 +2122,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             turn.manager,
             self.llm,
             tools=list(self.tool_registry) or None,
+            tool_runner=_TurnToolRunner(self, turn),
             **turn.call_settings,
         )
 
@@ -2110,6 +2141,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         # path, the finalize is the response-producing call, so on timeout it
         # degrades gracefully rather than breaking with no response.
         budget = self._finalize_budget(loop_start)
+        turn.tool_loop_deadline = time.monotonic() + budget
         try:
             response = await asyncio.wait_for(
                 strategy.finalize_turn(handle, tool_results),
@@ -2176,6 +2208,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         # gets a final process_input call to detect its own cap and
         # return cleanly (e.g. writing trace entries).
         max_iters = (handle.max_iterations or self._max_tool_iterations) + 1
+        # A stage reply made while processing (a clarification, a help
+        # reply) runs its tool calls within this loop's budget.
+        turn.tool_loop_deadline = loop_start + self._tool_loop_timeout
         tool_results: list[ToolExecution] | None = None
         result: ProcessResult | None = None
         for _iteration in range(max_iters):
@@ -2237,6 +2272,18 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
 
         return None, tool_results
 
+    @staticmethod
+    def _note_unrun_calls(turn: TurnState, reply: Any) -> None:
+        """Mark *turn* as leaving a call pending if *reply* carries calls.
+
+        A phased strategy's reply, early or final, buffered or a streamed
+        chunk, runs no calls the bot can see: any it still carries are in
+        history unanswered, so the turn's finalize pairs them. Never
+        clears the mark, which a stage reply's runner may have set.
+        """
+        if getattr(reply, "tool_calls", None):
+            turn.tool_loop_left_pending_call = True
+
     def _remaining_loop_budget(self, loop_start: float) -> float:
         """Seconds left in the tool-loop wall-clock budget (may be <= 0)."""
         return self._tool_loop_timeout - (time.monotonic() - loop_start)
@@ -2270,21 +2317,30 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         extra = {
             "conversation_id": getattr(turn.manager, "conversation_id", None),
         }
-        loop_start = time.monotonic()
+        # A phased turn's stage reply runs to the turn's deadline, the one
+        # the bot holds the turn's phase to; any other loop starts its own.
+        deadline = turn.tool_loop_deadline
+        if deadline is None:
+            deadline = time.monotonic() + self._tool_loop_timeout
         for _iteration in range(self._max_tool_iterations):
             # Condition order is normalized; both original per-mode orders were
             # side-effect-free boolean tests, so the result is identical.
             if not self.tool_registry or not delivery.has_pending():
                 break
-            if time.monotonic() - loop_start >= self._tool_loop_timeout:
+            if time.monotonic() >= deadline:
                 logger.warning(delivery.MSG_TIMEOUT, self._tool_loop_timeout, extra=extra)
                 break
-            await self._execute_tools(turn, delivery.pending_calls())
+            await self._execute_tools(
+                turn,
+                delivery.pending_calls(),
+                extra_context=delivery.tool_context(),
+                offered=delivery.offered_tool_names(),
+            )
             delivery.accumulate_usage(turn)
             # Streaming clears pending here (before the budget gate) so a
             # budget-break flags no orphan; buffered inherits a no-op.
             delivery.clear_pending_after_execute()
-            remaining = self._remaining_loop_budget(loop_start)
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 logger.warning(delivery.MSG_BUDGET, self._tool_loop_timeout, extra=extra)
                 break
@@ -2828,7 +2884,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             turn.response = response
             # Terminating response still carrying tool_calls == the loop broke
             # or hit the cap with an unexecuted (orphan) tool_use in history.
-            turn.tool_loop_left_pending_call = bool(getattr(response, "tool_calls", None))
+            self._note_unrun_calls(turn, response)
             turn.response_content = self._extract_response_content(response)
             turn.populate_from_response(response, self.llm)
             await self._finalize_turn(turn)
@@ -3071,10 +3127,12 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     turn.manager,
                     self.llm,
                     tools=list(self.tool_registry) or None,
+                    tool_runner=_TurnToolRunner(self, turn),
                     **turn.call_settings,
                 )
 
                 if handle.early_response:
+                    self._note_unrun_calls(turn, handle.early_response)
                     content = self._extract_response_content(handle.early_response)
                     turn.stream_chunks.append(content)
                     turn.populate_from_response(handle.early_response, self.llm)
@@ -3090,6 +3148,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     )
 
                     if early_response is not None:
+                        self._note_unrun_calls(turn, early_response)
                         content = self._extract_response_content(early_response)
                         turn.stream_chunks.append(content)
                         turn.populate_from_response(early_response, self.llm)
@@ -3105,14 +3164,14 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                         # actual failure mode — a per-stream deadline, not a
                         # mere entry-gate, is required.
                         budget = self._finalize_budget(loop_start)
+                        turn.tool_loop_deadline = time.monotonic() + budget
                         async for chunk in self._bounded_finalize_stream(
                             strategy.stream_finalize_turn(handle, tool_results),
                             budget,
                             turn,
                         ):
-                            turn.stream_chunks.append(chunk.delta)
-                            if chunk.is_final or chunk.usage:
-                                turn.populate_from_final_stream_chunk(chunk, self.llm)
+                            _record_stream_chunk(turn, chunk, self.llm)
+                            self._note_unrun_calls(turn, chunk)
                             yield chunk
 
                         # Merge phased tool executions into turn state
@@ -3122,6 +3181,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             elif isinstance(self.reasoning_strategy, PhasedReasoningProtocol):
                 # Non-streaming phased fallback (single chunk)
                 response = await self._generate_phased_response(turn)
+                self._note_unrun_calls(turn, response)
                 content = self._extract_response_content(response)
                 turn.stream_chunks.append(content)
                 turn.populate_from_response(response, self.llm)
@@ -3142,21 +3202,15 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     **turn.call_settings,
                 ):
                     if isinstance(chunk, LLMStreamResponse):
-                        turn.stream_chunks.append(chunk.delta)
-                        if chunk.is_final or chunk.usage:
-                            turn.populate_from_final_stream_chunk(chunk, self.llm)
-                        # Intercept tool_calls: suppress is_final so the
+                        _record_stream_chunk(turn, chunk, self.llm)
+                        # Hold back tool_calls: suppress is_final so the
                         # consumer knows more content may follow.
-                        if chunk.tool_calls and self.tool_registry:
-                            pending_tool_calls = chunk.tool_calls
-                            yield LLMStreamResponse(
-                                delta=chunk.delta,
-                                is_final=False,
-                                usage=chunk.usage,
-                                model=chunk.model,
-                            )
-                        else:
-                            yield chunk
+                        out, calls = _hold_back_tool_calls(
+                            chunk, has_tools=bool(self.tool_registry)
+                        )
+                        if calls:
+                            pending_tool_calls = calls
+                        yield out
                     else:
                         # Strategy yielded a complete LLMResponse — wrap it
                         content = self._extract_response_content(chunk)
@@ -3181,19 +3235,11 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     tools=list(self.tool_registry) or None,
                     **turn.call_settings,
                 ):
-                    turn.stream_chunks.append(chunk.delta)
-                    if chunk.is_final or chunk.usage:
-                        turn.populate_from_final_stream_chunk(chunk, self.llm)
-                    if chunk.tool_calls and self.tool_registry:
-                        pending_tool_calls = chunk.tool_calls
-                        yield LLMStreamResponse(
-                            delta=chunk.delta,
-                            is_final=False,
-                            usage=chunk.usage,
-                            model=chunk.model,
-                        )
-                    else:
-                        yield chunk
+                    _record_stream_chunk(turn, chunk, self.llm)
+                    out, calls = _hold_back_tool_calls(chunk, has_tools=bool(self.tool_registry))
+                    if calls:
+                        pending_tool_calls = calls
+                    yield out
 
             # DynaBot-level tool execution loop for streaming.
             # Execute pending tool_calls, then re-stream until no
@@ -3231,7 +3277,11 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 # the cap with an unexecuted (orphan) tool_use in history.
                 # (Streaming never sets ``turn.response``, so the buffered
                 # ``turn.response.tool_calls`` signal does not apply here.)
-                turn.tool_loop_left_pending_call = bool(pending_tool_calls)
+                # ORed, not assigned: a phased reply that ends in a call, or
+                # a stage reply's runner, marked the turn while it streamed.
+                turn.tool_loop_left_pending_call = turn.tool_loop_left_pending_call or bool(
+                    pending_tool_calls
+                )
                 await self._finalize_turn(turn)
             await self._call_finally_turn_middleware(turn)
 
