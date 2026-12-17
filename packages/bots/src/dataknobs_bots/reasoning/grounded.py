@@ -245,8 +245,13 @@ class GroundedReasoning(StructuredConfigConsumer[GroundedReasoningConfig], Reaso
 
     @classmethod
     def capabilities(cls) -> StrategyCapabilities:
-        """Grounded strategy manages its own retrieval sources."""
-        return StrategyCapabilities(manages_sources=True)
+        """Grounded manages its own retrieval sources and offers no tools.
+
+        It replies from what it retrieves, so the tools it is given never
+        reach the model; a wizard stage listing ``tools:`` under it is
+        refused (``ignores_tools``).
+        """
+        return StrategyCapabilities(manages_sources=True, ignores_tools=True)
 
     def _setup(self) -> None:
         """Build the retrieval pipeline from config and injected collaborators.

@@ -58,10 +58,16 @@ class StrategyCapabilities:
             (react/hybrid).  When ``True``, wizard stages pre-inject
             collected artifact context so the LLM doesn't need tool
             calls to discover what data has been collected.
+        ignores_tools: Strategy never offers the tools it is given to the
+            model (grounded).  A wizard stage that lists ``tools:`` under
+            such a strategy is refused, at wizard construction or at the
+            stage's first reply, rather than having its tools silently
+            unused.
     """
 
     manages_sources: bool = False
     manages_tools: bool = False
+    ignores_tools: bool = False
 
 
 @dataclass

@@ -17,6 +17,7 @@ from typing import Any
 
 import yaml
 
+from dataknobs_common.exceptions import _written_by_dataknobs
 from dataknobs_common.expressions import safe_eval, safe_eval_validate
 from dataknobs_common.paths import PathAnchor, PathEscapeError
 from dataknobs_fsm.api.advanced import AdvancedFSM
@@ -433,10 +434,10 @@ class WizardConfigLoader:
         """
         # Validate required fields
         if "stages" not in wizard_config:
-            raise ValueError("Wizard config must have 'stages' field")
+            raise _written_by_dataknobs(ValueError("Wizard config must have 'stages' field"))
 
         if not wizard_config["stages"]:
-            raise ValueError("Wizard config must have at least one stage")
+            raise _written_by_dataknobs(ValueError("Wizard config must have at least one stage"))
 
         # Expand stage primitives via the synthesizer registry.
         # Runs BEFORE _validate_config so the broader validator and the
@@ -877,7 +878,9 @@ class WizardConfigLoader:
 
         target = transition.get("target")
         if not target:
-            raise ValueError(f"Transition in stage '{source_stage}' missing 'target'")
+            raise _written_by_dataknobs(
+                ValueError(f"Transition in stage '{source_stage}' missing 'target'")
+            )
 
         # Handle subflow transitions specially
         # For subflow transitions, the FSM stays at the current stage

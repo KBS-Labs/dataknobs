@@ -1125,13 +1125,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             ConfigurationError: If both ``banks`` and ``artifact`` are
                 configured.
         """
-        from dataknobs_common.exceptions import ConfigurationError
+        from dataknobs_common.exceptions import ConfigurationError, _written_by_dataknobs
 
         if self._bank_configs:
-            raise ConfigurationError(
-                "Cannot configure both 'banks' and 'artifact'. "
-                "Use artifact.sections instead of banks.",
-                context={"setting": "artifact"},
+            raise _written_by_dataknobs(
+                ConfigurationError(
+                    "Cannot configure both 'banks' and 'artifact'. "
+                    "Use artifact.sections instead of banks.",
+                    context={"setting": "artifact"},
+                )
             )
         self._artifact_config = artifact_config
         self._bank_configs = dict(artifact_config.get("sections", {}))
@@ -1815,6 +1817,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                   score_threshold: 0.8
             ```
         """
+        from dataknobs_common.exceptions import _written_by_dataknobs
+
         from .wizard_loader import WizardConfigLoader
 
         # Preserve the explicit, message-pinned error for the common
@@ -1822,7 +1826,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # otherwise surface the dataclass ``TypeError`` for the missing
         # required argument; tests pin this ``ValueError`` message.
         if isinstance(config, Mapping) and not config.get("wizard_config"):
-            raise ValueError("wizard_config is required")
+            raise _written_by_dataknobs(ValueError("wizard_config is required"))
 
         # Coerce to the typed envelope through the shared guard (parity
         # requirement — a wrong ``StructuredConfig`` subclass raises a clear
@@ -1837,7 +1841,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # it surfaces as the pinned ValueError rather than a FileNotFoundError
         # for a file literally named "<injected-fsm>".
         if not wizard_config_value or wizard_config_value == _INJECTED_FSM_SENTINEL:
-            raise ValueError("wizard_config is required")
+            raise _written_by_dataknobs(ValueError("wizard_config is required"))
 
         # Resolve relative wizard_config paths against config_base_path
         config_base_path_str = typed.config_base_path

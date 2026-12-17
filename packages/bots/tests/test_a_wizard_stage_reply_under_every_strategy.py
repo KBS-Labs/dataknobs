@@ -13,6 +13,11 @@ carries the stage prompt and the turn's ``temperature``. A reply call is one
 made with a system prompt. A strategy's auxiliary calls (``grounded`` asking
 the model for search queries) send a bare prompt and are not the reply.
 
+With the stage listing a tool and the model calling it: either the call runs
+once and the reply is the model's answer after it, or, for a strategy that
+declares ``ignores_tools``, the wizard is refused at construction, naming the
+stage. Never the one for a strategy that should get the other.
+
 The positive control registers a strategy that drops the stage prompt and
 checks that the guard reports it, so a guard that reads nothing cannot pass.
 """
@@ -30,7 +35,9 @@ from dataknobs_bots.reasoning.registry import (
     register_strategy,
 )
 from dataknobs_bots.reasoning.simple import SimpleReasoning
+from dataknobs_bots.reasoning.wizard_types import strategy_capabilities
 from dataknobs_bots.testing import BotTestHarness, WizardConfigBuilder
+from dataknobs_common.exceptions import ConfigurationError
 from dataknobs_llm.testing import text_response, tool_call_response
 from dataknobs_llm.tools.base import Tool
 
@@ -118,10 +125,15 @@ def test_the_guard_covers_every_built_in_strategy() -> None:
     assert {"single", "simple", "react", "grounded", "hybrid"} <= set(STAGE_STRATEGIES)
 
 
-#: Strategies whose stage offers no tools: ``grounded`` replies from what it
-#: retrieves and never offers tools (its documented contract), so a script
-#: in which the model calls one cannot apply to it.
-OFFERS_NO_TOOLS = frozenset({"grounded"})
+def _ignores_tools(name: str) -> bool:
+    capabilities = strategy_capabilities(name)
+    return bool(capabilities and capabilities.ignores_tools)
+
+
+def test_grounded_is_one_that_ignores_tools() -> None:
+    """The refusal half below is exercised by at least one built-in."""
+    assert _ignores_tools("grounded")
+
 
 #: Stage config that keeps a strategy from making a model call of its own
 #: before the reply (``hybrid`` asks the model for search queries by default),
@@ -194,12 +206,20 @@ async def _tool_problems(reasoning: str, *, stream: bool) -> list[str]:
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream_chat"])
-@pytest.mark.parametrize("reasoning", sorted(set(STAGE_STRATEGIES) - OFFERS_NO_TOOLS))
-async def test_a_stage_runs_the_tool_call_in_its_reply(reasoning: str, stream: bool) -> None:
+@pytest.mark.parametrize("reasoning", STAGE_STRATEGIES)
+async def test_a_stage_runs_the_tool_call_in_its_reply_or_is_refused(
+    reasoning: str, stream: bool
+) -> None:
     """Whoever runs the call (the strategy, or the bot's loop for one that
     does not), it runs once and the reply is the model's answer after it.
+    A strategy that never offers tools is refused instead, by name, and only
+    such a strategy is.
     """
-    assert await _tool_problems(reasoning, stream=stream) == []
+    if _ignores_tools(reasoning):
+        with pytest.raises(ConfigurationError, match="Wizard stage 'talk' lists tools"):
+            await _tool_problems(reasoning, stream=stream)
+    else:
+        assert await _tool_problems(reasoning, stream=stream) == []
 
 
 class _DropsTheStagePrompt(SimpleReasoning):
