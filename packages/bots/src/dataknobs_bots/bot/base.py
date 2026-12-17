@@ -51,7 +51,13 @@ from ..middleware.factory import (
 )
 from .config import DynaBotConfig
 from .context import BotContext
-from .tool_loop import _BufferedDelivery, _StreamingDelivery, _ToolLoopDelivery
+from .tool_loop import (
+    _BufferedDelivery,
+    _hold_back_tool_calls,
+    _record_stream_chunk,
+    _StreamingDelivery,
+    _ToolLoopDelivery,
+)
 from .turn import ToolExecution, TurnMode, TurnState
 
 if TYPE_CHECKING:
@@ -3110,9 +3116,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                             budget,
                             turn,
                         ):
-                            turn.stream_chunks.append(chunk.delta)
-                            if chunk.is_final or chunk.usage:
-                                turn.populate_from_final_stream_chunk(chunk, self.llm)
+                            _record_stream_chunk(turn, chunk, self.llm)
                             yield chunk
 
                         # Merge phased tool executions into turn state
@@ -3142,21 +3146,15 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     **turn.call_settings,
                 ):
                     if isinstance(chunk, LLMStreamResponse):
-                        turn.stream_chunks.append(chunk.delta)
-                        if chunk.is_final or chunk.usage:
-                            turn.populate_from_final_stream_chunk(chunk, self.llm)
-                        # Intercept tool_calls: suppress is_final so the
+                        _record_stream_chunk(turn, chunk, self.llm)
+                        # Hold back tool_calls: suppress is_final so the
                         # consumer knows more content may follow.
-                        if chunk.tool_calls and self.tool_registry:
-                            pending_tool_calls = chunk.tool_calls
-                            yield LLMStreamResponse(
-                                delta=chunk.delta,
-                                is_final=False,
-                                usage=chunk.usage,
-                                model=chunk.model,
-                            )
-                        else:
-                            yield chunk
+                        out, calls = _hold_back_tool_calls(
+                            chunk, has_tools=bool(self.tool_registry)
+                        )
+                        if calls:
+                            pending_tool_calls = calls
+                        yield out
                     else:
                         # Strategy yielded a complete LLMResponse — wrap it
                         content = self._extract_response_content(chunk)
@@ -3181,19 +3179,11 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     tools=list(self.tool_registry) or None,
                     **turn.call_settings,
                 ):
-                    turn.stream_chunks.append(chunk.delta)
-                    if chunk.is_final or chunk.usage:
-                        turn.populate_from_final_stream_chunk(chunk, self.llm)
-                    if chunk.tool_calls and self.tool_registry:
-                        pending_tool_calls = chunk.tool_calls
-                        yield LLMStreamResponse(
-                            delta=chunk.delta,
-                            is_final=False,
-                            usage=chunk.usage,
-                            model=chunk.model,
-                        )
-                    else:
-                        yield chunk
+                    _record_stream_chunk(turn, chunk, self.llm)
+                    out, calls = _hold_back_tool_calls(chunk, has_tools=bool(self.tool_registry))
+                    if calls:
+                        pending_tool_calls = calls
+                    yield out
 
             # DynaBot-level tool execution loop for streaming.
             # Execute pending tool_calls, then re-stream until no

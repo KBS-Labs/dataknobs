@@ -49,6 +49,46 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _record_stream_chunk(turn: TurnState, chunk: LLMStreamResponse, provider: Any) -> None:
+    """Record a streamed chunk on the turn: its text, and its usage and model.
+
+    Every streamed reply the bot delivers is recorded here, whichever path
+    produced it, so the turn's content and accounting are built one way.
+    """
+    turn.stream_chunks.append(chunk.delta)
+    if chunk.is_final or chunk.usage:
+        turn.populate_from_final_stream_chunk(chunk, provider)
+
+
+def _hold_back_tool_calls(
+    chunk: LLMStreamResponse, *, has_tools: bool
+) -> tuple[LLMStreamResponse, list[Any] | None]:
+    """Split a streamed chunk into the chunk to yield and the calls it carries.
+
+    A chunk carrying tool calls the bot will run is yielded with
+    ``is_final=False``, since the reply continues after the tools run, and
+    its calls are returned for the loop to execute.  Any other chunk is
+    yielded as it came, with no calls.
+
+    Args:
+        chunk: The chunk as the model streamed it.
+        has_tools: Whether the bot has tools to run the calls with.
+
+    Returns:
+        ``(chunk_to_yield, tool_calls)``; ``tool_calls`` is ``None`` when
+        the chunk carries none the bot will run.
+    """
+    if chunk.tool_calls and has_tools:
+        held = LLMStreamResponse(
+            delta=chunk.delta,
+            is_final=False,
+            usage=chunk.usage,
+            model=chunk.model,
+        )
+        return held, chunk.tool_calls
+    return chunk, None
+
+
 class _ToolLoopDelivery(ABC):
     """The per-mode seam driven by ``DynaBot._run_monolithic_tool_loop``.
 
@@ -233,16 +273,8 @@ class _StreamingDelivery(_ToolLoopDelivery):
 
     async def _restream(self, turn: TurnState) -> AsyncIterator[LLMStreamResponse]:
         async for chunk in turn.manager.stream_complete(**self._recall_kwargs):
-            turn.stream_chunks.append(chunk.delta)
-            if chunk.is_final or chunk.usage:
-                turn.populate_from_final_stream_chunk(chunk, self._provider)
-            if chunk.tool_calls and self._has_tools:
-                self.pending = chunk.tool_calls
-                yield LLMStreamResponse(
-                    delta=chunk.delta,
-                    is_final=False,
-                    usage=chunk.usage,
-                    model=chunk.model,
-                )
-            else:
-                yield chunk
+            _record_stream_chunk(turn, chunk, self._provider)
+            out, calls = _hold_back_tool_calls(chunk, has_tools=self._has_tools)
+            if calls:
+                self.pending = calls
+            yield out
