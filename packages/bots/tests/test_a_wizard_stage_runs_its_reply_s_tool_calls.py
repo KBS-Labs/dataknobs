@@ -17,13 +17,21 @@ next turn.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from typing import Any
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+from typing import Any, ClassVar
 
 import pytest
 
 from dataknobs_bots.middleware.base import Middleware
-from dataknobs_bots.reasoning.base import ProcessResult, ReasoningStrategy, TurnHandle
+from dataknobs_bots.reasoning.base import (
+    ProcessResult,
+    ReasoningStrategy,
+    StrategyCapabilities,
+    TurnHandle,
+)
+from dataknobs_bots.reasoning.registry import get_registry, register_strategy
+from dataknobs_bots.reasoning.simple import SimpleReasoning
 from dataknobs_bots.testing import BotTestHarness, WizardConfigBuilder
 from dataknobs_bots.tools.bank_tools import (
     AddBankRecordTool,
@@ -595,6 +603,199 @@ async def test_a_phased_reply_that_ends_in_a_call_is_paired_next_turn(stream: bo
             "reasoning": {"strategy": "simple"},
         },
         strategy=_StreamsItsOwnCalls(),
+        main_responses=[tool_call_response("lookup", {"q": "x"}), text_response(REPLY)],
+        tools=[Lookup()],
+    ) as harness:
+        await _say(harness, "hello", stream=stream)
+        await _say(harness, "thanks", stream=stream)
+        assert _unpaired(harness.provider.calls[-1]) == []
+
+
+class Forbidden(Tool):
+    """A registered tool a stage does not list; it must never run there."""
+
+    def __init__(self) -> None:
+        super().__init__(name="forbidden", description="Must not run here")
+        self.ran = 0
+
+    @property
+    def schema(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {}}
+
+    async def execute(self, **kwargs: Any) -> dict[str, Any]:
+        self.ran += 1
+        return {"done": True}
+
+
+class SlowLookup(Lookup):
+    """A lookup that takes ``seconds`` to answer."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__()
+        self.seconds = seconds
+
+    async def execute(self, **kwargs: Any) -> dict[str, Any]:
+        await asyncio.sleep(self.seconds)
+        return await super().execute(**kwargs)
+
+
+def _timed_bot(*, tool_loop_timeout: float) -> dict[str, Any]:
+    return {
+        "llm": {"provider": "echo", "model": "test"},
+        "conversation_storage": {"backend": "memory"},
+        "tool_loop_timeout": tool_loop_timeout,
+        "reasoning": {"strategy": "wizard", "wizard_config": _wizard(tools=["lookup"])},
+    }
+
+
+@STREAM
+class TestAStageRunsOnlyWhatItOffers:
+    async def test_a_call_to_a_tool_the_stage_does_not_list_is_refused(self, stream: bool) -> None:
+        """A model can name a registered tool it was not offered. The stage
+        reply answers the call by name and does not run the tool.
+        """
+        forbidden = Forbidden()
+        async with await BotTestHarness.create(
+            wizard_config=_wizard(tools=["lookup"]),
+            main_responses=[tool_call_response("forbidden", {}), text_response(REPLY)],
+            tools=[Lookup(), forbidden],
+        ) as harness:
+            reply = await _say(harness, "hello", stream=stream)
+            assert reply == REPLY
+            assert forbidden.ran == 0
+            recall = harness.provider.calls[1]
+            assert _unpaired(recall) == []
+            assert any("not offered" in result for result in _tool_results(recall)), _tool_results(
+                recall
+            )
+
+
+@STREAM
+class TestAStageReplyWithinTheTurnsDeadline:
+    async def test_a_tool_cut_off_by_the_turn_s_deadline_is_paired_next_turn(
+        self, stream: bool
+    ) -> None:
+        """The turn's finalize deadline can fall while a stage reply's tool
+        is running, after the call is in history. The next turn still sends
+        the call answered.
+        """
+        async with await BotTestHarness.create(
+            bot_config=_timed_bot(tool_loop_timeout=0.1),
+            main_responses=[
+                tool_call_response("lookup", {"q": "x"}),
+                text_response("Anything else?"),
+            ],
+            tools=[SlowLookup(1.5)],
+        ) as harness:
+            await _say(harness, "hello", stream=stream)
+            await _say(harness, "thanks", stream=stream)
+            assert _unpaired(harness.provider.calls[-1]) == []
+
+    async def test_a_stage_reply_s_calls_run_within_the_finalize_budget(self, stream: bool) -> None:
+        """A stage reply's tool loop is bounded by the deadline of the
+        finalize it runs in, not by a clock of its own: a tool that outlasts
+        ``tool_loop_timeout`` but not the finalize's budget still has its
+        result answered by the model.
+        """
+        lookup = SlowLookup(0.3)
+        async with await BotTestHarness.create(
+            bot_config=_timed_bot(tool_loop_timeout=0.2),
+            main_responses=[tool_call_response("lookup", {"q": "x"}), text_response(REPLY)],
+            tools=[lookup],
+        ) as harness:
+            reply = await _say(harness, "hello", stream=stream)
+            assert lookup.ran == 1
+            assert reply == REPLY
+
+
+class _AnswersItsOwnCalls(SimpleReasoning):
+    """A stage strategy that runs its own tool loop (``manages_tools``).
+
+    It answers the model's call itself, then returns the response that
+    carried it, as a strategy stopping at its own cap does.
+    """
+
+    answered: ClassVar[int] = 0
+
+    @classmethod
+    def capabilities(cls) -> StrategyCapabilities:
+        return StrategyCapabilities(manages_tools=True)
+
+    async def generate(self, manager: Any, llm: Any, tools: Any = None, **kwargs: Any) -> Any:
+        response = await manager.complete(tools=tools, **kwargs)
+        for tool_call in response.tool_calls or []:
+            type(self).answered += 1
+            await manager.add_message(
+                content="Observation from lookup: answered by the strategy",
+                role="tool",
+                name=tool_call.name,
+                tool_call_id=tool_call.id,
+            )
+        return response
+
+    async def stream_generate(
+        self, manager: Any, llm: Any, tools: Any = None, **kwargs: Any
+    ) -> AsyncIterator[Any]:
+        yield await self.generate(manager, llm, tools=tools, **kwargs)
+
+
+@pytest.fixture
+def answers_its_own_calls() -> Iterator[type[_AnswersItsOwnCalls]]:
+    register_strategy("answers_its_own_calls", _AnswersItsOwnCalls, override=True)
+    _AnswersItsOwnCalls.answered = 0
+    try:
+        yield _AnswersItsOwnCalls
+    finally:
+        get_registry().unregister("answers_its_own_calls")
+
+
+@STREAM
+async def test_a_strategy_that_manages_its_tools_has_its_calls_left_to_it(
+    answers_its_own_calls: type[_AnswersItsOwnCalls], stream: bool
+) -> None:
+    """A stage whose strategy declares ``manages_tools`` runs its calls
+    itself; the reply it returns is not run a second time.
+    """
+    lookup = Lookup()
+    async with await BotTestHarness.create(
+        wizard_config=_wizard(tools=["lookup"], reasoning="answers_its_own_calls"),
+        main_responses=[tool_call_response("lookup", {"q": "x"}), text_response(REPLY)],
+        tools=[lookup],
+    ) as harness:
+        await _say(harness, "hello", stream=stream)
+        assert answers_its_own_calls.answered == 1
+        assert lookup.ran == 0
+        assert len(harness.provider.calls) == 1
+
+
+class _EndsEarlyOnACall(_StreamsItsOwnCalls):
+    """A phased strategy whose early reply ends in a call nobody runs."""
+
+    async def begin_turn(
+        self,
+        manager: Any,
+        llm: Any,
+        tools: Any = None,
+        *,
+        tool_runner: Any = None,
+        **kwargs: Any,
+    ) -> TurnHandle:
+        handle = TurnHandle(manager=manager, llm=llm, tools=tools, kwargs=kwargs)
+        handle.early_response = await manager.complete(tools=tools, **kwargs)
+        return handle
+
+
+@STREAM
+async def test_a_phased_early_reply_that_ends_in_a_call_is_paired_next_turn(
+    stream: bool,
+) -> None:
+    async with await BotTestHarness.create(
+        bot_config={
+            "llm": {"provider": "echo", "model": "test"},
+            "conversation_storage": {"backend": "memory"},
+            "reasoning": {"strategy": "simple"},
+        },
+        strategy=_EndsEarlyOnACall(),
         main_responses=[tool_call_response("lookup", {"q": "x"}), text_response(REPLY)],
         tools=[Lookup()],
     ) as harness:

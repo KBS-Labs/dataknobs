@@ -2009,9 +2009,17 @@ class WizardResponder:
 
         Returns ``False`` for ``"single"`` or unregistered strategies.
         """
+        return self._strategy_manages_tools(self._stage_strategy_name(stage))
+
+    @staticmethod
+    def _strategy_manages_tools(name: str) -> bool:
+        """Whether the strategy registered as *name* runs its own tool calls.
+
+        ``False`` for ``"single"`` (the manager call) and for a name the
+        registry does not hold.
+        """
         from .registry import get_registry
 
-        name = self._stage_strategy_name(stage)
         if name == "single":
             return False
 
@@ -2071,16 +2079,30 @@ class WizardResponder:
         strategy, with the same keywords.  Tool calls left in the reply,
         which its strategy did not run, are run by ``call.runner`` before
         the reply is returned, so lifecycle signals read from ``call``
-        afterwards include what those tools requested.
+        afterwards include what those tools requested. A strategy that
+        declares ``manages_tools`` runs its own (:meth:`_runner_for`).
         """
         strategy = self._stage_strategy(call)
         if strategy is None:
             response = await manager.complete(**call.call_kwargs())
         else:
             response = await strategy.generate(manager=manager, llm=call.llm, **call.call_kwargs())
-        if call.runner is not None and getattr(response, "tool_calls", None):
-            response = await call.runner.run_calls(response, call)
+        runner = self._runner_for(call)
+        if runner is not None and getattr(response, "tool_calls", None):
+            response = await runner.run_calls(response, call)
         return response
+
+    def _runner_for(self, call: StageCall) -> ToolCallRunner | None:
+        """The runner for the calls left in *call*'s reply, if any.
+
+        ``None`` when the reply was made by a strategy that declares
+        ``manages_tools``: it runs its calls itself, so any it returns
+        were already answered or left by its own cap. A reply the wizard
+        makes with the manager (``"single"``) has its calls run.
+        """
+        if self._strategy_manages_tools(call.strategy_name):
+            return None
+        return call.runner
 
     async def _stream_stage_reply(
         self,
@@ -2096,8 +2118,9 @@ class WizardResponder:
         and streams the re-calls after them.
         """
         chunks = self._stage_chunks(manager, call)
-        if call.runner is not None:
-            chunks = call.runner.stream_calls(chunks, call)
+        runner = self._runner_for(call)
+        if runner is not None:
+            chunks = runner.stream_calls(chunks, call)
         async for chunk in chunks:
             yield chunk
 

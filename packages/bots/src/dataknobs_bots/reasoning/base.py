@@ -170,6 +170,15 @@ class StageCallLike(Protocol):
     calls without importing the wizard.
     """
 
+    @property
+    def tools(self) -> list[Any] | None:
+        """The tools the reply offered the model.
+
+        Only these are run; a call to any other is answered as not
+        offered.
+        """
+        ...
+
     def call_kwargs(self) -> dict[str, Any]:
         """The keywords the reply's model call was made with."""
         ...

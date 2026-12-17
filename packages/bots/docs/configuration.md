@@ -2557,7 +2557,7 @@ Tools are only available to stages that explicitly list them via the `tools` pro
 Stages without a `tools` key receive **no tools** by default. This prevents accidental
 tool calls during data collection stages that could produce blank responses. The same
 list governs every reply the wizard makes about the stage, not only the stage's own:
-a clarification, a validation error, a restart offer, a transform error or a collection-mode help reply
+a clarification, a validation error, a restart offer or a collection-mode help reply
 offers the stage's tools and no others, and runs the calls the model makes in it (see
 [A stage's tool calls](#a-stages-tool-calls)). So does the reply for the stage a
 `back`, `skip` or `restart` command reaches.
@@ -3480,12 +3480,17 @@ every call the model makes is run in the same turn. `react` and `hybrid` run the
 own calls in their loop, capped by `max_iterations`. For any other strategy, `single`,
 `simple` or one of your own that returns the model's calls with its reply, the bot
 runs them with its own tool loop inside the stage reply, capped by the bot's
-`max_tool_iterations`: the tools execute, the model is called again with the stage
-prompt rendered afresh (so it sees what a tool changed), and the reply is the model's
-answer. Middleware hears each call once through `on_tool_executed`, as it does for a
-bot without a wizard. A call the loop leaves unanswered at the cap is paired with a
-result in history before the next turn, on `chat()` and `stream_chat()` alike, so a
-provider that refuses an unanswered call (such as Anthropic) accepts the next turn.
+`max_tool_iterations` for each reply: the tools execute, the model is called again with
+the stage prompt rendered afresh (so it sees what a tool changed), and the reply is the
+model's answer. Only the tools the stage offered run; a call naming any other
+registered tool is answered as not offered. The loop stops when the turn's
+`tool_loop_timeout` budget does, whichever of the turn's replies it runs in. Middleware
+hears each call the bot's loop runs once through `on_tool_executed`, as it does for a
+bot without a wizard; the calls a `react` or `hybrid` stage runs itself do not reach
+it. A call left unanswered, at the cap or when the turn's budget runs out while a tool
+is running, is paired with a result in history before the next turn, on `chat()` and
+`stream_chat()` alike, so a provider that refuses an unanswered call (such as
+Anthropic) accepts the next turn.
 
 The wizard saves its state only after the loop has finished, and applies what a
 lifecycle tool asked for in the same turn: `complete_wizard` completes the wizard and

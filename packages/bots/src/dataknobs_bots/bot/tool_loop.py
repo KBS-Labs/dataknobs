@@ -148,6 +148,20 @@ class _ToolLoopDelivery(ABC):
             return None
         return self._call.tool_context() or None
 
+    def offered_tool_names(self) -> frozenset[str] | None:
+        """The names of the tools the pending calls may run.
+
+        Inside a stage reply, the tools that reply offered the model: a
+        model can name a registered tool it was not offered, and that call
+        is answered as not offered rather than run. ``None`` for a
+        bot-level reply, which offers every registered tool.
+        """
+        if self._call is None:
+            return None
+        return frozenset(
+            name for tool in self._call.tools or () if (name := getattr(tool, "name", None))
+        )
+
     #: The per-mode warning strings every concrete delivery must supply.
     _REQUIRED_MESSAGES: ClassVar[tuple[str, ...]] = (
         "MSG_TIMEOUT",
@@ -339,9 +353,15 @@ class _TurnToolRunner:
     bot's. What differs is where the keywords come from: the stage reply
     (``call``), read afresh for each re-call, with its tool context.
 
-    A loop that stops with calls still pending (cap, timeout, budget)
-    records it on the turn, so the turn's finalize pairs the call in
-    history.
+    The turn is marked as leaving a call pending for as long as the loop
+    runs, and the mark is lifted only when it ends with every call
+    answered. A loop that stops with calls still pending (cap, timeout,
+    budget) leaves it, and so does one cancelled from outside, by the
+    deadline the bot holds the turn's finalize to, while a tool runs after
+    its call is in history. Either way the turn's finalize pairs the call.
+
+    The loop runs to the turn's :attr:`~TurnState.tool_loop_deadline` when
+    there is one, so it stops when the turn's budget does.
     """
 
     def __init__(self, bot: DynaBot, turn: TurnState) -> None:
@@ -354,10 +374,11 @@ class _TurnToolRunner:
             call=call,
             turn_timeout=self._bot._tool_loop_timeout,
         )
+        already_pending = self._turn.tool_loop_left_pending_call
+        self._turn.tool_loop_left_pending_call = True
         async for _chunk in self._bot._run_monolithic_tool_loop(self._turn, delivery):
             pass  # buffered mode yields nothing
-        if delivery.has_pending():
-            self._turn.tool_loop_left_pending_call = True
+        self._turn.tool_loop_left_pending_call = already_pending or delivery.has_pending()
         return delivery.response
 
     async def stream_calls(
@@ -376,7 +397,8 @@ class _TurnToolRunner:
             if calls:
                 delivery.pending = calls
             yield out
+        already_pending = self._turn.tool_loop_left_pending_call
+        self._turn.tool_loop_left_pending_call = True
         async for chunk in self._bot._run_monolithic_tool_loop(self._turn, delivery):
             yield chunk
-        if delivery.has_pending():
-            self._turn.tool_loop_left_pending_call = True
+        self._turn.tool_loop_left_pending_call = already_pending or delivery.has_pending()

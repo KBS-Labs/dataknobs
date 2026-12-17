@@ -2578,6 +2578,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 # data is preserved in wizard_state.data for the next turn.
                 if not pipeline_result.is_confident:
                     wizard_state.clarification_attempts += 1
+                    # Saved before the reply, so the partial data and the
+                    # attempt count persist if the reply fails. The save in
+                    # ``_end_turn_early`` is the one that records what the
+                    # reply's tools did; both are needed.
                     await self._save_wizard_state(manager, wizard_state)
 
                     if wizard_state.clarification_attempts >= 3:
@@ -2719,7 +2723,9 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                         wizard_state.data, ss_validate
                     )
                     if validation_errors:
-                        # Save state before returning validation error
+                        # Saved before the reply, so the merged data persists
+                        # if the reply fails; ``_end_turn_early`` saves again
+                        # with what the reply's tools did.
                         await self._save_wizard_state(manager, wizard_state)
                         response = await self._response.generate_validation_response(
                             manager,
@@ -3676,7 +3682,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         :meth:`advance` API (``"advance"``, with ``manager=None``).
         Resolves the active subflow FSM so a turn that ended deep in
         a subflow reports the subflow's stage name. No-op when no
-        hooks are configured.
+        hooks are configured, beyond releasing the turn's tool runner:
+        the turn is over, and the state outlives it.
 
         Args:
             manager: The conversation manager (or ``None`` for the
@@ -3688,6 +3695,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 path). Caller-supplied keys override defaults;
                 ``stage`` / ``phase`` are always set by this helper.
         """
+        wizard_state.tool_runner = None
         if self._hooks is None:
             return
         active_fsm = self._subflows.get_active_fsm()

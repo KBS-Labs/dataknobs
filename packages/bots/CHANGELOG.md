@@ -78,12 +78,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on `stream_chat()` the call was left in history with no result, which a
   provider such as Anthropic refuses on the next turn. The bot now runs them
   inside the stage reply with its own tool loop, capped by
-  `max_tool_iterations`, re-calling the model with the stage prompt rendered
-  afresh, and the wizard saves its state after the loop. Middleware hears
-  each call once through `on_tool_executed`. The same holds for the replies
-  the wizard makes about a stage before `finalize_turn`: a clarification, a
-  validation error, a restart offer, a transform error and a collection-mode
-  help reply, as well as a post-completion amendment and the reply for the
+  `max_tool_iterations` for each reply and by the turn's `tool_loop_timeout`,
+  re-calling the model with the stage prompt rendered afresh, and the wizard
+  saves its state after the loop. Only the tools the stage offered run; a
+  call naming another registered tool is answered as not offered. A strategy
+  that declares `manages_tools` runs its own calls, and the bot runs none of
+  those its reply carries. Middleware hears each call the bot runs once
+  through `on_tool_executed`. The same holds for the replies the wizard makes
+  about a stage before `finalize_turn`: a clarification, a validation error,
+  a restart offer and a collection-mode help reply, as well as a post-completion amendment and the reply for the
   stage a `back`, `skip` or `restart` command reaches. **This changes
   behaviour**: a stage that listed tools its model called now executes them.
 
@@ -100,13 +103,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A streamed turn no longer leaves an unanswered tool call in history.**
   On `stream_chat()`, a call the bot's tool loop left pending at its cap, or
-  one on the final chunk of a phased strategy's streamed reply, was not
-  paired with a result before the next turn, as it is on `chat()`.
+  one a phased strategy's reply still carried, early or streamed, was not
+  paired with a result before the next turn, as it is on `chat()`. On both,
+  a call a stage reply's tool was still answering when the turn's budget ran
+  out is paired too.
 
 - **The replies a wizard makes about a stage offer the stage's tools, and no
-  others.** A clarification, validation error, restart offer and transform
-  error offered the bot's whole tool list, whatever the stage's `tools:`
-  said, so a stage listing no tools offered all of them on those replies.
+  others.** A clarification, validation error and restart offer, and the
+  reply `WizardResponder.generate_transform_error_response()` makes, offered
+  the bot's whole tool list, whatever the stage's `tools:` said, so a stage
+  listing no tools offered all of them on those replies.
   The reply for the stage a `back`, `skip` or `restart` command reaches
   offered none, so a stage listing tools could not use them there. They now
   offer what the stage's own reply offers.

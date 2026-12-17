@@ -541,10 +541,11 @@ rendered afresh and with the turn's settings, and the tools run with
 reply the wizard keeps is the model's final answer. A streamed reply works the
 same way: return the calls on the final chunk of `stream_generate()`.
 
-A strategy that runs its calls itself, as `react` and `hybrid` do, consumes
-them before returning, so none are left for the bot. It passes `extra_context`
-to the tools it runs, and re-renders the prompt between iterations with
-`prompt_refresher`.
+A strategy that runs its calls itself, as `react` and `hybrid` do, declares
+`manages_tools` in its `capabilities()`, and the bot then runs none of the calls
+its reply carries: any it returns were answered by the strategy or left by its own
+cap. It passes `extra_context` to the tools it runs, and re-renders the prompt
+between iterations with `prompt_refresher`.
 
 ## Registry API
 
