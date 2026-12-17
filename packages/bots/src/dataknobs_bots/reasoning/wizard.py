@@ -94,6 +94,7 @@ from .wizard_types import (  # noqa: F401 — re-exports for backward compat
     VALID_RECOVERY_STRATEGIES,
     ExtractionPipelineResult,
     FinalizePreambleResult,
+    LifecycleSignals,
     NavigationCommandConfig,
     NavigationConfig,
     StagePosition,
@@ -2299,6 +2300,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         wizard_state = self._get_wizard_state(manager)
         wizard_state.call_settings = dict(kwargs)
         wizard_state.tool_runner = tool_runner
+        wizard_state.lifecycle_signals = LifecycleSignals()
         handle.wizard_state = wizard_state
 
         # Clear per-turn keys from previous turn to prevent stale values
@@ -2337,11 +2339,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 tools,
             )
             if amendment_response:
-                await self._save_wizard_state(manager, wizard_state)
-                handle.early_response = amendment_response
-                await self._fire_turn_end_hook(
+                handle.early_response = await self._end_turn_early(
                     manager,
+                    llm,
                     wizard_state,
+                    handle.user_message,
+                    amendment_response,
                     reason="amendment",
                 )
                 return handle
@@ -2385,11 +2388,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             handle.user_message, wizard_state, manager, llm
         )
         if nav_result:
-            await self._save_wizard_state(manager, wizard_state)
-            handle.early_response = nav_result
-            await self._fire_turn_end_hook(
+            handle.early_response = await self._end_turn_early(
                 manager,
+                llm,
                 wizard_state,
+                handle.user_message,
+                nav_result,
                 reason="navigation",
             )
             return handle
@@ -2518,30 +2522,25 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             # Help request during collection — generate a contextual
             # response without extraction, then return immediately so
             # the stage loops for the next data input.
-            stage_context = self._response.build_stage_context(stage, wizard_state)
-            enhanced = f"{manager.system_prompt}\n\n{stage_context}"
             help_context = (
                 "\n\n## User Needs Help\n"
                 "The user is asking for guidance about what to provide. "
                 "Answer their question helpfully and concisely, then "
                 "invite them to provide the next item."
             )
-            wizard_snapshot = {"wizard": self._build_wizard_metadata(wizard_state)}
-            response = await manager.complete(
-                system_prompt_override=enhanced + help_context,
-                tools=self._response.filter_tools_for_stage(stage, tools),
-                metadata=wizard_snapshot,
-                **wizard_state.call_settings,
+            response = await self._response._complete_with_wizard_context(
+                manager, help_context, stage, wizard_state, tools
             )
             self._response.add_wizard_metadata(response, wizard_state, stage)
-            await self._save_wizard_state(manager, wizard_state)
-            result.early_response = response
-            result.action = "collection_help"
-            await self._fire_turn_end_hook(
+            result.early_response = await self._end_turn_early(
                 manager,
+                llm,
                 wizard_state,
+                user_message,
+                response,
                 reason="collection_help",
             )
+            result.action = "collection_help"
             return result
         else:
             # Structured mode: extract data and validate
@@ -2598,13 +2597,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                         )
 
                     self._response.add_wizard_metadata(response, wizard_state, stage)
-                    result.early_response = response
-                    result.action = "clarification"
-                    await self._fire_turn_end_hook(
+                    result.early_response = await self._end_turn_early(
                         manager,
+                        llm,
                         wizard_state,
+                        user_message,
+                        response,
                         reason="clarification",
                     )
+                    result.action = "clarification"
                     return result
 
                 # Reset clarification attempts on viable extraction
@@ -2634,13 +2635,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                         tools,
                     )
                     if col_response is not None:
-                        result.early_response = col_response
-                        result.action = "collection_loop"
-                        await self._fire_turn_end_hook(
+                        result.early_response = await self._end_turn_early(
                             manager,
+                            llm,
                             wizard_state,
+                            user_message,
+                            col_response,
                             reason="collection_loop",
                         )
+                        result.action = "collection_loop"
                         return result
 
                 # Decide whether to render a confirmation before
@@ -2692,14 +2695,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                         content=confirmation_content,
                         metadata=wizard_snapshot,
                     )
-                    await self._save_wizard_state(manager, wizard_state)
-                    result.early_response = response
-                    result.action = "confirmation"
-                    await self._fire_turn_end_hook(
+                    result.early_response = await self._end_turn_early(
                         manager,
+                        llm,
                         wizard_state,
+                        user_message,
+                        response,
                         reason="confirmation",
                     )
+                    result.action = "confirmation"
                     return result
 
                 # Validate against stage schema
@@ -2720,13 +2724,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                             wizard_state=wizard_state,
                         )
                         self._response.add_wizard_metadata(response, wizard_state, stage)
-                        result.early_response = response
-                        result.action = "validation_error"
-                        await self._fire_turn_end_hook(
+                        result.early_response = await self._end_turn_early(
                             manager,
+                            llm,
                             wizard_state,
+                            user_message,
+                            response,
                             reason="validation_error",
                         )
+                        result.action = "validation_error"
                         return result
 
             result.action = "extracted"
@@ -2910,7 +2916,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             from_stage=from_stage,
             new_stage=new_stage,
             auto_advance_messages=auto_advance_messages,
-            completed_before=wizard_state.completed,
         )
 
     async def finalize_turn(
@@ -2951,9 +2956,16 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 pre.tools,
                 track_render=False,
             )
+            restarted = await self._apply_lifecycle_signals(
+                pre.wizard_state,
+                pre.manager,
+                pre.llm,
+                pre.user_message,
+                reply_on_restart=True,
+            )
             await self._save_wizard_state(pre.manager, pre.wizard_state)
             await self._fire_turn_end_hook(pre.manager, pre.wizard_state)
-            return stage_result.response
+            return stage_result.response if restarted is None else restarted
 
         # ── Normal path: generate response with lifecycle handling ─
         stage_result = await self._response.generate_stage_response(
@@ -2972,32 +2984,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 pre.auto_advance_messages,
             )
 
-        # Check for tool-initiated restart (RestartWizardTool signal).
-        # Restart takes priority over completion — if both are set, restart
-        # clears the wizard state so completion would be meaningless.
-        if stage_result.tool_restart_requested:
-            logger.info("Wizard restart signaled by restart_wizard tool")
-            response = await self._navigator.execute_restart(
-                pre.user_message,
-                pre.wizard_state,
-                pre.manager,
-                pre.llm,
-            )
-
-        # Check for tool-initiated completion (CompleteWizardTool signal)
-        elif not pre.completed_before and stage_result.tool_completion_requested:
-            pre.wizard_state.completed = True
-            completion_summary = stage_result.tool_completion_summary
-            if completion_summary:
-                logger.info(
-                    "Wizard completion signaled by complete_wizard tool: %s",
-                    completion_summary,
-                )
-                pre.wizard_state.data["_completion_summary"] = completion_summary
-            else:
-                logger.info("Wizard completion signaled by complete_wizard tool")
-            if self._hooks:
-                await self._hooks.trigger_complete(pre.wizard_state.data)
+        restarted = await self._apply_lifecycle_signals(
+            pre.wizard_state,
+            pre.manager,
+            pre.llm,
+            pre.user_message,
+            reply_on_restart=True,
+        )
+        if restarted is not None:
+            response = restarted
 
         # Save wizard state
         await self._save_wizard_state(pre.manager, pre.wizard_state)
@@ -3063,6 +3058,13 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                     track_render=False,
                 ):
                     yield chunk
+                await self._apply_lifecycle_signals(
+                    pre.wizard_state,
+                    pre.manager,
+                    pre.llm,
+                    pre.user_message,
+                    reply_on_restart=False,
+                )
                 await self._save_wizard_state(pre.manager, pre.wizard_state)
                 state_saved = True
                 await self._fire_turn_end_hook(pre.manager, pre.wizard_state)
@@ -3089,34 +3091,16 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
             # ── Post-stream work (only reached when fully consumed) ──
 
-            # Check for tool-initiated restart.
-            # In the non-streaming path, execute_restart replaces the response
-            # entirely.  In streaming, the stage response has already been
-            # yielded — we can't un-yield it.  Instead, perform the restart
-            # cleanup (reset state, FSM back to start) without emitting a
-            # replacement response.  The consumer's next turn will see the
-            # restarted wizard and generate the first-stage greeting naturally.
-            if stream_ctx.tool_restart_requested:
-                logger.info("Wizard restart signaled by restart_wizard tool (streaming)")
-                await self._navigator.restart_cleanup(
-                    pre.wizard_state,
-                    pre.user_message,
-                )
-
-            # Check for tool-initiated completion
-            elif not pre.completed_before and stream_ctx.tool_completion_requested:
-                pre.wizard_state.completed = True
-                completion_summary = stream_ctx.tool_completion_summary
-                if completion_summary:
-                    logger.info(
-                        "Wizard completion signaled by complete_wizard tool: %s",
-                        completion_summary,
-                    )
-                    pre.wizard_state.data["_completion_summary"] = completion_summary
-                else:
-                    logger.info("Wizard completion signaled by complete_wizard tool")
-                if self._hooks:
-                    await self._hooks.trigger_complete(pre.wizard_state.data)
+            # The stage reply has already been yielded and cannot be
+            # replaced, so a restart is applied without a reply of its own:
+            # the consumer's next turn sees the restarted wizard.
+            await self._apply_lifecycle_signals(
+                pre.wizard_state,
+                pre.manager,
+                pre.llm,
+                pre.user_message,
+                reply_on_restart=False,
+            )
 
             # Save wizard state (only reached when stream fully consumed).
             # Fire on_turn_end via the shared helper — mirrors finalize_turn's
@@ -3543,6 +3527,103 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             "phase": "start",
         }
         await self._hooks.trigger_turn_start(event)
+
+    async def _apply_lifecycle_signals(
+        self,
+        wizard_state: WizardState,
+        manager: Any,
+        llm: Any,
+        user_message: str,
+        *,
+        reply_on_restart: bool,
+    ) -> Any | None:
+        """Apply what the lifecycle tools asked of the wizard this turn.
+
+        Every stage reply of a turn records ``complete_wizard`` and
+        ``restart_wizard`` requests into the turn's
+        :attr:`WizardState.lifecycle_signals`; this applies them, once, at
+        each way a turn ends: :meth:`finalize_turn`,
+        :meth:`stream_finalize_turn` and every early return. So a request
+        made in a reply before ``finalize_turn`` (a clarification, a help
+        reply, an amendment) is applied in the turn it was made, as one
+        made in the stage's own reply is.
+
+        A restart takes priority over a completion: it clears the state a
+        completion would mark. A completion of a wizard already completed
+        is not applied again.
+
+        Args:
+            wizard_state: The turn's wizard state.
+            manager: ConversationManager instance.
+            llm: LLM provider instance.
+            user_message: The turn's user message.
+            reply_on_restart: Make the restarted first stage's reply, to
+                replace the turn's; ``False`` when the turn's reply has
+                already been streamed and cannot be replaced.
+
+        Returns:
+            The restarted first stage's reply when a restart was applied
+            with *reply_on_restart*, else ``None``.
+        """
+        signals = wizard_state.lifecycle_signals
+        wizard_state.lifecycle_signals = LifecycleSignals()
+        if signals.restart_requested:
+            logger.info("Wizard restart signaled by restart_wizard tool")
+            if reply_on_restart:
+                return await self._navigator.execute_restart(
+                    user_message,
+                    wizard_state,
+                    manager,
+                    llm,
+                )
+            await self._navigator.restart_cleanup(wizard_state, user_message)
+            return None
+        if signals.completion_requested and not wizard_state.completed:
+            wizard_state.completed = True
+            summary = signals.completion_summary
+            if summary:
+                logger.info("Wizard completion signaled by complete_wizard tool: %s", summary)
+                wizard_state.data["_completion_summary"] = summary
+            else:
+                logger.info("Wizard completion signaled by complete_wizard tool")
+            if self._hooks:
+                await self._hooks.trigger_complete(wizard_state.data)
+        return None
+
+    async def _end_turn_early(
+        self,
+        manager: Any,
+        llm: Any,
+        wizard_state: WizardState,
+        user_message: str,
+        response: Any,
+        *,
+        reason: str,
+    ) -> Any:
+        """End a turn whose reply was made before ``finalize_turn``.
+
+        The one exit of :meth:`begin_turn` and :meth:`process_input` for an
+        early reply: applies the turn's lifecycle requests, saves the
+        state, and fires ``on_turn_end`` with *reason*.
+
+        Args:
+            manager: ConversationManager instance.
+            llm: LLM provider instance.
+            wizard_state: The turn's wizard state.
+            user_message: The turn's user message.
+            response: The early reply.
+            reason: The ``on_turn_end`` discriminator for this exit.
+
+        Returns:
+            The turn's reply: *response*, or the restarted first stage's
+            reply when the turn asked for a restart.
+        """
+        restarted = await self._apply_lifecycle_signals(
+            wizard_state, manager, llm, user_message, reply_on_restart=True
+        )
+        await self._save_wizard_state(manager, wizard_state)
+        await self._fire_turn_end_hook(manager, wizard_state, reason=reason)
+        return response if restarted is None else restarted
 
     async def _fire_turn_end_hook(
         self,

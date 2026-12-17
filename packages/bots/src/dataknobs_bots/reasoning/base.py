@@ -347,8 +347,10 @@ class StreamStageContext:
     """Mutable context for lifecycle signals from streaming stage response.
 
     Populated by ``stream_generate_stage_response`` after the LLM stream
-    completes.  ``stream_finalize_turn`` reads it to handle tool-initiated
-    completion/restart signals.
+    completes, with what lifecycle tools have requested this turn.  The
+    wizard itself applies those requests from
+    ``WizardState.lifecycle_signals`` when the turn ends; this reports
+    them to a caller of the stage response.
 
     Attributes:
         tool_completion_requested: ``True`` when the CompleteWizardTool

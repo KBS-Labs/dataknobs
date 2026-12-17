@@ -2838,7 +2838,11 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             turn.response = response
             # Terminating response still carrying tool_calls == the loop broke
             # or hit the cap with an unexecuted (orphan) tool_use in history.
-            turn.tool_loop_left_pending_call = bool(getattr(response, "tool_calls", None))
+            # ORed, not assigned: a stage reply's runner records a call it
+            # left pending on the turn before the wizard returns.
+            turn.tool_loop_left_pending_call = turn.tool_loop_left_pending_call or bool(
+                getattr(response, "tool_calls", None)
+            )
             turn.response_content = self._extract_response_content(response)
             turn.populate_from_response(response, self.llm)
             await self._finalize_turn(turn)
@@ -3063,6 +3067,12 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             # Track tool_calls across streaming rounds so the tool
             # execution loop can pick them up after the initial stream.
             pending_tool_calls: list[Any] | None = None
+            # A phased strategy's streamed reply that still carries tool
+            # calls at the end: the strategy owns its calls, so the bot's
+            # loop does not run them, but the turn must pair them in
+            # history (the streaming twin of ``chat``'s reading of the
+            # final response's ``tool_calls``).
+            phased_left_call = False
 
             # Branch on phased reasoning support (same as chat()).
             # Import deferred to avoid bot ↔ reasoning circular import.
@@ -3122,6 +3132,8 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                             turn,
                         ):
                             _record_stream_chunk(turn, chunk, self.llm)
+                            if chunk.tool_calls:
+                                phased_left_call = True
                             yield chunk
 
                         # Merge phased tool executions into turn state
@@ -3226,7 +3238,11 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 # the cap with an unexecuted (orphan) tool_use in history.
                 # (Streaming never sets ``turn.response``, so the buffered
                 # ``turn.response.tool_calls`` signal does not apply here.)
-                turn.tool_loop_left_pending_call = bool(pending_tool_calls)
+                # ORed, not assigned: a stage reply's runner records a call
+                # it left pending on the turn while the reply streamed.
+                turn.tool_loop_left_pending_call = (
+                    turn.tool_loop_left_pending_call or bool(pending_tool_calls) or phased_left_call
+                )
                 await self._finalize_turn(turn)
             await self._call_finally_turn_middleware(turn)
 

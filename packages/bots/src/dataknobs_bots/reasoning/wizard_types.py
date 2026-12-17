@@ -481,6 +481,43 @@ def _transition_stored_form(
 
 
 @dataclass
+class LifecycleSignals:
+    """What the wizard's lifecycle tools asked of it during one turn.
+
+    ``complete_wizard`` and ``restart_wizard`` record a request by setting
+    ``"requested"`` in the dict they are handed (under the
+    ``_completion_signal`` / ``_restart_signal`` keys of the tool context);
+    every stage reply of a turn hands them these same two dicts, so a
+    request made in any of them, including one made before
+    ``finalize_turn``, is there when the turn ends and the wizard applies
+    it.
+
+    Attributes:
+        completion: ``complete_wizard``'s dict: ``requested`` and, once
+            requested, ``summary``.
+        restart: ``restart_wizard``'s dict: ``requested``.
+    """
+
+    completion: dict[str, Any] = field(default_factory=lambda: {"requested": False})
+    restart: dict[str, Any] = field(default_factory=lambda: {"requested": False})
+
+    @property
+    def completion_requested(self) -> bool:
+        """Whether ``complete_wizard`` was called this turn."""
+        return bool(self.completion.get("requested"))
+
+    @property
+    def completion_summary(self) -> str:
+        """The summary ``complete_wizard`` was given, or ``""``."""
+        return str(self.completion.get("summary", "") or "")
+
+    @property
+    def restart_requested(self) -> bool:
+        """Whether ``restart_wizard`` was called this turn."""
+        return bool(self.restart.get("requested"))
+
+
+@dataclass
 class WizardState:
     """Persistent wizard state across conversation turns.
 
@@ -519,6 +556,10 @@ class WizardState:
             the wizard is driven without a bot, and a stage reply then
             returns its calls to the caller. Never persisted, like
             ``call_settings``.
+        lifecycle_signals: What the lifecycle tools asked of the wizard
+            this turn, recorded by any of its stage replies and applied
+            once when the turn ends. Fresh at each
+            :meth:`WizardReasoning.begin_turn`; never persisted.
     """
 
     current_stage: str
@@ -534,6 +575,7 @@ class WizardState:
     skip_extraction: bool = False
     call_settings: dict[str, Any] = field(default_factory=dict)
     tool_runner: ToolCallRunner | None = None
+    lifecycle_signals: LifecycleSignals = field(default_factory=LifecycleSignals)
 
     def __post_init__(self) -> None:
         """Seed history with current_stage when constructed with empty history.
@@ -883,8 +925,8 @@ class FinalizePreambleResult:
     When ``subflow_pushed`` is ``True``, a subflow was activated and
     the caller must generate its own response for the subflow's first
     stage (using ``subflow_new_stage``), then save state and return.
-    The ``from_stage``, ``new_stage``, ``auto_advance_messages``, and
-    ``completed_before`` fields are NOT populated in that case.
+    The ``from_stage``, ``new_stage`` and ``auto_advance_messages``
+    fields are NOT populated in that case.
 
     Attributes:
         wizard_state: Current wizard state (mutable reference).
@@ -900,8 +942,6 @@ class FinalizePreambleResult:
         auto_advance_messages: Rendered messages from the stages the
             turn left -- auto-advanced intermediate stages, and a
             popped subflow's ``is_end`` stage.
-        completed_before: Whether the wizard was completed before this
-            turn's response generation.
     """
 
     wizard_state: WizardState
@@ -914,7 +954,6 @@ class FinalizePreambleResult:
     from_stage: str = ""
     new_stage: dict[str, Any] = field(default_factory=dict)
     auto_advance_messages: list[str] = field(default_factory=list)
-    completed_before: bool = False
 
 
 _VALID_ON_ERROR: frozenset[str] = frozenset({"skip", "fail"})
