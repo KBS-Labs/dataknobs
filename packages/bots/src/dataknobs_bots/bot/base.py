@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import json
 import logging
 import time
@@ -260,6 +262,36 @@ class _StorageFactory(Protocol):
 def _node_depth(node_id: str) -> int:
     """Depth of a node in the conversation tree. Root ("") is 0."""
     return len(node_id.split(".")) if node_id else 0
+
+
+@functools.cache
+def _turn_call_parameters() -> dict[str, str]:
+    """The parameters of the calls a turn makes, each with the call that owns it.
+
+    A caller's keyword is passed on to these calls alongside arguments the bot
+    passes itself, so one that names a parameter here would collide with it.
+    Read from the signatures, so a parameter added to one of them is refused
+    the day it is added.
+    """
+    # Deferred: reasoning imports the bot package.
+    from ..reasoning.base import PhasedReasoningProtocol, ReasoningStrategy
+
+    owners: dict[str, str] = {}
+    for owner, method in (
+        ("ConversationManager.complete", ConversationManager.complete),
+        ("ConversationManager.stream_complete", ConversationManager.stream_complete),
+        ("ReasoningStrategy.generate", ReasoningStrategy.generate),
+        ("ReasoningStrategy.stream_generate", ReasoningStrategy.stream_generate),
+        ("PhasedReasoningProtocol.begin_turn", PhasedReasoningProtocol.begin_turn),
+    ):
+        for name, parameter in inspect.signature(method).parameters.items():
+            if name == "self" or parameter.kind in (
+                parameter.VAR_KEYWORD,
+                parameter.VAR_POSITIONAL,
+            ):
+                continue
+            owners.setdefault(name, owner)
+    return owners
 
 
 class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
@@ -1958,38 +1990,50 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 turn.response_content, turn.context, **mw_kwargs
             )
 
-    def _call_overrides(
-        self,
-        temperature: float | None,
-        max_tokens: int | None,
-        llm_config_overrides: dict[str, Any] | None,
-    ) -> dict[str, Any] | None:
-        """The per-call config overrides for one turn's LLM calls.
+    def _turn_call_settings(self, turn: TurnState, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """The settings every LLM call of one turn is made with.
 
-        Every call a turn makes (the first, a strategy's, and each tool-loop
-        re-call) takes its settings from here, so they cannot differ:
+        Built once, before the turn touches the conversation, and kept on
+        :attr:`TurnState.call_settings`. Every call that produces the turn's
+        reply (the first, a strategy's, each of a wizard's, and each tool-loop
+        re-call) passes them on, so they cannot differ:
 
-        - ``temperature`` / ``max_tokens`` given to :meth:`chat` or
-          :meth:`stream_chat` are applied; giving one with a different value
-          in ``llm_config_overrides`` too is refused, since one call cannot
-          have two.
-        - Otherwise the bot's :attr:`default_temperature` /
-          :attr:`default_max_tokens` apply, unless ``llm_config_overrides``
-          sets the field. A default the provider's config already holds (the
-          usual case: both are read from the ``llm`` section) is not sent
-          again, and one that is ``None`` sends nothing, so an unset setting
-          is left to the provider.
-        - ``0`` is a setting, not an absence.
+        - ``llm_config_overrides``: ``temperature`` / ``max_tokens`` given to
+          :meth:`chat` or :meth:`stream_chat` are applied; giving one with a
+          different value in ``llm_config_overrides`` too is refused, since one
+          call cannot have two. Otherwise the bot's
+          :attr:`default_temperature` / :attr:`default_max_tokens` apply, unless
+          ``llm_config_overrides`` sets the field. A default the provider's
+          config already holds (the usual case: both are read from the ``llm``
+          section) is not sent again, and one that is ``None`` sends nothing,
+          so an unset setting is left to the provider. ``0`` is a setting, not
+          an absence. Omitted when nothing is set.
+        - Every other keyword the caller gave, as given. The provider resolves
+          a config field into an override, places a parameter its API takes,
+          or refuses the keyword by name.
 
         Raises:
             ValidationError: An argument and ``llm_config_overrides`` give one
-                field two values.
+                field two values, or a keyword names a parameter of the calls
+                the turn makes (``metadata``, ``tools``, ...), which the bot
+                passes itself.
         """
-        merged = dict(llm_config_overrides or {})
+        reserved = _turn_call_parameters()
+        for name in sorted(set(kwargs) & reserved.keys()):
+            where = (
+                "ConversationManager stores it on the conversation, so it cannot reach the provider"
+                if name == "metadata"
+                else "so a keyword of that name cannot reach the provider"
+            )
+            raise ValidationError(
+                f"{name!r} cannot be given to chat or stream_chat as a keyword: it names a "
+                f"parameter of {reserved[name]}, which the bot passes itself; {where}."
+            )
+        merged = dict(turn.llm_config_overrides or {})
         provider_config = getattr(self.llm, "config", None)
         for key, given, default in (
-            ("temperature", temperature, self.default_temperature),
-            ("max_tokens", max_tokens, self.default_max_tokens),
+            ("temperature", turn.temperature, self.default_temperature),
+            ("max_tokens", turn.max_tokens, self.default_max_tokens),
         ):
             if given is not None:
                 if key in merged and merged[key] != given:
@@ -2000,49 +2044,33 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 merged[key] = given
             elif default is not None and default != getattr(provider_config, key, None):
                 merged.setdefault(key, default)
-        return merged or llm_config_overrides
+        settings = dict(kwargs)
+        if merged:
+            settings["llm_config_overrides"] = merged
+        return settings
 
-    async def _generate_response(
-        self,
-        manager: Any,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        llm_config_overrides: dict[str, Any] | None = None,
-    ) -> Any:
+    async def _generate_response(self, turn: TurnState) -> Any:
         """Dispatch response generation through reasoning strategy or direct completion.
 
         Args:
-            manager: ConversationManager instance
-            temperature: Optional temperature override
-            max_tokens: Optional max tokens override
-            llm_config_overrides: Optional per-request LLM config overrides
+            turn: Current turn state (manager and call settings must be set).
 
         Returns:
             LLM response object.
         """
         if self.reasoning_strategy:
             return await self.reasoning_strategy.generate(
-                manager=manager,
+                manager=turn.manager,
                 llm=self.llm,
                 tools=list(self.tool_registry) or None,
-                llm_config_overrides=self._call_overrides(
-                    temperature, max_tokens, llm_config_overrides
-                ),
+                **turn.call_settings,
             )
-        return await manager.complete(
+        return await turn.manager.complete(
             tools=list(self.tool_registry) or None,
-            llm_config_overrides=self._call_overrides(
-                temperature, max_tokens, llm_config_overrides
-            ),
+            **turn.call_settings,
         )
 
-    async def _generate_phased_response(
-        self,
-        turn: TurnState,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        llm_config_overrides: dict[str, Any] | None = None,
-    ) -> Any:
+    async def _generate_phased_response(self, turn: TurnState) -> Any:
         """Execute phased reasoning flow with optional tool interleaving.
 
         Used for strategies that implement
@@ -2052,10 +2080,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         and finalize_turn.
 
         Args:
-            turn: Current turn state (manager must be set).
-            temperature: Optional temperature override.
-            max_tokens: Optional max tokens override.
-            llm_config_overrides: Optional per-request LLM config overrides.
+            turn: Current turn state (manager and call settings must be set).
 
         Returns:
             LLM response object.
@@ -2067,9 +2092,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             turn.manager,
             self.llm,
             tools=list(self.tool_registry) or None,
-            llm_config_overrides=self._call_overrides(
-                temperature, max_tokens, llm_config_overrides
-            ),
+            **turn.call_settings,
         )
 
         if handle.early_response:
@@ -2718,8 +2741,13 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                       middleware runs.  Enables caller-managed lifecycle
                       patterns (e.g., passing a DB session handle that
                       middleware can use and ``finally_turn`` can close).
-            **kwargs: Accepted, and not passed on to the provider; use
-                      ``llm_config_overrides`` for a per-turn setting.
+            **kwargs: Passed to the provider on every LLM call that produces
+                      the turn's reply, on every strategy, with the meaning they
+                      have there: a config field is a per-call override,
+                      anything else must be a parameter the provider can send,
+                      or it is refused by name. A keyword that names a
+                      parameter the bot passes itself (``metadata``, ``tools``,
+                      ...) raises ``ValidationError``.
 
         Returns:
             Bot response as string
@@ -2759,6 +2787,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             plugin_data=plugin_data or {},
         )
         try:
+            turn.call_settings = self._turn_call_settings(turn, kwargs)
             await self._prepare_turn(turn)
 
             # Branch on phased reasoning support.  Strategies that
@@ -2769,13 +2798,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             from ..reasoning.base import PhasedReasoningProtocol
 
             if isinstance(self.reasoning_strategy, PhasedReasoningProtocol):
-                response = await self._generate_phased_response(
-                    turn, temperature, max_tokens, llm_config_overrides
-                )
+                response = await self._generate_phased_response(turn)
             else:
-                response = await self._generate_response(
-                    turn.manager, temperature, max_tokens, llm_config_overrides
-                )
+                response = await self._generate_response(turn)
 
                 # DynaBot-level tool execution loop.  Strategies that handle
                 # tool_calls internally (e.g. ReAct) return responses without
@@ -2788,9 +2813,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     response,
                     recall_kwargs={
                         "tools": list(self.tool_registry) or None,
-                        "llm_config_overrides": self._call_overrides(
-                            temperature, max_tokens, llm_config_overrides
-                        ),
+                        **turn.call_settings,
                     },
                     turn_timeout=self._tool_loop_timeout,
                 )
@@ -2944,13 +2967,13 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                       with a different value raises ``ValidationError``.
             plugin_data: Optional dict to seed ``turn.plugin_data`` before
                       middleware runs.  See ``chat()`` for details.
-            **kwargs: Passed to the provider's ``stream_complete`` as keywords
-                      only when the bot has no reasoning strategy, with the
-                      meaning they have there: a config field is a per-call
-                      override, anything else must be a parameter the provider
-                      can send, or it is refused by name. With a strategy they
-                      are not passed on; use ``llm_config_overrides`` for a
-                      per-turn setting.
+            **kwargs: Passed to the provider on every LLM call that produces
+                      the turn's reply, on every strategy, with the meaning they
+                      have there: a config field is a per-call override,
+                      anything else must be a parameter the provider can send,
+                      or it is refused by name. A keyword that names a
+                      parameter the bot passes itself (``metadata``, ``tools``,
+                      ...) raises ``ValidationError``.
 
         Yields:
             LLMStreamResponse objects with ``.delta`` (text), ``.is_final``,
@@ -3016,6 +3039,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         stream_fully_consumed = False
 
         try:
+            turn.call_settings = self._turn_call_settings(turn, kwargs)
             await self._prepare_turn(turn)
 
             # Track tool_calls across streaming rounds so the tool
@@ -3039,9 +3063,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     turn.manager,
                     self.llm,
                     tools=list(self.tool_registry) or None,
-                    llm_config_overrides=self._call_overrides(
-                        temperature, max_tokens, llm_config_overrides
-                    ),
+                    **turn.call_settings,
                 )
 
                 if handle.early_response:
@@ -3091,9 +3113,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
 
             elif isinstance(self.reasoning_strategy, PhasedReasoningProtocol):
                 # Non-streaming phased fallback (single chunk)
-                response = await self._generate_phased_response(
-                    turn, temperature, max_tokens, llm_config_overrides
-                )
+                response = await self._generate_phased_response(turn)
                 content = self._extract_response_content(response)
                 turn.stream_chunks.append(content)
                 turn.populate_from_response(response, self.llm)
@@ -3111,9 +3131,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     manager=turn.manager,
                     llm=self.llm,
                     tools=list(self.tool_registry) or None,
-                    llm_config_overrides=self._call_overrides(
-                        temperature, max_tokens, llm_config_overrides
-                    ),
+                    **turn.call_settings,
                 ):
                     if isinstance(chunk, LLMStreamResponse):
                         turn.stream_chunks.append(chunk.delta)
@@ -3153,10 +3171,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 # No reasoning strategy — stream directly from LLM
                 async for chunk in turn.manager.stream_complete(
                     tools=list(self.tool_registry) or None,
-                    llm_config_overrides=self._call_overrides(
-                        temperature, max_tokens, llm_config_overrides
-                    ),
-                    **kwargs,
+                    **turn.call_settings,
                 ):
                     turn.stream_chunks.append(chunk.delta)
                     if chunk.is_final or chunk.usage:
@@ -3184,9 +3199,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 has_tools=bool(self.tool_registry),
                 recall_kwargs={
                     "tools": list(self.tool_registry) or None,
-                    "llm_config_overrides": self._call_overrides(
-                        temperature, max_tokens, llm_config_overrides
-                    ),
+                    **turn.call_settings,
                 },
             )
             async for chunk in self._run_monolithic_tool_loop(turn, streaming):

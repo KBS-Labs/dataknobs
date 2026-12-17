@@ -153,3 +153,76 @@ class TestEveryCallOfATurnCarriesTheSameSettings:
         ) as harness:
             await _turn(harness, stream=stream, temperature=0.2)
             assert _settings(harness) == [(0.2, None), (0.2, None)]
+
+
+class TestARefusedSettingWritesNothing:
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_the_user_s_message_is_not_added_to_the_conversation(self, stream: bool) -> None:
+        """The settings are judged before the turn touches the conversation.
+
+        A refused turn otherwise leaves the user's message in the history with no
+        reply, and the next turn sends it to the model as if it had been answered.
+        """
+        async with await BotTestHarness.create(
+            bot_config=_config("simple"), main_responses=["ok"]
+        ) as harness:
+            with pytest.raises(ValidationError, match="temperature"):
+                await _turn(
+                    harness,
+                    stream=stream,
+                    temperature=0.2,
+                    llm_config_overrides={"temperature": 0.5},
+                )
+            assert harness.provider.calls == []
+            await harness.bot.chat("again", harness.context)
+            sent = [m.content for m in harness.provider.get_last_call()["messages"]]  # type: ignore[index]
+            assert "hi" not in sent and "again" in sent
+
+
+class TestACallersKeyword:
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("strategy", STRATEGIES)
+    async def test_reaches_every_call_of_the_turn(self, strategy: str | None, stream: bool) -> None:
+        """The first call and the call after a tool result both carry it."""
+        async with await BotTestHarness.create(
+            bot_config=_config(strategy),
+            main_responses=[
+                tool_call_response("lookup", {"q": "x"}),
+                text_response("done"),
+            ],
+            tools=[_LookupTool()],
+        ) as harness:
+            await _turn(harness, stream=stream, seed=7)
+            seeds = [c["runtime_config"].seed for c in harness.provider.calls]
+            assert seeds == [7, 7]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_one_the_provider_cannot_send_is_refused_by_name(self, stream: bool) -> None:
+        async with await BotTestHarness.create(
+            bot_config=_config("simple"), main_responses=["ok"]
+        ) as harness:
+            with pytest.raises(ValidationError, match="cannot send n"):
+                await _turn(harness, stream=stream, n=2)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "name",
+        ["metadata", "tools", "branch_name", "system_prompt_override", "manager", "llm"],
+    )
+    async def test_one_naming_a_parameter_of_the_turn_s_own_calls_is_refused(
+        self, name: str, stream: bool
+    ) -> None:
+        """It would collide with an argument the bot passes, so it cannot reach a provider."""
+        async with await BotTestHarness.create(
+            bot_config=_config("simple"), main_responses=["ok"]
+        ) as harness:
+            with pytest.raises(ValidationError, match=name):
+                await _turn(harness, stream=stream, **{name: "x"})
+            assert harness.provider.calls == []
+
+    async def test_metadata_says_where_it_goes(self) -> None:
+        async with await BotTestHarness.create(
+            bot_config=_config("simple"), main_responses=["ok"]
+        ) as harness:
+            with pytest.raises(ValidationError, match="stores it on the conversation"):
+                await _turn(harness, stream=False, metadata={"user_id": "u"})
