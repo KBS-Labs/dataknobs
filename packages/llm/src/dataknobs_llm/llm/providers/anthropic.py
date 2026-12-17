@@ -1169,7 +1169,12 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # With extended thinking on, the API refuses a sampling param for that
         # request only; the model takes it without thinking. Remembering the
         # refusal would drop the configured value from every later request.
-        if not api_kwargs.get("thinking"):
+        # ``{"type": "disabled"}`` is thinking off, so that refusal is the model's.
+        thinking = api_kwargs.get("thinking")
+        thinking_on = bool(thinking) and not (
+            isinstance(thinking, dict) and thinking.get("type") == "disabled"
+        )
+        if not thinking_on:
             model = str(api_kwargs.get("model", "")).lower()
             _DISCOVERED_REJECTED_PARAMS.setdefault(model, set()).add(param)
         return param

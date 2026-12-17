@@ -439,6 +439,34 @@ class TestARefusedVendorSpellingOfAConfigField:
             await provider.close()
         assert wire.requests == []
 
+    async def test_says_how_to_set_one_the_call_cannot_change(self, wire: VendorWireServer) -> None:
+        provider = await _provider("anthropic", wire)
+        try:
+            with pytest.raises(ValidationError, match="send a message with role 'system'"):
+                await provider.complete("hi", system="be brief")
+        finally:
+            await provider.close()
+
+
+class TestAConfigFieldOneCallCannotChange:
+    """A config field outside the per-call overrides is refused as a config field."""
+
+    @pytest.mark.parametrize("name", ["anthropic", "ollama", "openai"])
+    async def test_is_named_as_set_when_the_provider_is_built(
+        self, wire: VendorWireServer, name: str
+    ) -> None:
+        provider = await _provider(name, wire)
+        try:
+            with pytest.raises(ValidationError) as caught:
+                await provider.complete("hi", system_prompt="be brief")
+        finally:
+            await provider.close()
+        message = str(caught.value)
+        assert "'system_prompt' is a config field, set when the provider is built" in message
+        assert "send a message with role 'system'" in message
+        assert "not a config field" not in message
+        assert wire.requests == []
+
 
 class TestACallersAnthropicExtraBody:
     """A caller's ``extra_body`` adds fields; it cannot replace one the request builds."""
@@ -533,3 +561,26 @@ class TestARefusalUnderExtendedThinking:
         finally:
             await provider.close()
         assert [r.body.get("temperature") for r in wire.requests] == [0.3, None, 0.3]
+
+    async def test_but_one_with_thinking_disabled_is_remembered(
+        self, wire: VendorWireServer
+    ) -> None:
+        wire.refusals.append(
+            (
+                400,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "temperature is not supported for this model",
+                    },
+                },
+            )
+        )
+        provider = await _provider("anthropic", wire, temperature=0.3)
+        try:
+            await provider.complete("hi", thinking={"type": "disabled"})
+            await provider.complete("hi")
+        finally:
+            await provider.close()
+        assert [r.body.get("temperature") for r in wire.requests] == [0.3, None, None]

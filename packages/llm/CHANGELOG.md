@@ -166,7 +166,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameter is retried without it; it was also remembered for the model for
   the life of the process, which under `thinking` dropped the setting from
   every later request without thinking. It is now remembered only when
-  thinking was off.
+  thinking was off: not requested, or `{"type": "disabled"}`.
 
 - **Ollama sends `presence_penalty` and `frequency_penalty`.** Both are
   `LLMConfig` fields and both are Ollama request options, and the provider
@@ -403,6 +403,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vendor's name for a config field (`stop`, `user`, `num_predict`,
   `max_completion_tokens`, `system`, …) is refused, naming the field to use
   (`stop=` on OpenAI becomes `stop_sequences=`, `user=` becomes `user_id=`).
+  A config field set only when the provider is built (`system_prompt`) is
+  refused as one, naming the per-call route: a message with role `system`.
   A raw vendor payload (OpenAI's and Anthropic's `extra_body`, Bedrock's
   `additionalModelRequestFields`) may add request fields but not one the
   provider builds, so Bedrock's configured `guardrailConfig` and the shaped

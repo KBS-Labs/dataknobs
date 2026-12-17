@@ -1265,7 +1265,10 @@ two ways:
   `ValidationError` naming it and what can be sent, before any request. A
   vendor's name for a config field, such as OpenAI's `stop` and `user` or
   Ollama's `num_predict`, is refused naming the field to use
-  (`stop_sequences`, `user_id`, `max_tokens`). A raw vendor payload (OpenAI's
+  (`stop_sequences`, `user_id`, `max_tokens`). A config field that is set only
+  when the provider is built, such as `system_prompt` (or Anthropic's `system`,
+  its vendor name), is refused as one, with the per-call route where there is
+  one: for a system prompt, a message with role `system`. A raw vendor payload (OpenAI's
   and Anthropic's `extra_body`, Bedrock's `additionalModelRequestFields`) may
   add request fields, but not one the provider builds (`temperature`,
   `max_tokens`, …) or the SDK takes as an argument.

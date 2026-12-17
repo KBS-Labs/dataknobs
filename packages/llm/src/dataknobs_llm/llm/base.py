@@ -59,6 +59,7 @@ See Also:
 """
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import logging
@@ -1354,6 +1355,29 @@ _CONFIG_FIELD_FOR_VENDOR_NAME: Mapping[str, str] = {
     "user": "user_id",
 }
 
+#: How to get, for one call, the effect of a config field that cannot be
+#: changed per call.
+_PER_CALL_INSTEAD: Mapping[str, str] = {
+    "system_prompt": "for one call, send a message with role 'system'",
+}
+
+
+def _config_field_note(field_name: str) -> str:
+    """Name *field_name* as a config field set at construction, and the per-call route."""
+    instead = _PER_CALL_INSTEAD.get(field_name)
+    note = f"{field_name!r} is a config field, set when the provider is built"
+    return f"{note}; {instead}" if instead else note
+
+
+def _vendor_name_note(key: str, field_name: str, overridable: Iterable[str]) -> str:
+    """Name the config field a vendor spelling *key* stands for, and how to set it."""
+    note = f"{key!r} is the config field {field_name!r}"
+    if field_name in overridable:
+        return note
+    instead = _PER_CALL_INSTEAD.get(field_name)
+    note = f"{note}, set when the provider is built"
+    return f"{note}; {instead}" if instead else note
+
 
 def _is_config_field_kwarg(key: str, value: Any, fields: Iterable[str]) -> bool:
     """Whether a per-call keyword names a config field, and so is an override.
@@ -2464,7 +2488,9 @@ class LLMProvider(ABC):
         - A config field here means the caller skipped :meth:`_resolve_call`,
           which is where a config-field keyword becomes an override; it is
           refused, so there is one way a keyword is applied.
-        - A keyword not in :meth:`_placeable_wire_kwargs` is refused.
+        - A keyword not in :meth:`_placeable_wire_kwargs` is refused. One that
+          is a config field outside the per-call overrides (``system_prompt``)
+          is named as set when the provider is built.
 
         Raises:
             ValidationError: A keyword names a config field, or one this
@@ -2489,6 +2515,16 @@ class LLMProvider(ABC):
                 )
         placeable = self._placeable_wire_kwargs()
         refused = sorted(key for key in wire if key not in placeable)
+        config_fields = {f.name for f in dataclasses.fields(LLMConfig)}
+        # A per-call override that reached here is in its vendor form (a
+        # ``response_format`` dict), so only the others are held at construction.
+        held = [key for key in refused if key in config_fields and key not in fields]
+        if held:
+            raise ValidationError(
+                f"{type(self).__name__} cannot take {', '.join(held)} for one call: "
+                + "; ".join(_config_field_note(key) for key in held)
+                + "."
+            )
         if refused:
             if placeable:
                 shown = sorted(placeable)
@@ -2497,7 +2533,7 @@ class LLMProvider(ABC):
             else:
                 can = "It sends no per-call keyword other than a config field."
             renamed = [
-                f"{key!r} is the config field {_CONFIG_FIELD_FOR_VENDOR_NAME[key]!r}"
+                _vendor_name_note(key, _CONFIG_FIELD_FOR_VENDOR_NAME[key], fields)
                 for key in refused
                 if key in _CONFIG_FIELD_FOR_VENDOR_NAME
             ]
