@@ -78,7 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_tokens`, `llm_config_overrides` and provider keywords, refused as
   `chat()` refuses them, before any middleware runs; sends the bot's
   defaults; and a wizard's greeting offers the tools its start stage lists
-  and the bot runs the calls the model makes in it. A `complete_wizard` or
+  and the bot runs the calls the model makes in it, within one
+  `tool_loop_timeout` for the whole greeting; its tools read and write the
+  wizard's data, `initial_context` included. A `complete_wizard` or
   `restart_wizard` call in a greeting is applied, and a call left unanswered
   is paired in history before the user's first turn.
 
@@ -95,7 +97,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   author wrote, now arrive with their own type and words: `ConfigurationError`
   for a stage listing tools its strategy ignores and for `banks` with
   `artifact`, `ValueError` for a missing `wizard_config`, a wizard with no
-  stages, and a transition with no `target`.
+  stages, and a transition with no `target`. The last two are shown as
+  themselves in the wizard's own config; in a subflow's, the loader still
+  reports them as the subflow failing to load.
 
 - **A wizard stage runs the tool calls in its reply.** A stage that lists
   `tools` offered them to the model, but under `single` (the default),
@@ -418,7 +422,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   offers the model no tools, so a stage listing `tools:` under it, by
   `reasoning: grounded` or the wizard's `settings.tool_reasoning` default,
   had them silently unused. It is now refused with a `ConfigurationError`
-  naming the stage and the strategy, when the bot is built. Use
+  naming the stage and the strategy, when the bot is built, a subflow's
+  stage included. Use
   `reasoning: hybrid` or `react` for such a stage. A strategy declares this
   with the new `StrategyCapabilities.ignores_tools`; one registered after
   the wizard is built is refused at the stage's first reply.

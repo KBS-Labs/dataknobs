@@ -74,6 +74,33 @@ class TestAtConstruction:
             ):
                 pass
 
+    @pytest.mark.parametrize("reasoning", ["grounded", None], ids=["named", "wizard-default"])
+    async def test_a_subflow_stage_listing_tools_is_refused(self, reasoning: str | None) -> None:
+        """A subflow's stages are the wizard's too, and are judged when it is built."""
+        sub_stage: dict[str, Any] = {"prompt": "Look it up.", "tools": ["lookup"]}
+        if reasoning is not None:
+            sub_stage["reasoning"] = reasoning
+        subflow = (
+            WizardConfigBuilder("research")
+            .stage("dig", is_start=True, **sub_stage)
+            .transition("back", "False")
+            .stage("back", is_end=True, prompt="Back.")
+            .build()
+        )
+        builder = WizardConfigBuilder("w")
+        if reasoning is None:
+            builder = builder.settings(tool_reasoning="grounded")
+        wizard = (
+            builder.stage("answer", is_start=True, prompt="Answer.")
+            .transition("done", "False", subflow_network="research", return_stage="done")
+            .stage("done", is_end=True, prompt="Done.")
+            .subflow("research", subflow)
+            .build()
+        )
+        with pytest.raises(ConfigurationError, match="'dig'"):
+            async with await BotTestHarness.create(wizard_config=wizard, tools=[Lookup()]):
+                pass
+
     @pytest.mark.parametrize("tools", [None, []], ids=["no-tools-key", "empty-tools"])
     async def test_a_grounded_stage_listing_none_is_accepted(self, tools: list[str] | None) -> None:
         async with await BotTestHarness.create(

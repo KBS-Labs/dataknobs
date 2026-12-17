@@ -2174,18 +2174,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         Returns:
             LLM response object with wizard metadata
         """
-        # Initialize fresh wizard state (restarts FSM to start stage)
-        wizard_state = self._get_wizard_state(manager)
-
-        # Merge initial context into wizard state data
-        if initial_context:
-            wizard_state.data.update(initial_context)
-
-        # The turn's settings, runner and lifecycle requests, as begin_turn
-        # sets them: a greeting is the start stage's reply, made as any is.
-        wizard_state.call_settings = dict(kwargs)
-        wizard_state.tool_runner = tool_runner
-        wizard_state.lifecycle_signals = LifecycleSignals()
+        # A greeting is the start stage's reply, made as any is: it opens
+        # the turn as begin_turn does, with initial_context merged into the
+        # data its tools and turn-start hooks see.
+        wizard_state = await self._open_turn(
+            manager, kwargs, tool_runner, initial_data=initial_context
+        )
 
         logger.info(
             "Wizard greet: stage='%s', history=%s",
@@ -2195,11 +2189,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         # Get start stage metadata and generate the response
         active_fsm = self._subflows.get_active_fsm()
-
-        # Symmetric with begin_turn so bot-initiated greets inherit the
-        # ``on_turn_start`` surface — the auto-registered inbox bridge
-        # (and any consumer hooks) apply on the greeting turn too.
-        await self._fire_turn_start_hook(manager, wizard_state)
         stage = active_fsm.current_metadata
         # The strategy-level ``greeting_template`` is the start stage's
         # *default*: a start stage carrying its own wins, and this one
@@ -2320,26 +2309,11 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             kwargs=kwargs,
         )
 
-        # Get or restore wizard state
-        wizard_state = self._get_wizard_state(manager)
-        wizard_state.call_settings = dict(kwargs)
-        wizard_state.tool_runner = tool_runner
-        wizard_state.lifecycle_signals = LifecycleSignals()
+        # Open the turn BEFORE the user-message read / early-return
+        # dispatch, so a turn-start hook can influence amendment /
+        # auto-restart / navigation decisions.
+        wizard_state = await self._open_turn(manager, kwargs, tool_runner)
         handle.wizard_state = wizard_state
-
-        # Clear per-turn keys from previous turn to prevent stale values
-        for key in self._per_turn_keys:
-            wizard_state.data.pop(key, None)
-            wizard_state.transient.pop(key, None)
-
-        self._publish_live_state(manager, wizard_state)
-
-        # Fire turn-start hooks AFTER the per-turn key clear (so a hook
-        # re-populating an ephemeral key isn't immediately wiped) and
-        # BEFORE the user-message read / early-return dispatch (so a
-        # hook can influence amendment / auto-restart / navigation
-        # decisions).
-        await self._fire_turn_start_hook(manager, wizard_state)
 
         # Get user message
         handle.user_message = self._get_last_user_message(manager)
@@ -3324,10 +3298,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         _active_conversation.set(_DEFAULT_CONV_KEY)
         self._ensure_slot_built()
 
-        # Clear per-turn keys from previous turn
-        for key in self._per_turn_keys:
-            state.data.pop(key, None)
-            state.transient.pop(key, None)
+        self._clear_per_turn_keys(state)
 
         # Restore FSM (and subflow FSM if applicable) to match state
         self._restore_fsm_state(state)
@@ -3734,6 +3705,52 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             "phase": "end",
         }
         await self._hooks.trigger_turn_end(event)
+
+    async def _open_turn(
+        self,
+        manager: Any,
+        call_settings: dict[str, Any],
+        tool_runner: ToolCallRunner | None,
+        *,
+        initial_data: dict[str, Any] | None = None,
+    ) -> WizardState:
+        """Open a conversational turn: the one start of :meth:`begin_turn` and :meth:`greet`.
+
+        Restores the wizard state and gives it the turn's settings, tool
+        runner and a fresh set of lifecycle requests; clears the previous
+        turn's per-turn keys; merges *initial_data* (a greeting's
+        ``initial_context``); publishes the state where the turn's tools
+        reach it; and fires ``on_turn_start``.
+
+        The hook fires last: after the per-turn key clear, so a hook that
+        re-populates an ephemeral key is not wiped, and after the state is
+        published, so a hook and the turn's tools see the same data.
+
+        Args:
+            manager: The turn's conversation manager.
+            call_settings: The turn's settings, for every reply call.
+            tool_runner: Runs the tool calls in the turn's replies.
+            initial_data: Values merged into the wizard data for this turn.
+
+        Returns:
+            The turn's wizard state.
+        """
+        wizard_state = self._get_wizard_state(manager)
+        wizard_state.call_settings = dict(call_settings)
+        wizard_state.tool_runner = tool_runner
+        wizard_state.lifecycle_signals = LifecycleSignals()
+        self._clear_per_turn_keys(wizard_state)
+        if initial_data:
+            wizard_state.data.update(initial_data)
+        self._publish_live_state(manager, wizard_state)
+        await self._fire_turn_start_hook(manager, wizard_state)
+        return wizard_state
+
+    def _clear_per_turn_keys(self, wizard_state: WizardState) -> None:
+        """Drop the previous turn's values of the ``per_turn_keys`` setting."""
+        for key in self._per_turn_keys:
+            wizard_state.data.pop(key, None)
+            wizard_state.transient.pop(key, None)
 
     def _publish_live_state(self, manager: Any, wizard_state: WizardState) -> None:
         """Publish this turn's wizard state where a tool can reach it.

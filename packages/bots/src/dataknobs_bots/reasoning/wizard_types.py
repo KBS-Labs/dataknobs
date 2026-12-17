@@ -1509,6 +1509,31 @@ def stage_tool_refusal(
     )
 
 
+def _every_stage(wizard_fsm: WizardFSM) -> list[tuple[str, str, dict[str, Any]]]:
+    """Each stage of the wizard and of every subflow it reaches, once.
+
+    Returns ``(location, stage name, stage metadata)`` triples, the location
+    naming the subflow for a subflow's stage. A subflow named twice, or by
+    one of its own subflows, is visited once.
+    """
+    stages: list[tuple[str, str, dict[str, Any]]] = []
+    seen: set[int] = set()
+
+    def visit(fsm: WizardFSM, prefix: str) -> None:
+        if id(fsm) in seen:
+            return
+        seen.add(id(fsm))
+        for name, meta in fsm.stages.items():
+            stages.append((f"{prefix}stage '{name}'", name, meta or {}))
+        for sub_name in fsm.subflow_names:
+            sub = fsm.get_subflow(sub_name)
+            if sub is not None:
+                visit(sub, f"subflow '{sub_name}' ")
+
+    visit(wizard_fsm, "")
+    return stages
+
+
 def validate_strategy_names(
     default_reasoning: str,
     wizard_fsm: WizardFSM,
@@ -1525,14 +1550,19 @@ def validate_strategy_names(
     never offers them (:func:`stage_tool_refusal`), whether the stage
     names the strategy or takes the wizard's ``tool_reasoning`` default.
 
+    Both checks cover the stages of every subflow the wizard reaches, which
+    take the wizard's default as its own stages do.
+
     Raises:
         ConfigurationError: A stage lists tools its strategy ignores.
     """
     from .registry import get_registry
 
-    for state_name, meta in wizard_fsm.stages.items():
-        strategy = ((meta or {}).get("reasoning") or default_reasoning).lower()
-        refusal = stage_tool_refusal(state_name, strategy, (meta or {}).get("tools"))
+    stages = _every_stage(wizard_fsm)
+    for _location, state_name, meta in stages:
+        # A subflow's stage takes the wizard's default too, as its reply does.
+        strategy = (meta.get("reasoning") or default_reasoning).lower()
+        refusal = stage_tool_refusal(state_name, strategy, meta.get("tools"))
         if refusal is not None:
             raise refusal
 
@@ -1542,10 +1572,10 @@ def validate_strategy_names(
     if default_reasoning.lower() != "single":
         names_to_check.append((default_reasoning, "wizard settings.tool_reasoning"))
 
-    for state_name, meta in wizard_fsm.stages.items():
-        stage_reasoning = meta.get("reasoning") if meta else None
+    for location, _state_name, meta in stages:
+        stage_reasoning = meta.get("reasoning")
         if stage_reasoning and stage_reasoning.lower() != "single":
-            names_to_check.append((stage_reasoning, f"stage '{state_name}'.reasoning"))
+            names_to_check.append((stage_reasoning, f"{location}.reasoning"))
 
     for name, location in names_to_check:
         if not registry.is_registered(name.lower()):

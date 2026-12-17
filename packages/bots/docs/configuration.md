@@ -3057,7 +3057,10 @@ of these that applies:
 A greeting made by the model is the start stage's reply, made as any of its replies
 is: it offers the tools the stage lists, and the bot runs the calls the model makes
 in it (see [A stage's tool calls](#a-stages-tool-calls)), so a greeting can look
-something up before it is sent. A `complete_wizard` or `restart_wizard` call in it is
+something up before it is sent. Its tools read and write the wizard's data, with
+`greet()`'s `initial_context` already in it, and every stage reply the greeting
+makes (the start stage's, and the one auto-advance lands on) runs its calls
+within one `tool_loop_timeout`, as a turn's do. A `complete_wizard` or `restart_wizard` call in it is
 applied, and a call left unanswered is paired in history before the user's first
 turn. The greeting is a turn: `on_turn_start` and then `on_turn_end`
 (`reason="greet"`) fire for it.
@@ -3517,7 +3520,8 @@ restarts and the next turn begins at the first stage.
 **A stage cannot list tools its strategy never offers.** `grounded` replies from what
 it retrieves and offers the model no tools, so a stage that lists `tools` under it,
 by `reasoning: grounded` or through the wizard's `settings.tool_reasoning` default,
-is refused with a `ConfigurationError` naming the stage, when the bot is built. Use
+is refused with a `ConfigurationError` naming the stage, when the bot is built; a
+subflow's stages are judged the same way, with the wizard's default. Use
 `reasoning: hybrid` (retrieval plus a tool loop) or `react` for such a stage. A
 strategy of your own declares the same with `ignores_tools` in its `capabilities()`;
 one registered after the bot is built is refused at the stage's first reply.

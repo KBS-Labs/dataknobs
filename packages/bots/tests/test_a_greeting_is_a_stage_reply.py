@@ -2,19 +2,24 @@
 
 ``DynaBot.greet`` makes the start stage's reply before the user speaks. It
 offers the stage's tools and runs the calls the model makes in it, through the
-same loop as a ``chat`` turn; a lifecycle request made in it is applied; a
-call the loop leaves pending is answered in the next turn's history; and it
-is a turn, so ``on_turn_start`` and ``on_turn_end`` both fire for it.
+same loop as a ``chat`` turn; its tools read and write the wizard's data, as a
+turn's do; a lifecycle request made in it is applied; a call the loop leaves
+pending is answered before the greeting ends, so the user's first turn sends
+paired history; and it is a turn, so ``on_turn_start`` and ``on_turn_end``
+both fire for it.
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from dataknobs_bots.testing import BotTestHarness, WizardConfigBuilder
 from dataknobs_bots.tools.bank_tools import CompleteWizardTool
 from dataknobs_llm.testing import text_response, tool_call_response
 from dataknobs_llm.tools.base import Tool
+from dataknobs_llm.tools.context import ToolExecutionContext
+from dataknobs_llm.tools.context_aware import ContextAwareTool
 
 GOAL = "GOALMARK"
 GREETING = "Hello, I looked it up."
@@ -34,6 +39,39 @@ class Lookup(Tool):
     async def execute(self, **kwargs: Any) -> dict[str, Any]:
         self.ran += 1
         return {"found": "it"}
+
+
+class SlowLookup(Lookup):
+    """A lookup that takes ``seconds`` to answer."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__()
+        self.seconds = seconds
+
+    async def execute(self, **kwargs: Any) -> dict[str, Any]:
+        await asyncio.sleep(self.seconds)
+        return await super().execute(**kwargs)
+
+
+class Note(ContextAwareTool):
+    """Reads the wizard's data, and writes a note into it."""
+
+    def __init__(self) -> None:
+        super().__init__(name="note", description="Notes a thing in the wizard's data")
+        self.reads: list[dict[str, Any] | None] = []
+
+    @property
+    def schema(self) -> dict[str, Any]:
+        return {"type": "object", "properties": {}}
+
+    async def execute_with_context(
+        self, context: ToolExecutionContext, **_kwargs: Any
+    ) -> dict[str, Any]:
+        data = context.wizard_data()
+        self.reads.append(None if data is None else dict(data))
+        if data is not None:
+            data["_noted"] = "yes"
+        return {"noted": data is not None}
 
 
 def _wizard(*, tools: list[str]) -> dict[str, Any]:
@@ -106,7 +144,7 @@ class TestAGreetingRunsItsStagesTools:
             await harness.greet()
             assert _tool_names(harness.provider.calls[0]) == []
 
-    async def test_a_call_the_loop_leaves_pending_is_paired_next_turn(self) -> None:
+    async def test_a_call_the_loop_leaves_pending_is_answered_by_the_greeting(self) -> None:
         async with await BotTestHarness.create(
             bot_config={
                 "llm": {"provider": "echo", "model": "test"},
@@ -141,6 +179,58 @@ class TestAGreetingRunsItsStagesTools:
             assert harness.wizard_data.get("_completion_summary") == "wrapped"
             state = harness.wizard_state
             assert state is not None and state.get("completed") is True
+
+
+class TestAGreetingsToolsReachTheWizardsData:
+    async def test_a_tool_reads_the_initial_context_and_its_write_is_kept(self) -> None:
+        note = Note()
+        async with await BotTestHarness.create(
+            wizard_config=_wizard(tools=["note"]),
+            main_responses=[tool_call_response("note", {}), text_response(GREETING)],
+            tools=[note],
+        ) as harness:
+            await harness.greet(initial_context={"topic": "rivers"})
+            assert note.reads and note.reads[0] is not None
+            assert note.reads[0].get("topic") == "rivers"
+            assert harness.wizard_data.get("_noted") == "yes"
+
+
+class TestAGreetingIsBoundedAsATurnIs:
+    async def test_its_stage_replies_share_one_tool_loop_deadline(self) -> None:
+        """A greeting that auto-advances makes two stage replies; the turn's
+        ``tool_loop_timeout`` bounds both together, not each afresh. The start
+        stage's tool outlasts it, so the landing stage's call is not run.
+        """
+        wizard = (
+            WizardConfigBuilder("w")
+            .stage("ask", is_start=True, prompt="Ask.", tools=["lookup"], auto_advance=True)
+            .field("name", field_type="string", required=True)
+            .transition("talk", "data.get('name')")
+            .stage("talk", prompt=f"Talk about the {GOAL}.", tools=["lookup"])
+            .transition("done", "False")
+            .stage("done", is_end=True, prompt="Done.")
+            .build()
+        )
+        lookup = SlowLookup(0.4)
+        async with await BotTestHarness.create(
+            bot_config={
+                "llm": {"provider": "echo", "model": "test"},
+                "conversation_storage": {"backend": "memory"},
+                "system_prompt": "You are helpful.",
+                "tool_loop_timeout": 0.3,
+                "reasoning": {"strategy": "wizard", "wizard_config": wizard},
+            },
+            main_responses=[
+                tool_call_response("lookup", {"q": "start"}),
+                tool_call_response("lookup", {"q": "landing"}),
+                text_response(GREETING),
+                text_response(GREETING),
+            ],
+            tools=[lookup],
+        ) as harness:
+            await harness.greet(initial_context={"name": "Ann"})
+            assert harness.wizard_stage == "talk"
+            assert lookup.ran == 1
 
 
 class TestAGreetingIsATurn:

@@ -2993,6 +2993,10 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         try:
             await self._prepare_turn(turn)
 
+            # One deadline for the greeting's tool calls, as a chat turn
+            # has: every stage reply it makes (the start stage's, the one
+            # auto-advance lands on) runs to it, not to a clock of its own.
+            turn.tool_loop_deadline = time.monotonic() + self._tool_loop_timeout
             response = await self.reasoning_strategy.greet(
                 manager=turn.manager,
                 llm=self.llm,
@@ -3007,7 +3011,8 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
 
             turn.response = response
             # A greeting's reply still carrying calls was cut off by the
-            # loop's cap or budget; its tool_use is answered next turn.
+            # loop's cap or budget; _finalize_turn answers its tool_use, so
+            # the user's first turn sends paired history.
             self._note_unrun_calls(turn, response)
             turn.response_content = self._extract_response_content(response)
             turn.populate_from_response(response, self.llm)
