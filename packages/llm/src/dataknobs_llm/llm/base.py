@@ -710,6 +710,40 @@ PromptOverflow = Literal["refuse", "truncate"]
 #: The values :data:`PromptOverflow` admits, in the order they are listed.
 PROMPT_OVERFLOW_POLICIES: tuple[str, ...] = get_args(PromptOverflow)
 
+
+def positive_whole_option(options: Mapping[str, Any], key: str, unit: str) -> int | None:
+    """Read a window size from a provider's ``options``: a positive whole number.
+
+    ``None`` when *key* is not set. The value is taken as an ``int`` or as a
+    string of digits, since config substitution yields strings. Read where
+    the provider is configured, so a bad value fails there rather than on the
+    first request that consults it.
+
+    Args:
+        options: The provider's ``LLMConfig.options``.
+        key: The option to read, such as ``"num_ctx"``.
+        unit: What the number counts, for the error (``"tokens"``, ``"words"``).
+
+    Raises:
+        ValidationError: The value is set but is not a positive whole number
+            (``0``, a negative, a ``bool``, a fraction, any other string).
+    """
+    value = options.get(key)
+    if value is None:
+        return None
+    number: int | None = None
+    if isinstance(value, int) and not isinstance(value, bool):
+        number = value
+    elif isinstance(value, str) and value.strip().isdecimal():
+        number = int(value.strip())
+    if number is None or number <= 0:
+        raise ValidationError(
+            f"options[{key!r}] must be a positive whole number of {unit}; got "
+            f"{type(value).__name__} {repr(value)[:20]}"
+        )
+    return number
+
+
 #: How many cut positions one truncation warning lists. Every cut is counted;
 #: past this many the rest are summarised as "and N more", so an ingest batch
 #: of thousands of long texts still logs one readable line.

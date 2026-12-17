@@ -109,6 +109,7 @@ from ..base import (
     ModelCapability,
     ModelConstraints,
     normalize_llm_config,
+    positive_whole_option,
 )
 from ..model_profile import (
     CallableModelMetadataSource,
@@ -119,7 +120,6 @@ from ..model_profile import (
     is_embedding_model_name,
 )
 from ..profile_detection import ProfileDetectionMixin
-from dataknobs_common.exceptions import ValidationError
 from dataknobs_llm.exceptions import ContextLengthExceededError, ToolsNotSupportedError
 from ._aiohttp_shared import raise_for_status_with_body
 from dataknobs_llm.prompts import AsyncPromptBuilder
@@ -422,29 +422,14 @@ def _coerce_ttl(value: Any, *, default: float) -> float:
 def _num_ctx(options: Dict[str, Any]) -> int | None:
     """Read ``options["num_ctx"]``, the window a chat request asks the server for.
 
-    ``None`` when it is not set. A whole number of tokens is taken as an
-    ``int`` or as a string of digits, since config substitution yields
-    strings. Read by name, as ``think`` is, rather than forwarding all of
-    ``options``: the same dict carries dataknobs' own keys.
+    Read by name, as ``think`` is, rather than forwarding all of ``options``:
+    the same dict carries dataknobs' own keys. See
+    :func:`~dataknobs_llm.llm.base.positive_whole_option` for what is accepted.
 
     Raises:
-        ValidationError: The value is set but is not a positive whole number
-            (``0``, a negative, a ``bool``, a fraction, any other string).
+        ValidationError: The value is set but is not a positive whole number.
     """
-    value = options.get("num_ctx")
-    if value is None:
-        return None
-    number: int | None = None
-    if isinstance(value, int) and not isinstance(value, bool):
-        number = value
-    elif isinstance(value, str) and value.strip().isdecimal():
-        number = int(value.strip())
-    if number is None or number <= 0:
-        raise ValidationError(
-            f"options['num_ctx'] must be a positive whole number of tokens; got "
-            f"{type(value).__name__} {repr(value)[:20]}"
-        )
-    return number
+    return positive_whole_option(options, "num_ctx", "tokens")
 
 
 #: Ollama's chat refusal of a prompt longer than the loaded window, sent when
@@ -1322,13 +1307,18 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             payload = {**payload, "truncate": True}
             async with self._session.post(url, json=payload) as response:
                 if response.status >= 400:
+                    # Nothing is left to cut to: a second overflow is raised as
+                    # a refusal would be, and any other failure as itself.
                     await self._refused_chat(response, config, payload, truncating=False)
                 report = self._report_prompt_truncated(
                     config.model, refusal.prompt_tokens, refusal.context_window
                 )
                 yield _OpenedChat(response, report)
         except Exception as exc:
-            # A dataknobs error raised above passes through unchanged.
+            # This also covers the caller's ``async with`` body, which reads the
+            # response at the ``yield``: a transport or decode error there is
+            # translated as one here would be. A dataknobs error passes through
+            # unchanged, and so does an exception nothing recognises.
             self._raise_translated(exc)
 
     async def _refused_chat(

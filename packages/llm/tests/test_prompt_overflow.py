@@ -249,6 +249,20 @@ async def test_echo_without_a_window_is_unchanged() -> None:
     assert plain.get_last_call()["messages"] == _CONVERSATION
 
 
+@pytest.mark.parametrize("key", ["prompt_window", "embedding_window"])
+@pytest.mark.parametrize("value", [0, -1, True, "abc", 1.5, "0"], ids=repr)
+def test_a_bad_echo_window_is_refused_where_it_is_configured(key: str, value: Any) -> None:
+    """A window of no words would answer an empty conversation; refuse it at once."""
+    with pytest.raises(ValidationError, match=key):
+        EchoProvider(LLMConfig(provider="echo", model="e", options={key: value}))
+
+
+@pytest.mark.parametrize("key", ["prompt_window", "embedding_window"])
+def test_an_echo_window_given_as_a_digit_string_is_read_as_a_number(key: str) -> None:
+    provider = EchoProvider(LLMConfig(provider="echo", model="e", options={key: "12"}))
+    assert getattr(provider, key) == 12
+
+
 # ---------------------------------------------------------------------------
 # The error
 # ---------------------------------------------------------------------------

@@ -21,6 +21,7 @@ from ..base import (
     AsyncLLMProvider,
     ModelCapability,
     normalize_llm_config,
+    positive_whole_option,
 )
 from dataknobs_llm.exceptions import ContextLengthExceededError
 from dataknobs_llm.prompts import AsyncPromptBuilder
@@ -182,12 +183,12 @@ class EchoProvider(AsyncLLMProvider):
         )
         # A synthetic context window for embed(), counted in words; ``None``
         # (the default) is no window at all.
-        window = llm_config.options.get("embedding_window")
-        self.embedding_window: int | None = None if window is None else int(window)
+        self.embedding_window = positive_whole_option(
+            llm_config.options, "embedding_window", "words"
+        )
         # A synthetic window for complete() and stream_complete(), counted in
         # words across the conversation; ``None`` (the default) is no window.
-        window = llm_config.options.get("prompt_window")
-        self.prompt_window: int | None = None if window is None else int(window)
+        self.prompt_window = positive_whole_option(llm_config.options, "prompt_window", "words")
         self.mock_tokens = llm_config.options.get("mock_tokens", True)
         self.stream_delay = llm_config.options.get("stream_delay", 0.0)  # seconds per char
 

@@ -40,7 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted in words across the conversation. A longer conversation is refused
   under `"refuse"`, and under `"truncate"` answered from its last words and
   reported, so a caller that compacts on an overflow can be tested offline.
-  Without it, Echo behaves as before.
+  Without it, Echo behaves as before. It and `options["embedding_window"]`
+  must be positive whole numbers (an `int` or a string of digits), checked
+  when the provider is built, as Ollama's `num_ctx` is.
 
 - **A classifier config that does not fit its class names the classifier.**
   `create_intent_classifier` and `create_intent_classifier_async` raise the
