@@ -7,6 +7,8 @@ This module defines exception types for the LLM package,
 built on the common exception framework from dataknobs_common.
 """
 
+from typing import Any
+
 from dataknobs_common import (
     DataknobsError,
     OperationError,
@@ -38,9 +40,30 @@ class ContextLengthExceededError(ValidationError):
     to react to context overflow specifically — compact history and retry,
     switch to a larger-context model, or surface a distinct message. The
     original vendor SDK error is preserved on ``__cause__``.
+
+    Attributes:
+        prompt_tokens: How long the prompt was, where the vendor said; else
+            ``None``.
+        context_window: The window the request was refused against, where the
+            vendor said; else ``None``. This is the window the server used,
+            which need not be the one a request asked for: a requested window
+            (Ollama's ``num_ctx``) is a request, not a promise.
+
+    Both are kept off ``context``, which is rendered at HTTP boundaries.
     """
 
-    pass
+    def __init__(
+        self,
+        message: str,
+        context: dict[str, Any] | None = None,
+        details: dict[str, Any] | None = None,
+        *,
+        prompt_tokens: int | None = None,
+        context_window: int | None = None,
+    ) -> None:
+        super().__init__(message, context=context, details=details)
+        self.prompt_tokens = prompt_tokens
+        self.context_window = context_window
 
 
 class VersioningError(OperationError):

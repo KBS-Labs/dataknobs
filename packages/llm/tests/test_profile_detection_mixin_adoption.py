@@ -46,7 +46,9 @@ from dataknobs_llm.llm.providers.openai import OpenAIProvider
 # lookup key (their resolve key is ``config.model``). HuggingFace is the first
 # *clean* adopter of the extraction — it supplies only ``_profile_resolver`` and
 # inherits capabilities, constraints, pricing, AND the default lookup key.
-FULLY_INHERITING = [OpenAIProvider, OllamaProvider, HuggingFaceProvider]
+# Ollama is not here: it extends ``_detect_constraints`` to cut
+# ``max_input_tokens`` to ``num_ctx`` (see its own test below).
+FULLY_INHERITING = [OpenAIProvider, HuggingFaceProvider]
 
 
 def _all_subclasses(root: type) -> set[type]:
@@ -90,6 +92,19 @@ def _shipped_substrate_bound_providers() -> list[type]:
     )
 
 
+def _routes_through_shared_resolution(method: object) -> bool:
+    """True when an overriding ``_detect_constraints`` reuses the shared read.
+
+    Either it calls the shared ``_resolve_profile`` helper (Anthropic, which
+    adds rules to the profile it resolves), or it extends the mixin's own
+    ``_detect_constraints`` through ``super()`` (Ollama, which narrows one
+    field of the result). Both leave the resolver composition and the lookup
+    key defined once; a body doing neither has re-inlined them.
+    """
+    source = inspect.getsource(method)  # type: ignore[arg-type]
+    return "_resolve_profile" in source or "super()._detect_constraints(" in source
+
+
 # Discovered at import time (all provider modules are loaded above). A new bound
 # provider added to the package is picked up here automatically.
 _BOUND_PROVIDERS = _shipped_substrate_bound_providers()
@@ -99,13 +114,13 @@ class TestTrioInheritedNotCopied:
     """Each bound provider inherits the trio from the mixin, not a local copy."""
 
     @pytest.mark.parametrize("provider_cls", FULLY_INHERITING)
-    def test_openai_ollama_inherit_all_three(self, provider_cls: type) -> None:
+    def test_fully_inheriting_providers_inherit_all_three(self, provider_cls: type) -> None:
         assert provider_cls._detect_capabilities is ProfileDetectionMixin._detect_capabilities
         assert provider_cls._detect_constraints is ProfileDetectionMixin._detect_constraints
         assert provider_cls._detect_pricing is ProfileDetectionMixin._detect_pricing
 
-    @pytest.mark.parametrize("provider_cls", FULLY_INHERITING)
-    def test_openai_ollama_keep_default_lookup_key(self, provider_cls: type) -> None:
+    @pytest.mark.parametrize("provider_cls", [*FULLY_INHERITING, OllamaProvider])
+    def test_default_lookup_key_is_kept(self, provider_cls: type) -> None:
         assert provider_cls._profile_lookup_key is ProfileDetectionMixin._profile_lookup_key
 
     def test_bedrock_inherits_trio_overrides_lookup_key(self) -> None:
@@ -115,6 +130,17 @@ class TestTrioInheritedNotCopied:
         assert BedrockProvider._detect_constraints is ProfileDetectionMixin._detect_constraints
         assert BedrockProvider._detect_pricing is ProfileDetectionMixin._detect_pricing
         assert BedrockProvider._profile_lookup_key is not ProfileDetectionMixin._profile_lookup_key
+
+    def test_ollama_inherits_caps_and_pricing_extends_only_constraints(self) -> None:
+        # Ollama narrows ``max_input_tokens`` to the ``num_ctx`` a request asks
+        # for, so it extends _detect_constraints through super() and inherits
+        # capabilities + pricing (the lookup key is pinned above).
+        assert OllamaProvider._detect_capabilities is ProfileDetectionMixin._detect_capabilities
+        assert OllamaProvider._detect_pricing is ProfileDetectionMixin._detect_pricing
+        assert OllamaProvider._detect_constraints is not ProfileDetectionMixin._detect_constraints
+        assert "super()._detect_constraints(" in inspect.getsource(
+            OllamaProvider._detect_constraints
+        )
 
     def test_anthropic_inherits_caps_and_pricing_overrides_only_constraints(
         self,
@@ -178,12 +204,25 @@ class TestNoSubstrateBoundProviderReCopiesTrio:
         # resolver composition + lookup key, which is the duplication we killed.
         if provider_cls._detect_constraints is ProfileDetectionMixin._detect_constraints:
             return  # inherited verbatim — nothing to re-copy
-        source = inspect.getsource(provider_cls._detect_constraints)
-        assert "_resolve_profile" in source, (
+        assert _routes_through_shared_resolution(provider_cls._detect_constraints), (
             f"{provider_cls.__name__} overrides _detect_constraints without "
-            "routing through the shared _resolve_profile helper — it re-inlines "
-            "the resolver composition the mixin exists to share."
+            "routing through the shared _resolve_profile helper or extending "
+            "the mixin's through super() — it re-inlines the resolver "
+            "composition the mixin exists to share."
         )
+
+    def test_the_routing_check_still_refuses_a_re_inlined_override(self) -> None:
+        # Positive control for the check above, so widening it to accept a
+        # super() extension cannot have made it accept everything.
+        def re_inlined(self: object, config: LLMConfig) -> object:
+            profile = self._profile_resolver(config).resolve(config.model)  # type: ignore[attr-defined]
+            return profile.context_window
+
+        def extended(self: object, config: LLMConfig) -> object:
+            return super()._detect_constraints(config)  # type: ignore[misc]
+
+        assert not _routes_through_shared_resolution(re_inlined)
+        assert _routes_through_shared_resolution(extended)
 
 
 class TestValidateModelPinTemplate:

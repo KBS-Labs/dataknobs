@@ -351,8 +351,9 @@ words only: a retrieval over it finds nothing the rest of the text said, and
 nothing on the vector shows it. Any other value is a `ValidationError` when the
 config is built. The key reaches the provider through every config form,
 including the legacy flat one, and `dataknobs-bots`' `build_embedding_config`
-takes it as `embedding_overflow=`. It is named for embeddings on purpose: it
-says nothing about chat.
+takes it as `embedding_overflow=`. It is named for embeddings on purpose: a chat
+prompt longer than the window is `prompt_overflow`'s (see
+[A prompt longer than the window](#a-prompt-longer-than-the-window)).
 
 **Honoured or refused, never ignored** — the width rule again. A provider that
 cannot be told to truncate refuses `"truncate"` by name on the first `embed()`,
@@ -930,7 +931,9 @@ and `num_predict: -1` means unlimited output — no ceiling to clamp).
 The binding replaces the hardcoded capability-substring lists that rotted each
 release: modern families the old lists missed (`llama4`, `gpt-oss`, `qwen3`, …)
 are now tool/vision-detected from the server's own report, `max_input_tokens` is
-populated from the reported context window (previously dead for Ollama), and
+populated from the reported context window (previously dead for Ollama), or from
+`options["num_ctx"]` where that is smaller (see
+[Ollama: `num_ctx`](#ollama-num_ctx)), and
 `validate_model` reads the resolved `available` facet (installed → `True`;
 not-installed / unreachable → `False`), force-refreshing the live cache first so
 a model pulled since the last request is seen immediately (an authoritative
@@ -1093,11 +1096,14 @@ rejected sampling parameter, a malformed request) remains a plain
 `ValidationError`.
 
 Ollama is the one vendor that reports an overflow on another status: its
-embedding endpoint answers an over-long text with a **500** (`the input length
-exceeds the context length`), so `OllamaProvider.embed()` raises
-`ContextLengthExceededError` for it. A 500 alone is not enough — Ollama also
-answers a completion model asked to embed with a 500, and that stays an
-`OperationError` — the marker decides. If you catch `OperationError` around
+embedding endpoint answers an over-long text with a **400**, or a **413** when the
+text fits the model's trained window but not the server's micro-batch, with the
+same body (`the input length exceeds the context length`; Ollama 0.40.11), so
+`OllamaProvider.embed()` raises `ContextLengthExceededError` for either. A 413
+alone is not enough — the marker decides, so one without it stays an
+`OperationError`. Its chat endpoint refuses a prompt longer than the window
+with a 400 that states both counts (see
+[A prompt longer than the window](#a-prompt-longer-than-the-window)). If you catch `OperationError` around
 `embed()` to handle an over-long text, catch `ContextLengthExceededError` (or
 `ValidationError`) instead.
 
@@ -1206,6 +1212,8 @@ message and in `context["node_id"]`. There is no option to skip it: a caller
 that wants the record exactly as written already has it, in the dictionary
 being loaded.
 
+
+--8<-- "packages/llm/docs/providers.md:prompt-overflow"
 
 ## Response truncation signal
 

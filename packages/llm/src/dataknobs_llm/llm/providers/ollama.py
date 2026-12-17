@@ -95,8 +95,9 @@ import logging
 import os
 import re
 from collections.abc import Iterable
+from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Dict, List, Union, AsyncIterator
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Union, AsyncIterator
 
 from ..base import (
     LLMAdapter,
@@ -106,7 +107,9 @@ from ..base import (
     LLMStreamResponse,
     AsyncLLMProvider,
     ModelCapability,
+    ModelConstraints,
     normalize_llm_config,
+    positive_whole_option,
 )
 from ..model_profile import (
     CallableModelMetadataSource,
@@ -117,7 +120,7 @@ from ..model_profile import (
     is_embedding_model_name,
 )
 from ..profile_detection import ProfileDetectionMixin
-from dataknobs_llm.exceptions import ContextLengthExceededError
+from dataknobs_llm.exceptions import ContextLengthExceededError, ToolsNotSupportedError
 from ._aiohttp_shared import raise_for_status_with_body
 from dataknobs_llm.prompts import AsyncPromptBuilder
 
@@ -416,6 +419,40 @@ def _coerce_ttl(value: Any, *, default: float) -> float:
     return ttl if ttl >= 0 else default
 
 
+def _num_ctx(options: Dict[str, Any]) -> int | None:
+    """Read ``options["num_ctx"]``, the window a chat request asks the server for.
+
+    Read by name, as ``think`` is, rather than forwarding all of ``options``:
+    the same dict carries dataknobs' own keys. See
+    :func:`~dataknobs_llm.llm.base.positive_whole_option` for what is accepted.
+
+    Raises:
+        ValidationError: The value is set but is not a positive whole number.
+    """
+    return positive_whole_option(options, "num_ctx", "tokens")
+
+
+#: Ollama's chat refusal of a prompt longer than the loaded window, sent when
+#: the request says ``truncate: false`` (llama.cpp's wording, Ollama 0.40.11):
+#: ``request (2845 tokens) exceeds the available context size (1024 tokens),
+#: try increasing it``. The second count is the window the server loaded,
+#: which is not always the ``num_ctx`` asked for.
+_CHAT_OVERFLOW_COUNTS = re.compile(
+    r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)"
+)
+
+
+class _OpenedChat(NamedTuple):
+    """An accepted ``/api/chat`` response, and the cut made to get it, if any.
+
+    ``prompt_truncated`` is the ``metadata["prompt_truncated"]`` value when the
+    prompt was refused and resent under ``prompt_overflow="truncate"``.
+    """
+
+    response: Any
+    prompt_truncated: Dict[str, Any] | None
+
+
 #: Default TTL / refresh-timeout for the live model-metadata cache. It is
 #: refreshed at most once per TTL per event loop (out-of-band, at the request
 #: boundary) and a single poll is bounded by the timeout. Both are overridable
@@ -562,6 +599,10 @@ class OllamaAdapter(LLMAdapter):
 
         Returns:
             Dictionary of Ollama options.
+
+        Raises:
+            ValidationError: ``options["num_ctx"]`` is set and is not a
+                positive whole number.
         """
         gen = config.generation_params()
         options: Dict[str, Any] = {}
@@ -576,6 +617,9 @@ class OllamaAdapter(LLMAdapter):
             options["num_predict"] = int(gen["max_tokens"])
         if "stop_sequences" in gen:
             options["stop"] = list(gen["stop_sequences"])
+        num_ctx = _num_ctx(config.options)
+        if num_ctx is not None:
+            options["num_ctx"] = num_ctx
 
         return options
 
@@ -794,6 +838,8 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         super().__init__(llm_config, prompt_builder=prompt_builder)
 
         self.adapter = OllamaAdapter()
+        # A bad ``num_ctx`` fails where it was written, not on the first call.
+        _num_ctx(llm_config.options)
 
         # Check for Docker environment and adjust URL accordingly
         default_url = "http://localhost:11434"
@@ -1067,6 +1113,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         tools: list[Any] | None,
         *,
         stream: bool,
+        truncate: bool = False,
     ) -> Dict[str, Any]:
         """Build the ``/api/chat`` request body ``complete`` and ``stream_complete`` send.
 
@@ -1081,6 +1128,8 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             messages: A prompt, or the conversation.
             tools: Tool objects for function calling, if any.
             stream: Whether the server streams the reply.
+            truncate: Whether the server may cut a prompt longer than the
+                window. Always sent: omitted, the server cuts without a word.
 
         Returns:
             The request body.
@@ -1099,6 +1148,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             "messages": self._messages_to_ollama(messages),
             "stream": stream,
             "options": self._build_shaped_options(config),
+            "truncate": truncate,
         }
 
         # A schema, else JSON mode
@@ -1141,6 +1191,42 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
     # A schema is sent as the chat request's ``format``.
     _response_schema_supported = True
 
+    # ``/api/chat`` takes a ``truncate`` flag too, so both policies are honoured.
+    _prompt_overflow_policies = frozenset({"refuse", "truncate"})
+
+    def _context_length_details(self, detail: str) -> tuple[int | None, int | None]:
+        """Read the counts from the chat refusal (:data:`_CHAT_OVERFLOW_COUNTS`).
+
+        The embed refusal states none, so it yields ``(None, None)``.
+        """
+        match = _CHAT_OVERFLOW_COUNTS.search(detail)
+        if match is None:
+            return None, None
+        return int(match.group(1)), int(match.group(2))
+
+    def _detect_constraints(self, config: LLMConfig) -> ModelConstraints:
+        """The profile's constraints, with ``max_input_tokens`` cut to ``num_ctx``.
+
+        The window a request runs in is the smaller of the model's trained
+        window and the one it asks for, so a budget read from the trained
+        window alone would let a history grow past what the server loads.
+        ``num_ctx`` alone when the profile knows no window. The profile's
+        ``context_window`` facet is left alone: it is a fact about the model,
+        and this is a fact about the request.
+
+        A floor, not an exact figure: a server may load more than it was asked
+        for. ``LLMConfig.constraints`` still overrides the result.
+        """
+        constraints = super()._detect_constraints(config)
+        requested = _num_ctx(config.options)
+        if requested is None:
+            return constraints
+        window = constraints.max_input_tokens
+        return replace(
+            constraints,
+            max_input_tokens=requested if window is None else min(window, requested),
+        )
+
     def _translate_api_error(self, exc: Exception) -> Exception | None:
         """Translate a raw aiohttp transport error into a dataknobs exception.
 
@@ -1176,6 +1262,124 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             return self._dataknobs_error_for_status(None, str(exc))
         return None
 
+    @asynccontextmanager
+    async def _open_chat(
+        self,
+        config: LLMConfig,
+        messages: Union[str, List[LLMMessage]],
+        tools: list[Any] | None,
+        *,
+        stream: bool,
+    ) -> AsyncIterator[_OpenedChat]:
+        """POST ``/api/chat`` with ``truncate: false``; resend a refused prompt if allowed.
+
+        The one place a chat request is opened, shared by :meth:`complete` and
+        :meth:`stream_complete`, which differ only in how they read the
+        accepted response. Every failure is classified here, so the two
+        cannot disagree about one:
+
+        - a model without tool support raises
+          :class:`~dataknobs_llm.exceptions.ToolsNotSupportedError`;
+        - a prompt longer than the window raises
+          :class:`~dataknobs_llm.exceptions.ContextLengthExceededError`, with
+          the server's counts, under ``prompt_overflow="refuse"``. It is
+          logged at ``DEBUG`` only: the typed error is the signal, and a
+          caller that compacts on it does so routinely. Under ``"truncate"``
+          the request is sent again with ``truncate: true`` and the cut is
+          reported (:meth:`_report_prompt_truncated`);
+        - anything else is logged at ``ERROR`` and raised as its dataknobs type.
+
+        A refusal arrives as a 400 before any reply, so a stream is resent
+        before its first chunk.
+
+        Yields:
+            The accepted response, and the cut made to get it, if any.
+        """
+        truncating = self.prompt_overflow_policy(config) == "truncate"
+        payload = self._build_chat_payload(config, messages, tools, stream=stream, truncate=False)
+        url = f"{self.base_url}/api/chat"
+        try:
+            async with self._session.post(url, json=payload) as response:
+                if response.status < 400:
+                    yield _OpenedChat(response, None)
+                    return
+                refusal = await self._refused_chat(response, config, payload, truncating=truncating)
+            payload = {**payload, "truncate": True}
+            async with self._session.post(url, json=payload) as response:
+                if response.status >= 400:
+                    # Nothing is left to cut to: a second overflow is raised as
+                    # a refusal would be, and any other failure as itself.
+                    await self._refused_chat(response, config, payload, truncating=False)
+                report = self._report_prompt_truncated(
+                    config.model, refusal.prompt_tokens, refusal.context_window
+                )
+                yield _OpenedChat(response, report)
+        except Exception as exc:
+            # This also covers the caller's ``async with`` body, which reads the
+            # response at the ``yield``: a transport or decode error there is
+            # translated as one here would be. A dataknobs error passes through
+            # unchanged, and so does an exception nothing recognises.
+            self._raise_translated(exc)
+
+    async def _refused_chat(
+        self,
+        response: Any,
+        config: LLMConfig,
+        payload: Dict[str, Any],
+        *,
+        truncating: bool,
+    ) -> ContextLengthExceededError:
+        """Classify a refused chat request, and raise it unless it may be resent.
+
+        Returns:
+            The overflow error, when *truncating* and the refusal is one; the
+            caller resends the request with ``truncate: true``.
+
+        Raises:
+            ToolsNotSupportedError: The model does not support tools.
+            ContextLengthExceededError: The prompt is longer than the window
+                and *truncating* is false.
+            DataknobsError: Any other refusal, as its dataknobs type.
+        """
+        body = await response.text()
+        if response.status == 400 and "does not support tools" in body:
+            raise ToolsNotSupportedError(
+                model=config.model,
+                suggestion=(
+                    "For tool support, use: llama3.1:8b, qwen3:8b, mistral:7b, or command-r:latest"
+                ),
+            )
+        try:
+            await raise_for_status_with_body(response, body=body)
+        except Exception as exc:
+            error = self._translate_api_error(exc)
+            if error is None:
+                raise
+            if isinstance(error, ContextLengthExceededError):
+                if truncating:
+                    return error
+                logger.debug(
+                    "Ollama refused a prompt of %s token(s) for %s: longer than its "
+                    "%s-token window",
+                    error.prompt_tokens,
+                    config.model,
+                    error.context_window,
+                )
+                raise error from exc
+            # What identifies the request, never its content: the messages
+            # and schema are the caller's data.
+            logger.error(
+                "Ollama API error (status %s) for model %s, %d message(s), request keys %s: %s",
+                response.status,
+                config.model,
+                len(payload["messages"]),
+                sorted(payload),
+                body,
+            )
+            raise error from exc
+        # A real response at 400 or above has raised by here.
+        raise self._dataknobs_error_for_status(response.status, body)
+
     async def complete(
         self,
         messages: Union[str, List[LLMMessage]],
@@ -1185,12 +1389,21 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
     ) -> LLMResponse:
         """Generate completion using Ollama chat endpoint.
 
+        A prompt longer than the window is refused, or cut and reported, as
+        ``prompt_overflow`` says (see :meth:`_open_chat`). A cut sets
+        ``metadata["prompt_truncated"]`` on the response.
+
         Args:
             messages: Input messages or prompt
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling
             **kwargs: Additional provider-specific parameters
+
+        Raises:
+            ContextLengthExceededError: The prompt is longer than the window
+                under ``prompt_overflow="refuse"``.
+            ToolsNotSupportedError: *tools* were given to a model without them.
         """
         if not self._is_initialized:
             await self.initialize()
@@ -1203,47 +1416,14 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # context-window / (consumer-overridden) shaping rules.
         await self._live_source.refresh_if_stale()
 
-        payload = self._build_chat_payload(runtime_config, messages, tools, stream=False)
-
-        try:
-            async with self._session.post(f"{self.base_url}/api/chat", json=payload) as response:
-                if response.status != 200:
-                    error_text = await response.text()
-
-                    # Handle tools not supported — raise explicit error
-                    if response.status == 400 and "does not support tools" in error_text:
-                        from ...exceptions import ToolsNotSupportedError
-
-                        model_name = runtime_config.model
-                        raise ToolsNotSupportedError(
-                            model=model_name,
-                            suggestion=(
-                                "For tool support, use: llama3.1:8b, qwen3:8b, "
-                                "mistral:7b, or command-r:latest"
-                            ),
-                        )
-                    else:
-                        # What identifies the request, never its content: the
-                        # messages and schema are the caller's data.
-                        logger.error(
-                            "Ollama API error (status %s) for model %s, %d message(s), "
-                            "request keys %s: %s",
-                            response.status,
-                            runtime_config.model,
-                            len(payload["messages"]),
-                            sorted(payload),
-                            error_text,
-                        )
-                        await raise_for_status_with_body(response, body=error_text)
-                else:
-                    data = await response.json()
-        except Exception as exc:
-            # ToolsNotSupportedError (non-transport) passes through untranslated.
-            self._raise_translated(exc)
+        async with self._open_chat(runtime_config, messages, tools, stream=False) as opened:
+            data = await opened.response.json()
 
         parsed = self.adapter.adapt_response(data)
         # Override model with runtime config model (adapter uses response model)
         parsed.model = runtime_config.model
+        if opened.prompt_truncated is not None:
+            parsed.metadata["prompt_truncated"] = opened.prompt_truncated
         return self._analyze_response(parsed)
 
     async def stream_complete(
@@ -1257,7 +1437,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
         Uses the ``/api/chat`` endpoint with ``stream: true`` so that the
         model's native chat template is applied and tool calls are supported,
-        matching the behaviour of :meth:`complete`.
+        matching the behaviour of :meth:`complete`, including what it does
+        with a prompt longer than the window. A cut sets
+        ``metadata["prompt_truncated"]`` on the final chunk.
 
         Args:
             messages: Input messages or prompt
@@ -1265,6 +1447,11 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling.
             **kwargs: Additional provider-specific parameters.
+
+        Raises:
+            ContextLengthExceededError: The prompt is longer than the window
+                under ``prompt_overflow="refuse"``, before any chunk.
+            ToolsNotSupportedError: *tools* were given to a model without them.
         """
         if not self._is_initialized:
             await self.initialize()
@@ -1276,39 +1463,33 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # complete()) — same choke point, TTL-gated.
         await self._live_source.refresh_if_stale()
 
-        payload = self._build_chat_payload(runtime_config, messages, tools, stream=True)
-
-        try:
-            async with self._session.post(f"{self.base_url}/api/chat", json=payload) as response:
-                await raise_for_status_with_body(response)
-
-                async for line in response.content:
-                    if line:
-                        data = json.loads(line.decode("utf-8"))
-                        msg = data.get("message", {})
-                        done = data.get("done", False)
-
-                        if done:
-                            # Use adapter for final chunk parsing
-                            parsed = self.adapter.adapt_response(data)
-                            final_chunk = LLMStreamResponse(
-                                delta=msg.get("content", ""),
-                                is_final=True,
-                                finish_reason=parsed.finish_reason,
-                                truncated=parsed.truncated,
-                                usage=parsed.usage,
-                                tool_calls=parsed.tool_calls,
-                                model=runtime_config.model,
-                            )
-                            self._warn_if_truncated(final_chunk)
-                            yield final_chunk
-                        else:
-                            yield LLMStreamResponse(
-                                delta=msg.get("content", ""),
-                                is_final=False,
-                            )
-        except Exception as exc:
-            self._raise_translated(exc)
+        async with self._open_chat(runtime_config, messages, tools, stream=True) as opened:
+            async for line in opened.response.content:
+                if not line:
+                    continue
+                data = json.loads(line.decode("utf-8"))
+                msg = data.get("message", {})
+                if data.get("done", False):
+                    # Use adapter for final chunk parsing
+                    parsed = self.adapter.adapt_response(data)
+                    final_chunk = LLMStreamResponse(
+                        delta=msg.get("content", ""),
+                        is_final=True,
+                        finish_reason=parsed.finish_reason,
+                        truncated=parsed.truncated,
+                        usage=parsed.usage,
+                        tool_calls=parsed.tool_calls,
+                        model=runtime_config.model,
+                    )
+                    if opened.prompt_truncated is not None:
+                        final_chunk.metadata["prompt_truncated"] = opened.prompt_truncated
+                    self._warn_if_truncated(final_chunk)
+                    yield final_chunk
+                else:
+                    yield LLMStreamResponse(
+                        delta=msg.get("content", ""),
+                        is_final=False,
+                    )
 
     def embedding_variant(self) -> str | None:
         """``"api-embed"``, joined by the base variant (``"+truncate"`` under the opt-in).

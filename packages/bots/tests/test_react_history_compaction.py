@@ -136,6 +136,51 @@ class TestPhasedProactiveCompaction:
 
 
 # ---------------------------------------------------------------------------
+# An overflow the provider itself raises
+# ---------------------------------------------------------------------------
+
+#: Echo's synthetic chat window, in words: wider than the opening turn, and
+#: narrower than the history five tool iterations leave behind.
+_PROMPT_WINDOW = 24
+
+
+async def _run_against_a_window(compaction: dict[str, Any] | None) -> list[Any]:
+    """The five-iteration loop on a provider that refuses a prompt past its window."""
+    async with await BotTestHarness.create(
+        bot_config=_react_config(compaction),
+        main_responses=_tool_loop_script(5),
+        tools=[_EchoTool()],
+        main_llm_config={"options": {"prompt_window": _PROMPT_WINDOW}},
+    ) as harness:
+        result = await harness.chat("please do the multi-step task")
+        assert result.response == "All done."
+        manager = harness.bot.get_conversation_manager(harness.context.conversation_id)
+        return await manager.get_history()
+
+
+class TestAnOverflowFromTheProvider:
+    """The refusal comes from the provider's own window, not from a test raising it."""
+
+    async def test_the_window_binds_without_compaction(self) -> None:
+        with pytest.raises(ContextLengthExceededError) as excinfo:
+            await _run_against_a_window(None)
+        assert excinfo.value.context_window == _PROMPT_WINDOW
+        assert excinfo.value.prompt_tokens > _PROMPT_WINDOW
+
+    async def test_compaction_recovers_and_the_turn_completes(self) -> None:
+        history = await _run_against_a_window(
+            {
+                "enabled": True,
+                "history_token_budget": 1_000_000,  # proactive won't fire
+                "keep_recent_iterations": 1,
+                "strategy": "window",
+            }
+        )
+        assert len([m for m in history if m.role == "tool"]) < 5
+        _assert_no_dangling_tool_use(history)
+
+
+# ---------------------------------------------------------------------------
 # Monolithic ``generate`` site (the other loop path) + reactive backstop
 # ---------------------------------------------------------------------------
 

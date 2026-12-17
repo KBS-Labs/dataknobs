@@ -1,30 +1,22 @@
 {
-  "timestamp": "2026-12-15T16:03:25Z",
+  "timestamp": "2026-12-17T15:04:09Z",
   "overall_status": "PASS",
-  "run_mode": "all",
+  "run_mode": "pr",
   "environment": "host",
-  "packages": "all",
+  "packages": "bots llm",
   "tested_packages": [
     "bots",
-    "common",
-    "config",
-    "data",
-    "fsm",
-    "legacy",
-    "llm",
-    "structures",
-    "utils",
-    "xization"
+    "llm"
   ],
-  "coverage_percent": 85.7,
+  "coverage_percent": 92.7,
   "package_hashes": {
-    "bots": "c0a0b2c4122854147508fb8db02038eca422e597589ea090067478a4584add65",
+    "bots": "ffcc6504763d7772ba818b41cd941708ba8ba5d3316911c3aa00b6b83d58b2f0",
     "common": "cc5b6690b6dae0ba5d288ccb72b982486135136b65b2af459061f3cd1caeda9d",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
     "data": "50f1028c0b0ae53b0d20caf290289eb42457a511fc9749193c63c1900412c2c7",
     "fsm": "b24633a649f00b23eaf6ab126cf48801288a27d34f25b4e10a19c989c5ca94f3",
     "legacy": "62c8bb7efa5e96033069ccb6f7e6a9d76c48a96d617983f2c15282d1ad89d32b",
-    "llm": "3f7ed0c77a642df1dfbfce324643d1e1110a6a210ce2c74f00ac06b9ecd55f52",
+    "llm": "5567b62f10f0f9e2b95be68321ac5c8dabe805ad592fb6ccb68459f22b54ff6e",
     "structures": "545ea57390dc2b94d696140966730e6841716893d67c1a3b87622b0709ed26ee",
     "utils": "717e2421eec51c7db8dcd2d0bf9d1c0848fa099dd10f45a6753c6baf349997b8",
     "xization": "cc1b1380f17894997a87f0c6525a0163ca13235d4de8f621a47208be19be1099",
@@ -35,15 +27,15 @@
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
     "workspace_tests": "790211625bfb0fdbbf66d512eb1a1eca3adb673ba230437f2ffe06004c35d8ee",
-    "docs": "1074a463d9a781b3bf755ad6e6903b179b4b8d23054b5667f34ba40d2745a0bc"
+    "docs": "7a6af2ba89c4e75cec89f982f66f5dbe8bdecdfe0b99e12df9c1bf6f0cd9a756"
   },
-  "total_seconds": 165,
+  "total_seconds": 68,
   "checks": {
     "workflow_lint": {
       "status": "pass",
       "exit_code": 0,
       "tool": "lint-workflows.sh",
-      "duration_seconds": 0
+      "duration_seconds": 1
     },
     "shell_lint": {
       "status": "pass",
@@ -62,7 +54,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 26
+      "duration_seconds": 12
     },
     "provisioning": {
       "status": "pass",
@@ -75,31 +67,21 @@
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 81,
-      "workspace_guards_seconds": 53,
+      "duration_seconds": 36,
+      "workspace_guards_seconds": 30,
       "suite_seconds": {
-        "bots": 35,
-        "common": 38,
-        "config": 8,
-        "data": 79,
-        "fsm": 14,
-        "legacy": 3,
-        "llm": 19,
-        "structures": 3,
-        "utils": 5,
-        "xization": 4
+        "bots": 24,
+        "llm": 18
       }
     },
     "integration_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 43,
+      "duration_seconds": 7,
       "suite_seconds": {
-        "bots": 9,
-        "data": 43,
-        "llm": 5,
-        "utils": 9
+        "bots": 7,
+        "llm": 6
       }
     },
     "documentation": {
@@ -107,7 +89,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "mkdocs",
-      "duration_seconds": 58
+      "duration_seconds": 36
     },
     "documentation_versions": {
       "status": "pass",

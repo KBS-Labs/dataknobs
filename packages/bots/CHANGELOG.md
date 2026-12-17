@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`BotTestHarness.create(main_llm_config=...)`**: config fields for the
+  harness's main `EchoProvider`, laid over its defaults. The harness replaces
+  the provider `bot_config`'s `llm` section built, so settings there never
+  reached it; `main_llm_config={"options": {"prompt_window": 40}}`, for
+  example, gives a bot a provider that refuses a conversation longer than
+  its window, as a server would.
+
 - **A config refusal built through a plugin registry reaches the HTTP caller
   as a 422 naming the plugin.** `DEFAULT_ERROR_POLICY` gains a row for
   `dataknobs_common`'s new `PluginConfigError`, disclosing message and context

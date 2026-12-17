@@ -804,6 +804,7 @@ class BotTestHarness:
         custom_functions: dict[str, Any] | None = None,
         strict_tools: bool = True,
         strict: bool = False,
+        main_llm_config: dict[str, Any] | None = None,
     ) -> BotTestHarness:
         """Create a harness with a fully wired DynaBot.
 
@@ -871,6 +872,13 @@ class BotTestHarness:
                 ``ResponseQueueExhaustedError`` when all scripted
                 responses have been consumed, instead of falling back
                 to echo behavior.  Catches under-scripted tests.
+            main_llm_config: Config fields for the main EchoProvider, laid
+                over ``{"provider": "echo", "model": "echo-test"}``. The
+                harness replaces the provider ``bot_config``'s ``llm`` section
+                built, so settings there do not reach it; set them here
+                instead. For example ``{"options": {"prompt_window": 40}}``
+                gives it a synthetic chat window that refuses a longer
+                conversation, as a server would.
 
         Returns:
             Configured ``BotTestHarness`` instance.
@@ -963,7 +971,7 @@ class BotTestHarness:
 
         # Create a fresh provider with known state
         provider = EchoProvider(
-            {"provider": "echo", "model": "echo-test"},
+            {"provider": "echo", "model": "echo-test", **(main_llm_config or {})},
             strict_tools=strict_tools,
             strict=strict,
         )
