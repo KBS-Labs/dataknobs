@@ -114,6 +114,28 @@ logger = logging.getLogger(__name__)
 # budget; see :meth:`BedrockProvider._client_kwargs`.
 _CONNECT_TIMEOUT_SECONDS = 10
 
+#: The ``options`` keys ``AwsSessionConfig.from_dict`` reads, aliases
+#: included: Bedrock hands it the whole ``options`` dict.
+_AWS_SESSION_OPTION_KEYS = frozenset(
+    {
+        "region_name",
+        "region",
+        "endpoint_url",
+        "aws_access_key_id",
+        "access_key_id",
+        "aws_secret_access_key",
+        "secret_access_key",
+        "aws_session_token",
+        "session_token",
+        "max_pool_connections",
+        "max_workers",
+        "max_attempts",
+        "max_retries",
+        "retry_mode",
+        "extra_client_kwargs",
+    }
+)
+
 #: What ``_build_converse_request`` builds itself. A keyword naming one is not
 #: placeable: the model, the conversation, the sampling settings
 #: (``inferenceConfig``, from config fields) and the tools are the config's.
@@ -804,6 +826,21 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if opts.get("guardrail_trace"):
             guardrail["trace"] = opts["guardrail_trace"]
         return guardrail
+
+    option_keys = _AWS_SESSION_OPTION_KEYS | frozenset(
+        {
+            "model_availability_live",
+            "model_availability_ttl",
+            "model_availability_refresh_timeout",
+            "normalize",
+            "input_type",
+            "embed_max_concurrency",
+            "stream_read_timeout",
+            "guardrail_identifier",
+            "guardrail_version",
+            "guardrail_trace",
+        }
+    )
 
     def _placeable_wire_kwargs(self) -> frozenset[str]:
         """What the Converse API takes, less what this provider builds.

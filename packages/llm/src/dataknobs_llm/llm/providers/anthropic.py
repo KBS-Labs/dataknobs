@@ -1007,6 +1007,15 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
             param_remaps=dict(profile.param_remaps or {}),
         )
 
+    option_keys = frozenset(
+        {
+            "model_limits_dynamic",
+            "model_limits_ttl",
+            "model_limits_refresh_timeout",
+            "system_message_policy",
+        }
+    )
+
     def _placeable_wire_kwargs(self) -> frozenset[str]:
         """What ``messages.create`` and ``messages.stream`` both take, less what is built.
 

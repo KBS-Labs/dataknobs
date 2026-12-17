@@ -1183,6 +1183,16 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         payload.update(self._check_wire_kwargs(config, extra))
         return payload
 
+    option_keys = frozenset(
+        {
+            "think",
+            "num_ctx",
+            "model_metadata_live",
+            "model_metadata_ttl",
+            "model_metadata_refresh_timeout",
+        }
+    )
+
     def _placeable_wire_kwargs(self) -> frozenset[str]:
         """``keep_alive``: how long the server keeps the model loaded after the call.
 

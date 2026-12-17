@@ -1280,11 +1280,12 @@ class LLMProvider(ABC):
     """Base LLM provider interface."""
 
     #: The :attr:`LLMConfig.options` keys this provider reads. The base reads
-    #: ``embedding_dim``; a provider unions in its own. A provider that refuses
-    #: an ``options`` key it does not know tolerates any key another registered
-    #: provider declares (:func:`option_keys_known_anywhere`), so a consumer's
-    #: own provider takes part by declaring its keys here.
-    option_keys: ClassVar[frozenset[str]] = frozenset({"embedding_dim"})
+    #: none; each provider declares its own, and a test holds every read in a
+    #: provider module to its declaration. A provider that refuses an
+    #: ``options`` key it does not know tolerates any key another registered
+    #: provider declares (``dataknobs_llm.llm.providers.option_key_readers``),
+    #: so a consumer's own provider takes part by declaring its keys here.
+    option_keys: ClassVar[frozenset[str]] = frozenset()
 
     #: Declared by :class:`ConfigOverrideMixin`, which every concrete provider
     #: mixes in: the keys a per-call keyword may name as a config override.

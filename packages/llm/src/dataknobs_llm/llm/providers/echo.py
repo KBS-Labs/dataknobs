@@ -129,6 +129,20 @@ class EchoProvider(AsyncLLMProvider):
     # constrains nothing: a scripted response is returned as scripted.
     _response_schema_supported = True
 
+    option_keys = frozenset(
+        {
+            "echo_prefix",
+            "echo_system",
+            "cycle_responses",
+            "mock_tokens",
+            "stream_delay",
+            "strict",
+            "embedding_dim",
+            "embedding_window",
+            "prompt_window",
+        }
+    )
+
     # Class-level instance tracking
     _last_instance: EchoProvider | None = None
     _instance_collectors: ClassVar[list[list[EchoProvider]]] = []
