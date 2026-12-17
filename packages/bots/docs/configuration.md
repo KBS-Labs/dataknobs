@@ -197,8 +197,8 @@ conversation_storage:
 llm:
   provider: string
   model: string
-  temperature: float (optional, default: 0.7)
-  max_tokens: int (optional, default: 1000)
+  temperature: float (optional; unset, none is sent and the provider's applies)
+  max_tokens: int (optional; unset, none is sent and the provider's applies)
   # ... provider-specific options
 
 # Required: Conversation Storage
@@ -586,10 +586,24 @@ Configure the Large Language Model provider.
 llm:
   provider: string      # Required: LLM provider name
   model: string         # Required: Model identifier
-  temperature: float    # Optional: Randomness (0.0-1.0), default: 0.7
-  max_tokens: int       # Optional: Max response tokens, default: 1000
+  temperature: float    # Optional: Randomness (0.0-1.0); unset, none is sent
+  max_tokens: int       # Optional: Max response tokens; unset, none is sent
   api_key: string       # Optional: API key (use env var reference)
   base_url: string      # Optional: Custom API endpoint
+```
+
+A bot sends the `temperature` and `max_tokens` its configuration sets and no
+others: an unset one is left to the provider, so a model's own default applies
+(Anthropic, whose API requires a token budget, sends its own). For one turn,
+`chat()` and `stream_chat()` take `temperature=` and `max_tokens=`, or the same
+fields in `llm_config_overrides`; `0` is a setting, not an absence. Every LLM
+call the turn makes carries the same values, including the re-call after a
+tool runs. Giving one field both ways with different values raises
+`ValidationError`.
+
+```python
+await bot.chat("Summarize this.", context, temperature=0)
+await bot.chat("Summarize this.", context, llm_config_overrides={"max_tokens": 200})
 ```
 
 ### Provider-Specific Configurations

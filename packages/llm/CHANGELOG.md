@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`LLMProvider.option_keys` and `option_key_readers()`: which provider
+  reads which `options` key.** Each provider declares the `LLMConfig.options`
+  keys it reads; `option_key_readers()` (`dataknobs_llm.llm.providers`) maps
+  every declared key to the registered providers that read it, so a key can be
+  checked against the whole set. A consumer provider declares its own, and is
+  included once registered.
+
+- **`sdk_parameters(*methods)`** (`dataknobs_llm.llm.base`): the named
+  parameters every given SDK method takes, the list a provider's
+  `_placeable_wire_kwargs()` reads to decide which keyword arguments it can
+  send.
+
+- **`EchoProvider`'s call record carries `"runtime_config"`**, the config the
+  call resolved to after its overrides and keywords, so a test can assert what
+  a call would have sent.
+
 - **`LLMConfig.prompt_overflow`: what a chat request does with a prompt
   longer than the window.** `"refuse"` (the default) raises
   `ContextLengthExceededError`; `"truncate"` lets the provider cut the
@@ -128,6 +144,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirms.
 
 ### Fixed
+
+- **An Anthropic config that sets `temperature` or `top_p` is sent.** The
+  installed SDK's `messages.create` and `messages.stream` take neither as an
+  argument, so such a request raised `TypeError` inside the SDK before
+  reaching the API. A request parameter the SDK has no argument for now goes
+  in `extra_body`, and the 400 drop-and-retry for a parameter a model rejects
+  looks there too.
+
+- **Ollama sends `presence_penalty` and `frequency_penalty`.** Both are
+  `LLMConfig` fields and both are Ollama request options, and the provider
+  dropped them.
 
 - **`DataknobsConversationStorage` keeps a backend's text out of its errors.**
   Each operation's `StorageError` quoted what the database driver raised, which
@@ -343,6 +370,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synchronous helpers still answer over it.
 
 ### Changed
+
+- **Breaking: a keyword argument to `complete`, `stream_complete` or
+  `function_call` means the same thing on every provider, and is honoured or
+  refused by name.** A config field (`temperature`, `max_tokens`, `top_p`,
+  `stop_sequences`, `seed`, `presence_penalty`, `frequency_penalty`,
+  `options`, …) is a per-call override, validated and applied exactly as in
+  `config_overrides`, and the provider's adapter places it in the vendor's
+  wire form; `response_format` is one when it is `"text"` or `"json"`, and a
+  vendor dictionary is sent as given. Anything else must be a parameter the
+  vendor's request takes and the provider does not already build (OpenAI's
+  `user`, Anthropic's `metadata`, Bedrock's `additionalModelRequestFields`,
+  Ollama's `keep_alive`): the list is read from the vendor SDK or service
+  model, so a parameter the SDK adds needs no change here. Any other name
+  raises `ValidationError` naming it and what can be sent, before a request.
+  Previously Anthropic dropped every keyword, Bedrock placed `temperature`
+  at the top level where Converse refuses it, HuggingFace and Echo ignored
+  theirs, and OpenAI sent a misspelling to the vendor. A field given both as
+  a keyword and in `config_overrides` with different values is refused.
+  HuggingFace and `EchoProvider` take no vendor parameters, so a keyword
+  there must be a config field; Echo applies the same check, so a test
+  refuses what production would.
+
+- **Breaking: Ollama forwards its runtime options and refuses ones it does
+  not read.** `main_gpu`, `min_p`, `num_batch`, `num_gpu`, `num_keep`,
+  `num_thread`, `repeat_last_n`, `repeat_penalty`, `top_k`, `typical_p` and
+  `use_mmap` in `options`, configured or per call, now reach the server's
+  request `options`; they were dropped. A name with an `LLMConfig` field
+  (`temperature`, `top_p`, `seed`, `num_predict`, `stop`,
+  `presence_penalty`, `frequency_penalty`) raises `ValidationError` naming
+  the field to set; a name no registered provider reads raises with the
+  closest known one, among them `mirostat`, `mirostat_tau` and
+  `mirostat_eta`, which the server no longer recognises. A key another
+  provider reads is accepted and logged once at INFO. A value of the wrong
+  type, which the server answers with an error, raises `ValidationError`.
 
 - **Breaking: an Ollama chat whose prompt is longer than the loaded window
   raises `ContextLengthExceededError`** (a `ValidationError`), from

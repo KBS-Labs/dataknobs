@@ -1213,6 +1213,8 @@ that wants the record exactly as written already has it, in the dictionary
 being loaded.
 
 
+--8<-- "packages/llm/docs/providers.md:per-call-kwargs"
+
 --8<-- "packages/llm/docs/providers.md:prompt-overflow"
 
 ## Response truncation signal
