@@ -1138,7 +1138,9 @@ while True:
     print(f"Bot: {response}\n")
 ```
 
-This works with wizard bots only. Non-wizard bots return `None` from `greet()`. See the
+A wizard greets from its start stage. Any other strategy greets only with a
+`greeting_template` set under `reasoning:`, which it renders; without one, `greet()`
+returns `None`. See the
 [Configuration Reference](configuration.md#reasoning-configuration) for details.
 
 #### Navigation Commands
@@ -1278,7 +1280,7 @@ these canonical keys; consumers depend on them by name:
 |---|---|---|
 | `stage` | `str` | The FSM stage name resolved at fire-point (the active subflow's stage when inside a pushed subflow). Per-stage scoping (`stage=` on registration) matches against this key. |
 | `phase` | `"start"` or `"end"` | Discriminator for callbacks registered against both surfaces. |
-| `reason` | `str` | Why the trigger fired. The wizard publishes `"normal"` from the canonical save→fire path; `"amendment"` / `"navigation"` / `"clarification"` / `"collection_help"` / `"collection_loop"` / `"confirmation"` / `"validation_error"` from the early-return exits; `"abandoned"` from stream abandonment; `"advance"` from the non-conversational `advance()` API. |
+| `reason` | `str` | Why the trigger fired. The wizard publishes `"normal"` from the canonical save→fire path; `"amendment"` / `"navigation"` / `"clarification"` / `"collection_help"` / `"collection_loop"` / `"confirmation"` / `"validation_error"` from the early-return exits; `"greet"` from a bot-initiated greeting; `"abandoned"` from stream abandonment; `"advance"` from the non-conversational `advance()` API. |
 | `manager` | `ConversationManager \| None` | The bot's conversation manager, or `None` on the `advance()` path (which has no manager). |
 | `state` | `WizardState` | The wizard state at the fire-point. Always present. |
 
@@ -1310,6 +1312,7 @@ filter on `reason` alone.
   | Collection-mode loop record early-return | `"collection_loop"` | After state save (inside `_handle_collection_mode`) in `process_input` |
   | Confirmation render early-return | `"confirmation"` | After state save in `process_input` |
   | Strict-validation failure early-return | `"validation_error"` | After state save in `process_input` |
+  | Bot-initiated greeting (`greet()`) | `"greet"` | After state save in `greet` |
   | Non-conversational `advance()` API | `"advance"` (with `manager=None`) | After the result is built in `advance` |
 
   A consumer observing `chat()` and `stream_chat()` sees the same

@@ -25,7 +25,14 @@ from jinja2 import TemplateError
 from .base import ReasoningStrategy, StreamStageContext, ToolCallRunner
 from .observability import create_transition_record
 from .wizard_derivations import DerivationRule
-from .wizard_types import StageSchema, TurnContext, WizardState, field_is_present
+from .wizard_types import (
+    StageSchema,
+    TurnContext,
+    WizardState,
+    field_is_present,
+    stage_tool_refusal,
+    strategy_capabilities,
+)
 
 if TYPE_CHECKING:
     from ..prompts.resolver import PromptResolver
@@ -1609,12 +1616,19 @@ class WizardResponder:
         # made in a reply before ``finalize_turn`` (a clarification, a help
         # reply) is applied when the turn ends, as one made in the stage's
         # own reply is.
+        strategy_name = "single" if direct else self._stage_strategy_name(stage)
+        # A strategy registered after the wizard was built is judged here,
+        # before its first reply; one registered by then was judged at
+        # construction (``validate_strategy_names``).
+        refusal = stage_tool_refusal(stage.get("name", "?"), strategy_name, stage.get("tools"))
+        if refusal is not None:
+            raise refusal
         extra_context = self._build_extra_context()
         extra_context[StageCall.COMPLETION_SIGNAL] = state.lifecycle_signals.completion
         extra_context[StageCall.RESTART_SIGNAL] = state.lifecycle_signals.restart
         return StageCall(
             stage=stage,
-            strategy_name="single" if direct else self._stage_strategy_name(stage),
+            strategy_name=strategy_name,
             prompt=render_prompt(),
             tools=self.filter_tools_for_stage(stage, tools),
             metadata=metadata,
@@ -2018,17 +2032,7 @@ class WizardResponder:
         ``False`` for ``"single"`` (the manager call) and for a name the
         registry does not hold.
         """
-        from .registry import get_registry
-
-        if name == "single":
-            return False
-
-        registry = get_registry()
-        factory = registry.get_factory(name)
-        if factory is None:
-            return False
-
-        caps = factory.capabilities() if hasattr(factory, "capabilities") else None
+        caps = strategy_capabilities(name)
         return bool(caps and caps.manages_tools)
 
     def _get_max_iterations(self, stage: dict[str, Any]) -> int:

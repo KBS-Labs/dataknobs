@@ -220,8 +220,9 @@ def capabilities(cls) -> StrategyCapabilities:
 |-------|---------|-------------------|
 | `manages_sources` | `False` | DynaBot performs config-driven source construction via `add_source()`, and disables redundant `auto_context` on the knowledge base. |
 | `manages_tools` | `False` | Strategy runs its own tool execution loop. In wizard stages, collected artifact context is pre-injected into the system prompt so the LLM can see collected data without making tool calls. |
+| `ignores_tools` | `False` | Strategy never offers the tools it is given to the model (like grounded). A wizard stage that lists `tools:` under it is refused with a `ConfigurationError` naming the stage, rather than having its tools silently unused. |
 
-Set `manages_sources=True` if your strategy uses retrieval sources (like grounded/hybrid). Set `manages_tools=True` if your strategy manages its own tool execution loop (like ReAct/hybrid). Most custom strategies leave both at the default.
+Set `manages_sources=True` if your strategy uses retrieval sources (like grounded/hybrid). Set `manages_tools=True` if your strategy manages its own tool execution loop (like ReAct/hybrid). Set `ignores_tools=True` if your strategy replies without ever offering the model its tools (like grounded). Most custom strategies leave all three at the default.
 
 ### `get_source_configs()` — Custom Source Config Layout
 
@@ -280,12 +281,22 @@ async def greet(
     llm: Any,
     *,
     initial_context: dict[str, Any] | None = None,
+    tools: list[Any] | None = None,
+    tool_runner: ToolCallRunner | None = None,
     **kwargs: Any,
 ) -> Any | None:
     # Generate a greeting using the LLM
     await manager.add_message(role="user", content="Greet the user briefly.")
     return await manager.complete(**kwargs)
 ```
+
+`DynaBot.greet()` passes the bot's `tools`, a `tool_runner` for the greeting,
+and the turn's settings in `**kwargs` (`llm_config_overrides` and the caller's
+keywords); pass `**kwargs` on to every model call the greeting makes. A greeting
+that offers `tools` to the model and returns its `tool_calls` has them run by
+the bot, as a reply from `generate()` does; one that runs its own loop passes
+its reply through `tool_runner` or runs the calls itself. A template greeting
+ignores both.
 
 ### `providers()` and `set_provider()` — Internal LLM Providers
 
@@ -500,10 +511,12 @@ for every stage reply, through `from_config`, and calls `generate()` /
   retrieve onto it.
 - **`tools`** — the stage's tools, filtered by its `tools:` list. See
   [Tool calls in a stage reply](#tool-calls-in-a-stage-reply) for who runs
-  the calls the model makes.
+  the calls the model makes. A strategy that never offers them declares
+  `ignores_tools`, and a stage listing tools under it is refused.
 - **`metadata`** — the wizard snapshot persisted on the reply's node.
 - **the turn's settings** — `temperature`, `max_tokens`,
-  `llm_config_overrides` and any keywords passed to `chat()` / `stream_chat()`.
+  `llm_config_overrides` and any keywords passed to `chat()`,
+  `stream_chat()` or `greet()`.
 - **`llm`** — the bot's LLM provider.
 
 The wizard's per-reply runtime objects arrive as keyword arguments to

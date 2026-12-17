@@ -158,6 +158,14 @@ MARK_SITES: dict[tuple[str, str], int] = {
     ("dataknobs_bots/knowledge/sources/factory.py", "create_source_from_config"): 1,
     ("dataknobs_bots/knowledge/sources/factory.py", "_create_vector_kb_source"): 1,
     ("dataknobs_bots/knowledge/sources/factory.py", "_create_database_source"): 3,
+    # A wizard's construction refusals, shown through the strategy registry:
+    # each names only a stage, a strategy or a setting the config's author
+    # wrote, and fixed text.
+    ("dataknobs_bots/reasoning/wizard_types.py", "stage_tool_refusal"): 1,
+    ("dataknobs_bots/reasoning/wizard.py", "WizardReasoning._setup_artifact_static"): 1,
+    ("dataknobs_bots/reasoning/wizard.py", "WizardReasoning.from_config"): 2,
+    ("dataknobs_bots/reasoning/wizard_loader.py", "WizardConfigLoader.load_from_dict"): 2,
+    ("dataknobs_bots/reasoning/wizard_loader.py", "WizardConfigLoader._translate_transition"): 1,
 }
 
 #: Every caller of ``_naming_refusals_as_dataknobs``, by file and enclosing

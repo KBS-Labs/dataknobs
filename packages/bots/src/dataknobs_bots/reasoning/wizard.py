@@ -1125,13 +1125,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             ConfigurationError: If both ``banks`` and ``artifact`` are
                 configured.
         """
-        from dataknobs_common.exceptions import ConfigurationError
+        from dataknobs_common.exceptions import ConfigurationError, _written_by_dataknobs
 
         if self._bank_configs:
-            raise ConfigurationError(
-                "Cannot configure both 'banks' and 'artifact'. "
-                "Use artifact.sections instead of banks.",
-                context={"setting": "artifact"},
+            raise _written_by_dataknobs(
+                ConfigurationError(
+                    "Cannot configure both 'banks' and 'artifact'. "
+                    "Use artifact.sections instead of banks.",
+                    context={"setting": "artifact"},
+                )
             )
         self._artifact_config = artifact_config
         self._bank_configs = dict(artifact_config.get("sections", {}))
@@ -1815,6 +1817,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                   score_threshold: 0.8
             ```
         """
+        from dataknobs_common.exceptions import _written_by_dataknobs
+
         from .wizard_loader import WizardConfigLoader
 
         # Preserve the explicit, message-pinned error for the common
@@ -1822,7 +1826,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # otherwise surface the dataclass ``TypeError`` for the missing
         # required argument; tests pin this ``ValueError`` message.
         if isinstance(config, Mapping) and not config.get("wizard_config"):
-            raise ValueError("wizard_config is required")
+            raise _written_by_dataknobs(ValueError("wizard_config is required"))
 
         # Coerce to the typed envelope through the shared guard (parity
         # requirement — a wrong ``StructuredConfig`` subclass raises a clear
@@ -1837,7 +1841,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # it surfaces as the pinned ValueError rather than a FileNotFoundError
         # for a file literally named "<injected-fsm>".
         if not wizard_config_value or wizard_config_value == _INJECTED_FSM_SENTINEL:
-            raise ValueError("wizard_config is required")
+            raise _written_by_dataknobs(ValueError("wizard_config is required"))
 
         # Resolve relative wizard_config paths against config_base_path
         config_base_path_str = typed.config_base_path
@@ -2127,6 +2131,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         llm: Any,
         *,
         initial_context: dict[str, Any] | None = None,
+        tools: list[Any] | None = None,
+        tool_runner: ToolCallRunner | None = None,
         **kwargs: Any,
     ) -> Any | None:
         """Generate a bot-initiated greeting from the wizard's start stage.
@@ -2144,6 +2150,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         (e.g. "Welcome! What is your name?") so the user's first turn answers
         the wizard's question rather than sending a throwaway message.
 
+        The greeting is a turn: it is made with the turn's settings, offers
+        the tools the stage's ``tools:`` lists and runs the calls the model
+        makes in it, applies a ``complete_wizard`` or ``restart_wizard``
+        request made in it, and fires ``on_turn_start`` and then
+        ``on_turn_end`` (``reason="greet"``).
+
         Args:
             manager: ConversationManager or compatible manager instance
             llm: LLM provider instance
@@ -2151,17 +2163,23 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 ``wizard_state.data`` before generating the greeting.
                 These values are available to the start stage's prompt
                 template and transforms.
-            **kwargs: Additional generation parameters
+            tools: The bot's tools; the greeting offers those the stage's
+                ``tools:`` lists.
+            tool_runner: Runs the tool calls in the greeting, for a stage
+                whose strategy does not run them itself, as
+                :meth:`begin_turn`'s does.
+            **kwargs: The turn's settings, for every model call the greeting
+                makes.
 
         Returns:
             LLM response object with wizard metadata
         """
-        # Initialize fresh wizard state (restarts FSM to start stage)
-        wizard_state = self._get_wizard_state(manager)
-
-        # Merge initial context into wizard state data
-        if initial_context:
-            wizard_state.data.update(initial_context)
+        # A greeting is the start stage's reply, made as any is: it opens
+        # the turn as begin_turn does, with initial_context merged into the
+        # data its tools and turn-start hooks see.
+        wizard_state = await self._open_turn(
+            manager, kwargs, tool_runner, initial_data=initial_context
+        )
 
         logger.info(
             "Wizard greet: stage='%s', history=%s",
@@ -2171,11 +2189,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         # Get start stage metadata and generate the response
         active_fsm = self._subflows.get_active_fsm()
-
-        # Symmetric with begin_turn so bot-initiated greets inherit the
-        # ``on_turn_start`` surface — the auto-registered inbox bridge
-        # (and any consumer hooks) apply on the greeting turn too.
-        await self._fire_turn_start_hook(manager, wizard_state)
         stage = active_fsm.current_metadata
         # The strategy-level ``greeting_template`` is the start stage's
         # *default*: a start stage carrying its own wins, and this one
@@ -2197,7 +2210,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             llm,
             stage,
             wizard_state,
-            tools=[],
+            tools=tools,
         )
         response = stage_result.response
 
@@ -2230,7 +2243,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                     llm,
                     landing_stage,
                     wizard_state,
-                    tools=[],
+                    tools=tools,
                 )
                 response = stage_result.response
                 WizardResponder.prepend_messages_to_response(response, auto_advance_messages)
@@ -2240,10 +2253,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             # where the user's message was directed at the previous stage).
             wizard_state.skip_extraction = False
 
-        # Persist wizard state
-        await self._save_wizard_state(manager, wizard_state)
-
-        return response
+        # Apply what the greeting's tool calls asked, save, and end the turn.
+        return await self._end_turn_early(
+            manager, llm, wizard_state, "", response, tools, reason="greet"
+        )
 
     # =========================================================================
     # Phased Turn Protocol (PhasedReasoningProtocol)
@@ -2296,26 +2309,11 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             kwargs=kwargs,
         )
 
-        # Get or restore wizard state
-        wizard_state = self._get_wizard_state(manager)
-        wizard_state.call_settings = dict(kwargs)
-        wizard_state.tool_runner = tool_runner
-        wizard_state.lifecycle_signals = LifecycleSignals()
+        # Open the turn BEFORE the user-message read / early-return
+        # dispatch, so a turn-start hook can influence amendment /
+        # auto-restart / navigation decisions.
+        wizard_state = await self._open_turn(manager, kwargs, tool_runner)
         handle.wizard_state = wizard_state
-
-        # Clear per-turn keys from previous turn to prevent stale values
-        for key in self._per_turn_keys:
-            wizard_state.data.pop(key, None)
-            wizard_state.transient.pop(key, None)
-
-        self._publish_live_state(manager, wizard_state)
-
-        # Fire turn-start hooks AFTER the per-turn key clear (so a hook
-        # re-populating an ephemeral key isn't immediately wiped) and
-        # BEFORE the user-message read / early-return dispatch (so a
-        # hook can influence amendment / auto-restart / navigation
-        # decisions).
-        await self._fire_turn_start_hook(manager, wizard_state)
 
         # Get user message
         handle.user_message = self._get_last_user_message(manager)
@@ -3300,10 +3298,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         _active_conversation.set(_DEFAULT_CONV_KEY)
         self._ensure_slot_built()
 
-        # Clear per-turn keys from previous turn
-        for key in self._per_turn_keys:
-            state.data.pop(key, None)
-            state.transient.pop(key, None)
+        self._clear_per_turn_keys(state)
 
         # Restore FSM (and subflow FSM if applicable) to match state
         self._restore_fsm_state(state)
@@ -3637,8 +3632,9 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         """End a turn whose reply was made before ``finalize_turn``.
 
         The one exit of :meth:`begin_turn` and :meth:`process_input` for an
-        early reply: applies the turn's lifecycle requests, saves the
-        state, and fires ``on_turn_end`` with *reason*.
+        early reply, and of :meth:`greet`, which has no ``finalize_turn``:
+        applies the turn's lifecycle requests, saves the state, and fires
+        ``on_turn_end`` with *reason*.
 
         Args:
             manager: ConversationManager instance.
@@ -3677,7 +3673,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         :meth:`begin_turn` (``"amendment"`` / ``"navigation"``) and
         :meth:`process_input` (``"clarification"`` /
         ``"collection_help"`` / ``"collection_loop"`` /
-        ``"confirmation"`` / ``"validation_error"``); the stream
+        ``"confirmation"`` / ``"validation_error"``); :meth:`greet`
+        (``"greet"``); the stream
         abandonment path (``"abandoned"``); and the non-conversational
         :meth:`advance` API (``"advance"``, with ``manager=None``).
         Resolves the active subflow FSM so a turn that ended deep in
@@ -3708,6 +3705,52 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             "phase": "end",
         }
         await self._hooks.trigger_turn_end(event)
+
+    async def _open_turn(
+        self,
+        manager: Any,
+        call_settings: dict[str, Any],
+        tool_runner: ToolCallRunner | None,
+        *,
+        initial_data: dict[str, Any] | None = None,
+    ) -> WizardState:
+        """Open a conversational turn: the one start of :meth:`begin_turn` and :meth:`greet`.
+
+        Restores the wizard state and gives it the turn's settings, tool
+        runner and a fresh set of lifecycle requests; clears the previous
+        turn's per-turn keys; merges *initial_data* (a greeting's
+        ``initial_context``); publishes the state where the turn's tools
+        reach it; and fires ``on_turn_start``.
+
+        The hook fires last: after the per-turn key clear, so a hook that
+        re-populates an ephemeral key is not wiped, and after the state is
+        published, so a hook and the turn's tools see the same data.
+
+        Args:
+            manager: The turn's conversation manager.
+            call_settings: The turn's settings, for every reply call.
+            tool_runner: Runs the tool calls in the turn's replies.
+            initial_data: Values merged into the wizard data for this turn.
+
+        Returns:
+            The turn's wizard state.
+        """
+        wizard_state = self._get_wizard_state(manager)
+        wizard_state.call_settings = dict(call_settings)
+        wizard_state.tool_runner = tool_runner
+        wizard_state.lifecycle_signals = LifecycleSignals()
+        self._clear_per_turn_keys(wizard_state)
+        if initial_data:
+            wizard_state.data.update(initial_data)
+        self._publish_live_state(manager, wizard_state)
+        await self._fire_turn_start_hook(manager, wizard_state)
+        return wizard_state
+
+    def _clear_per_turn_keys(self, wizard_state: WizardState) -> None:
+        """Drop the previous turn's values of the ``per_turn_keys`` setting."""
+        for key in self._per_turn_keys:
+            wizard_state.data.pop(key, None)
+            wizard_state.transient.pop(key, None)
 
     def _publish_live_state(self, manager: Any, wizard_state: WizardState) -> None:
         """Publish this turn's wizard state where a tool can reach it.

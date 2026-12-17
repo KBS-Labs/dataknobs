@@ -290,6 +290,7 @@ def _turn_call_parameters() -> dict[str, str]:
         ("ReasoningStrategy.generate", ReasoningStrategy.generate),
         ("ReasoningStrategy.stream_generate", ReasoningStrategy.stream_generate),
         ("PhasedReasoningProtocol.begin_turn", PhasedReasoningProtocol.begin_turn),
+        ("ReasoningStrategy.greet", ReasoningStrategy.greet),
     ):
         for name, parameter in inspect.signature(method).parameters.items():
             if name == "self" or parameter.kind in (
@@ -2029,7 +2030,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         re-call) passes them on, so they cannot differ:
 
         - ``llm_config_overrides``: ``temperature`` / ``max_tokens`` given to
-          :meth:`chat` or :meth:`stream_chat` are applied; giving one with a
+          :meth:`chat`, :meth:`stream_chat` or :meth:`greet` are applied; giving one with a
           different value in ``llm_config_overrides`` too is refused, since one
           call cannot have two. Otherwise the bot's
           :attr:`default_temperature` / :attr:`default_max_tokens` apply, unless
@@ -2056,7 +2057,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 else "so a keyword of that name cannot reach the provider"
             )
             raise ValidationError(
-                f"{name!r} cannot be given to chat or stream_chat as a keyword: it names a "
+                f"{name!r} cannot be given to chat, stream_chat or greet as a keyword: it names a "
                 f"parameter of {reserved[name]}, which the bot passes itself; {where}."
             )
         merged = dict(turn.llm_config_overrides or {})
@@ -2901,6 +2902,10 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         *,
         initial_context: dict[str, Any] | None = None,
         plugin_data: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        llm_config_overrides: dict[str, Any] | None = None,
+        **kwargs: Any,
     ) -> str | None:
         """Generate a bot-initiated greeting before the user speaks.
 
@@ -2910,6 +2915,12 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
 
         No user message is added to conversation history — the greeting
         is a bot-initiated assistant message only.
+
+        A greeting is made as a :meth:`chat` turn's reply is: with the same
+        settings (the caller's, else the bot's defaults), offering the
+        bot's tools to the strategy, and running the tool calls in a reply
+        the strategy does not run itself. A wizard's greeting is its start
+        stage's reply, so it offers the tools the stage's ``tools:`` lists.
 
         Args:
             context: Bot execution context
@@ -2924,9 +2935,22 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 When ``reasoning_strategy`` is ``None``, no turn is
                 initiated but ``finally_turn`` still fires if
                 ``plugin_data`` was provided, ensuring cleanup.
+            temperature: Temperature for the greeting's LLM calls, as for
+                :meth:`chat`. ``0`` is honoured. Unset, the bot's
+                configured temperature applies, or none is sent.
+            max_tokens: Token budget for the greeting's LLM calls, likewise.
+            llm_config_overrides: Per-call LLM config overrides, as for
+                :meth:`chat`.
+            **kwargs: Passed to the provider on every LLM call that makes
+                the greeting, as for :meth:`chat`. A keyword naming a
+                parameter the bot passes itself raises ``ValidationError``.
 
         Returns:
             Greeting string, or None if the bot does not support greetings
+
+        Raises:
+            ValidationError: A setting is refused, as by :meth:`chat`.
+                Raised before the turn starts: no middleware runs.
 
         Note:
             Middleware lifecycle for greet: ``on_turn_start(turn)`` and
@@ -2948,43 +2972,49 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 print(f"Bot says: {greeting}")
             ```
         """
-        if not self.reasoning_strategy:
-            if plugin_data is not None:
-                turn = TurnState(
-                    mode=TurnMode.GREET,
-                    message="",
-                    context=context,
-                    plugin_data=plugin_data,
-                )
-                await self._call_finally_turn_middleware(turn)
-            return None
-
         turn = TurnState(
             mode=TurnMode.GREET,
             message="",
             context=context,
             initial_context=initial_context,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            llm_config_overrides=llm_config_overrides,
             plugin_data=plugin_data or {},
         )
+        # Judged before anything else, as in ``chat``: a refused setting is an
+        # error in the call, not in a turn, so no middleware hears of it.
+        turn.call_settings = self._turn_call_settings(turn, kwargs)
+        if not self.reasoning_strategy:
+            if plugin_data is not None:
+                await self._call_finally_turn_middleware(turn)
+            return None
+
         try:
             await self._prepare_turn(turn)
 
+            # One deadline for the greeting's tool calls, as a chat turn
+            # has: every stage reply it makes (the start stage's, the one
+            # auto-advance lands on) runs to it, not to a clock of its own.
+            turn.tool_loop_deadline = time.monotonic() + self._tool_loop_timeout
             response = await self.reasoning_strategy.greet(
                 manager=turn.manager,
                 llm=self.llm,
                 initial_context=initial_context,
+                tools=list(self.tool_registry) or None,
+                tool_runner=_TurnToolRunner(self, turn),
+                **turn.call_settings,
             )
 
             if response is None:
                 return None
 
             turn.response = response
+            # A greeting's reply still carrying calls was cut off by the
+            # loop's cap or budget; _finalize_turn answers its tool_use, so
+            # the user's first turn sends paired history.
+            self._note_unrun_calls(turn, response)
             turn.response_content = self._extract_response_content(response)
-            # Note: greet responses are not checked for tool_calls.
-            # Greetings are bot-initiated and strategies are not expected
-            # to request tool calls during greet.  If this assumption
-            # changes, add the tool execution loop here (matching
-            # chat/stream_chat).
             turn.populate_from_response(response, self.llm)
             await self._finalize_turn(turn)
             return turn.response_content

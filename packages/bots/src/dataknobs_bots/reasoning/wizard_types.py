@@ -38,6 +38,7 @@ from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from dataknobs_common.copying import copy_structure
+from dataknobs_common.exceptions import ConfigurationError, _written_by_dataknobs
 from dataknobs_common.imports import resolve_class
 from dataknobs_common.serialization import (
     sanitize_and_report,
@@ -46,7 +47,7 @@ from dataknobs_common.serialization import (
 )
 from dataknobs_common.structured_config import StructuredConfig
 
-from .base import TurnHandle
+from .base import StrategyCapabilities, TurnHandle
 from .observability import TransitionRecord, WizardTaskList
 from .wizard_grounding import MergeFilter
 from .wizard_utils import word_in_text
@@ -1441,19 +1442,129 @@ class NavigationConfig(StructuredConfig):
 # =========================================================================
 
 
+def strategy_capabilities(name: str) -> StrategyCapabilities | None:
+    """The capabilities of the strategy registered as *name*.
+
+    Read from the registered class, so no instance is made. ``None`` for
+    ``"single"`` (a stage reply made with the manager, which has no
+    strategy) and for a name the registry does not hold.
+
+    Args:
+        name: A stage's strategy name, lower-cased.
+
+    Returns:
+        The class's :class:`~dataknobs_bots.reasoning.base.StrategyCapabilities`,
+        or ``None``.
+    """
+    from .registry import get_registry
+
+    if name == "single":
+        return None
+    factory = get_registry().get_factory(name)
+    if factory is None or not hasattr(factory, "capabilities"):
+        return None
+    capabilities: StrategyCapabilities = factory.capabilities()
+    return capabilities
+
+
+def stage_tool_refusal(
+    stage_name: str,
+    strategy_name: str,
+    tools: Sequence[str] | None,
+) -> ConfigurationError | None:
+    """The refusal of a stage that lists tools its strategy never offers.
+
+    A strategy declaring ``ignores_tools`` (``grounded``) replies without
+    offering the model the tools it is given, so a stage listing
+    ``tools:`` under it would have them silently unused. Checked at wizard
+    construction (:func:`validate_strategy_names`) for a strategy
+    registered by then, and before the stage's reply for one registered
+    later.
+
+    Args:
+        stage_name: The stage's name.
+        strategy_name: The stage's strategy name, lower-cased: its
+            ``reasoning``, or the wizard's ``tool_reasoning`` default.
+        tools: The stage's ``tools:`` list.
+
+    Returns:
+        The error to raise, or ``None`` when the stage lists no tools or
+        its strategy offers them (or is not registered yet).
+    """
+    if not tools:
+        return None
+    capabilities = strategy_capabilities(strategy_name)
+    if capabilities is None or not capabilities.ignores_tools:
+        return None
+    # Names only the stage and strategy the config's author wrote, so it is
+    # shown through the strategy registry as itself.
+    return _written_by_dataknobs(
+        ConfigurationError(
+            f"Wizard stage '{stage_name}' lists tools, but its strategy "
+            f"'{strategy_name}' never offers tools to the model, so they would go "
+            "unused. Remove the stage's 'tools:', or use 'reasoning: hybrid' or "
+            "'reasoning: react', which offer them.",
+            context={"stage": stage_name, "strategy": strategy_name},
+        )
+    )
+
+
+def _every_stage(wizard_fsm: WizardFSM) -> list[tuple[str, str, dict[str, Any]]]:
+    """Each stage of the wizard and of every subflow it reaches, once.
+
+    Returns ``(location, stage name, stage metadata)`` triples, the location
+    naming the subflow for a subflow's stage. A subflow named twice, or by
+    one of its own subflows, is visited once.
+    """
+    stages: list[tuple[str, str, dict[str, Any]]] = []
+    seen: set[int] = set()
+
+    def visit(fsm: WizardFSM, prefix: str) -> None:
+        if id(fsm) in seen:
+            return
+        seen.add(id(fsm))
+        for name, meta in fsm.stages.items():
+            stages.append((f"{prefix}stage '{name}'", name, meta or {}))
+        for sub_name in fsm.subflow_names:
+            sub = fsm.get_subflow(sub_name)
+            if sub is not None:
+                visit(sub, f"subflow '{sub_name}' ")
+
+    visit(wizard_fsm, "")
+    return stages
+
+
 def validate_strategy_names(
     default_reasoning: str,
     wizard_fsm: WizardFSM,
 ) -> None:
-    """Warn at config-load time if strategy names are unregistered.
+    """Check a wizard's stage strategy names at config-load time.
 
-    This catches typos in built-in strategy names early rather than
-    failing at runtime when the wizard first enters the misconfigured
-    stage.  3rd-party strategies registered after wizard construction
-    will produce false-positive warnings — the actual resolution at
-    stage entry time will find them.
+    Warns if a name is unregistered. This catches typos in built-in
+    strategy names early rather than failing at runtime when the wizard
+    first enters the misconfigured stage.  3rd-party strategies
+    registered after wizard construction will produce false-positive
+    warnings — the actual resolution at stage entry time will find them.
+
+    Refuses a stage that lists tools under a registered strategy that
+    never offers them (:func:`stage_tool_refusal`), whether the stage
+    names the strategy or takes the wizard's ``tool_reasoning`` default.
+
+    Both checks cover the stages of every subflow the wizard reaches, which
+    take the wizard's default as its own stages do.
+
+    Raises:
+        ConfigurationError: A stage lists tools its strategy ignores.
     """
     from .registry import get_registry
+
+    stages = _every_stage(wizard_fsm)
+    for _location, state_name, meta in stages:
+        # A subflow's stage takes the wizard's default too, as its reply does.
+        strategy = (meta.get("reasoning") or default_reasoning).lower()
+        refusal = stage_tool_refusal(state_name, strategy, meta.get("tools"))
+        if refusal is not None:
+            raise refusal
 
     registry = get_registry()
     names_to_check: list[tuple[str, str]] = []
@@ -1461,10 +1572,10 @@ def validate_strategy_names(
     if default_reasoning.lower() != "single":
         names_to_check.append((default_reasoning, "wizard settings.tool_reasoning"))
 
-    for state_name, meta in wizard_fsm.stages.items():
-        stage_reasoning = meta.get("reasoning") if meta else None
+    for location, _state_name, meta in stages:
+        stage_reasoning = meta.get("reasoning")
         if stage_reasoning and stage_reasoning.lower() != "single":
-            names_to_check.append((stage_reasoning, f"stage '{state_name}'.reasoning"))
+            names_to_check.append((stage_reasoning, f"{location}.reasoning"))
 
     for name, location in names_to_check:
         if not registry.is_registered(name.lower()):

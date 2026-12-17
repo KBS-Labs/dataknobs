@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from dataknobs_common.registry import create_surfacing
+
 if TYPE_CHECKING:
     from dataknobs_bots.prompts.resolver import PromptResolver
 
@@ -268,7 +270,19 @@ def create_reasoning_from_config(
 
     Raises:
         NotFoundError: If strategy type is not registered.
-        OperationError: If strategy factory raises an exception.
+        ConfigurationError: A refusal dataknobs wrote while building the
+            strategy (a wizard stage listing tools its strategy ignores,
+            ``banks`` with ``artifact``), as itself, with its words; or a
+            bounded stand-in for a ``ConfigurationError`` a strategy's
+            factory raised in its own words.
+        ValueError: Likewise for a ``ValueError`` (``wizard_config is
+            required``, a wizard with no stages); a factory's own is a
+            bounded :class:`~dataknobs_common.exceptions.FactoryValueError`.
+        OperationError: If a factory fails some other way. A factory's
+            own error is bounded to the strategy's name and the error's
+            type, as :func:`~dataknobs_common.registry.create_surfacing`
+            bounds it, because its text can carry what it was handed. The
+            originating exception is on ``__cause__``.
 
     Example:
         ```python
@@ -285,7 +299,9 @@ def create_reasoning_from_config(
         strategy = create_reasoning_from_config(config, knowledge_base=kb)
         ```
     """
-    return get_registry().create(
+    return create_surfacing(
+        get_registry(),
+        subject="reasoning strategy",
         config=config,
         knowledge_base=knowledge_base,
         prompt_resolver=prompt_resolver,

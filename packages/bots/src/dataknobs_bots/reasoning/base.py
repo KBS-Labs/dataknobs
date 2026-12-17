@@ -58,10 +58,16 @@ class StrategyCapabilities:
             (react/hybrid).  When ``True``, wizard stages pre-inject
             collected artifact context so the LLM doesn't need tool
             calls to discover what data has been collected.
+        ignores_tools: Strategy never offers the tools it is given to the
+            model (grounded).  A wizard stage that lists ``tools:`` under
+            such a strategy is refused, at wizard construction or at the
+            stage's first reply, rather than having its tools silently
+            unused.
     """
 
     manages_sources: bool = False
     manages_tools: bool = False
+    ignores_tools: bool = False
 
 
 @dataclass
@@ -676,6 +682,8 @@ class ReasoningStrategy(ABC):
         llm: Any,
         *,
         initial_context: dict[str, Any] | None = None,
+        tools: list[Any] | None = None,
+        tool_runner: ToolCallRunner | None = None,
         **kwargs: Any,
     ) -> Any | None:
         """Generate an initial bot greeting before the user speaks.
@@ -683,7 +691,8 @@ class ReasoningStrategy(ABC):
         The default implementation renders ``greeting_template`` (if set)
         with ``initial_context`` variables using Jinja2 and returns the
         result as an ``LLMResponse``.  Returns ``None`` when no template
-        is configured.
+        is configured.  A template greeting makes no model call, so it
+        ignores ``tools`` and ``tool_runner``.
 
         ``WizardReasoning`` overrides this with FSM-driven generation from
         the wizard's start stage, and reads ``greeting_template`` as that
@@ -695,7 +704,13 @@ class ReasoningStrategy(ABC):
             initial_context: Optional dict of data available as Jinja2
                 template variables (e.g. ``{"user_name": "Alice"}``
                 makes ``{{ user_name }}`` resolve to ``"Alice"``).
-            **kwargs: Additional generation parameters
+            tools: The bot's tools, which a greeting made with a model call
+                may offer, as :meth:`generate` does.
+            tool_runner: Runs the tool calls in a greeting the strategy
+                does not run itself, as
+                :meth:`PhasedReasoningProtocol.begin_turn`'s does.
+            **kwargs: The turn's settings (``llm_config_overrides`` and the
+                caller's keywords), for every model call the greeting makes.
 
         Returns:
             LLMResponse if a greeting was generated, or None
