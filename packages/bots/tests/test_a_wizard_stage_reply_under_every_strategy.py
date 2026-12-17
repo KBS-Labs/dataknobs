@@ -107,6 +107,16 @@ async def test_a_stage_replies_with_its_prompt_and_the_turn_s_settings(
     assert await _problems(reasoning, stream=stream) == []
 
 
+def test_the_guard_covers_every_built_in_strategy() -> None:
+    """The list above comes from the registry when the file is collected.
+
+    A registry that came up empty would leave only ``single`` to test, and
+    the guard would pass while checking none of the strategies it exists
+    for.
+    """
+    assert {"single", "simple", "react", "grounded", "hybrid"} <= set(STAGE_STRATEGIES)
+
+
 class _DropsTheStagePrompt(SimpleReasoning):
     """Replies on the conversation's own system prompt, as hybrid once did."""
 
