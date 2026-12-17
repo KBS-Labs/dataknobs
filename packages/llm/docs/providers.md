@@ -1439,6 +1439,47 @@ still run past the window, because the server shifts its context as it
 generates.
 <!-- --8<-- [end:prompt-overflow] -->
 
+## What a response reports, streamed or not
+
+A stream's final chunk (`is_final=True`) reports what `complete` returns for
+the same call: `model`, `usage`, `finish_reason`, `truncated`, `tool_calls`,
+`cost_usd` and `metadata`. Every provider builds it from the whole answer with
+`LLMStreamResponse.final_from(response)`, so streaming loses nothing a buffered
+call would have reported. Only `content` is not repeated, because the deltas
+carry it.
+
+`model` is the model that answered:
+
+- **OpenAI and Anthropic** report the snapshot that served the request. An
+  alias such as `gpt-4o` or `claude-sonnet-4-5` comes back as a dated name.
+- **Bedrock**'s Converse API names no model, so the response carries the
+  requested model id.
+- **Ollama** reports the installed tag the request was bound to.
+
+Each provider also keeps these `metadata` keys:
+
+| Provider | Key | What it holds |
+|---|---|---|
+| OpenAI | `system_fingerprint` | The backend configuration that served the request, when the server sends one. |
+| Anthropic, Bedrock | `raw_finish_reason` | The vendor's stop reason, when it differs from the normalized `finish_reason`. |
+| Ollama | `total_duration`, `load_duration`, `prompt_eval_duration`, `eval_duration` | Where the request's time went, in nanoseconds: the whole request, loading the model, evaluating the prompt, and generating the reply. |
+| Ollama | `prompt_eval_cached_count` | Prompt tokens served from the server's cache. `usage["prompt_tokens"]` includes them. |
+
+Ollama's names and units are the server's own. A field the server did not send
+is `None`.
+
+```python
+response = await llm.complete("Summarize this.")
+timing = response.metadata
+cold_start_ms = timing["load_duration"] / 1e6
+generation_ms = timing["eval_duration"] / 1e6
+```
+
+An OpenAI stream asks for its usage with `stream_options={"include_usage":
+True}`. The usage arrives after the chunk carrying `finish_reason`, so the
+final chunk is sent once the stream has ended. An OpenAI-compatible server
+behind `api_base` must accept `stream_options`.
+
 ## Response truncation signal
 
 When a provider cuts generation off at the token budget, the response is
