@@ -16,7 +16,9 @@ from ..base import (
     LLMResponse,
     LLMStreamResponse,
     ModelCapability,
+    ModelConstraints,
 )
+from ..model_profile import ModelBuild, ModelPricing
 
 _T = TypeVar("_T")
 
@@ -252,6 +254,30 @@ class SyncProviderAdapter(SyncBridgeAdapter):
     def get_capabilities(self) -> List[ModelCapability]:
         """Get capabilities synchronously."""
         return self.async_provider.get_capabilities()
+
+    # The other profile accessors (``profile_detection.PROFILE_ACCESSORS``)
+    # await nothing either, so like ``get_capabilities`` they are read
+    # directly rather than across the bridge. Only the refresh does I/O.
+
+    def get_constraints(self, config: LLMConfig | None = None) -> ModelConstraints:
+        """The async provider's request-shape constraints."""
+        return self.async_provider.get_constraints(config)
+
+    def get_pricing(self, model: str | None = None) -> ModelPricing | None:
+        """The async provider's pricing for *model* (default: the configured one)."""
+        return self.async_provider.get_pricing(model)
+
+    def get_model_build(self, model: str | None = None) -> ModelBuild | None:
+        """The async provider's build of *model* (default: the configured one)."""
+        return self.async_provider.get_model_build(model)
+
+    def refresh_model_metadata(self) -> None:
+        """Refresh the async provider's model metadata, on the adapter's bridge.
+
+        On the bridge because the poll runs on the provider's HTTP session,
+        which belongs to the bridge's loop (see :meth:`_aclose_inner`).
+        """
+        return self._run(self.async_provider.refresh_model_metadata())
 
     def embedding_variant(self) -> str | None:
         """What, besides the model and width, decides the vectors; the async provider's."""

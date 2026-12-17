@@ -883,8 +883,8 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
             collected.append(model_obj)
         return collected
 
-    async def refresh_model_limits(self) -> None:
-        """Force an immediate refresh of the cached per-model output ceilings.
+    async def refresh_model_metadata(self) -> None:
+        """Force an immediate refresh of the Models-API metadata cache.
 
         Public entry point for a consumer that prefers to drive freshness on
         their own schedule instead of relying on the TTL. Bypasses the TTL gate
@@ -895,6 +895,15 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if not self._is_initialized:
             await self.initialize()
         await self._live_source.force_refresh()
+
+    async def refresh_model_limits(self) -> None:
+        """Force an immediate refresh of the cached per-model output ceilings.
+
+        The ceilings come from the same Models-API cache every other live
+        facet does, so this is :meth:`refresh_model_metadata` under the name
+        it had first.
+        """
+        await self.refresh_model_metadata()
 
     def _profile_resolver(self, config: LLMConfig) -> LayeredModelProfileResolver:
         """Compose the Anthropic profile resolver for *config*.

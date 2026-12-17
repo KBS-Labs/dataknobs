@@ -387,15 +387,17 @@ class TestAgainstTheServer:
         await provider.initialize()
         try:
             response = await provider.complete(_LIVE_PROMPT)
-            async with provider._session.get(f"{provider.base_url}/api/ps") as ps:
-                loaded = await ps.json()
         finally:
             await provider.close()
         assert "pelican" in response.content.lower()
         assert "prompt_truncated" not in response.metadata
-        # The body said 8192; only the server can say it loaded that.
-        [entry] = [m for m in loaded["models"] if m["name"] == _LIVE_MODEL]
-        assert entry["context_length"] >= 8192
+        # The body said 8192; only the server can say the window held the whole
+        # prompt. It counts what it evaluated for this request, which a smaller
+        # window would have cut (to about 1,000 tokens at 2048). /api/ps is not
+        # asked: it is server-wide, and another request reloading the model at
+        # a different window takes it off that list.
+        assert response.usage is not None
+        assert response.usage["prompt_tokens"] > 2048
 
     @STREAM
     async def test_truncate_answers_and_says_the_prompt_was_cut(self, stream: bool) -> None:
