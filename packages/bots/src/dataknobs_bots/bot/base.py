@@ -2747,7 +2747,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                       anything else must be a parameter the provider can send,
                       or it is refused by name. A keyword that names a
                       parameter the bot passes itself (``metadata``, ``tools``,
-                      ...) raises ``ValidationError``.
+                      ...) raises ``ValidationError``. Either refusal is
+                      raised before the turn starts: no middleware runs, and
+                      nothing is added to the conversation.
 
         Returns:
             Bot response as string
@@ -2786,8 +2788,10 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             llm_config_overrides=llm_config_overrides,
             plugin_data=plugin_data or {},
         )
+        # Judged before the try: a refused setting is an error in the call,
+        # not in a turn, so no middleware hears of it.
+        turn.call_settings = self._turn_call_settings(turn, kwargs)
         try:
-            turn.call_settings = self._turn_call_settings(turn, kwargs)
             await self._prepare_turn(turn)
 
             # Branch on phased reasoning support.  Strategies that
@@ -2973,7 +2977,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                       anything else must be a parameter the provider can send,
                       or it is refused by name. A keyword that names a
                       parameter the bot passes itself (``metadata``, ``tools``,
-                      ...) raises ``ValidationError``.
+                      ...) raises ``ValidationError``. Either refusal is
+                      raised before the turn starts: no middleware runs, and
+                      nothing is added to the conversation.
 
         Yields:
             LLMStreamResponse objects with ``.delta`` (text), ``.is_final``,
@@ -3035,11 +3041,13 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             llm_config_overrides=llm_config_overrides,
             plugin_data=plugin_data or {},
         )
+        # Judged before the try: a refused setting is an error in the call,
+        # not in a turn, so no middleware hears of it.
+        turn.call_settings = self._turn_call_settings(turn, kwargs)
         streaming_error: Exception | None = None
         stream_fully_consumed = False
 
         try:
-            turn.call_settings = self._turn_call_settings(turn, kwargs)
             await self._prepare_turn(turn)
 
             # Track tool_calls across streaming rounds so the tool

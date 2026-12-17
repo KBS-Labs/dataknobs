@@ -597,15 +597,16 @@ others: an unset one is left to the provider, so a model's own default applies
 (Anthropic, whose API requires a token budget, sends its own). For one turn,
 `chat()` and `stream_chat()` take `temperature=` and `max_tokens=`, or the same
 fields in `llm_config_overrides`; `0` is a setting, not an absence. Giving one
-field both ways with different values raises `ValidationError`, before the
-user's message is added to the conversation.
+field both ways with different values raises `ValidationError`.
 
 Any other keyword given to `chat()` or `stream_chat()` is passed to the
 provider with the meaning it has there: a config field (`seed`, `top_p`, ...)
 is a per-call override, a parameter the provider's API takes is sent as one,
 and anything else is refused by name with `ValidationError`. A keyword that
 names a parameter the bot passes itself (`metadata`, `tools`, `branch_name`,
-`system_prompt_override`, `manager`, `llm`) is refused before the turn starts.
+`system_prompt_override`, `manager`, `llm`) is refused. Either refusal is
+raised before the turn starts: no middleware runs, and the user's message is
+not added to the conversation.
 
 These settings reach every LLM call that produces the turn's reply, on every
 strategy: the re-call after a tool runs, each of a wizard's replies (a stage's,

@@ -17,6 +17,7 @@ from typing import Any, ClassVar
 
 import pytest
 
+from dataknobs_bots.middleware.base import Middleware
 from dataknobs_bots.testing import BotTestHarness, WizardConfigBuilder
 from dataknobs_common.exceptions import ValidationError
 from dataknobs_llm.testing import text_response, tool_call_response
@@ -35,6 +36,26 @@ class _LookupTool(Tool):
 
     async def execute(self, **kwargs: Any) -> Any:
         return {"found": "it"}
+
+
+class _HookRecorder(Middleware):
+    """Records the name of every hook the bot calls, in order."""
+
+    def __init__(self) -> None:
+        self.hooks: list[str] = []
+
+    async def on_turn_start(self, turn: Any) -> str | None:
+        self.hooks.append("on_turn_start")
+        return None
+
+    async def before_message(self, message: str, context: Any) -> None:
+        self.hooks.append("before_message")
+
+    async def on_error(self, error: Exception, message: str, context: Any) -> None:
+        self.hooks.append("on_error")
+
+    async def finally_turn(self, turn: Any) -> None:
+        self.hooks.append("finally_turn")
 
 
 def _config(strategy: str | None, **llm: Any) -> dict[str, Any]:
@@ -191,6 +212,33 @@ class TestARefusedSettingWritesNothing:
             await harness.bot.chat("again", harness.context)
             sent = [m.content for m in harness.provider.get_last_call()["messages"]]  # type: ignore[index]
             assert "hi" not in sent and "again" in sent
+
+    @pytest.mark.parametrize(
+        "refused",
+        [
+            {"temperature": 0.2, "llm_config_overrides": {"temperature": 0.5}},
+            {"metadata": {"k": "v"}},
+        ],
+        ids=["conflicting-fields", "reserved-keyword"],
+    )
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_no_middleware_hears_of_it(self, stream: bool, refused: dict[str, Any]) -> None:
+        """A refused setting is an error in the call, not in a turn.
+
+        It is raised before any middleware runs, so no middleware sees an
+        ``on_error`` or a ``finally_turn`` for a turn whose ``on_turn_start``
+        it never saw.
+        """
+        recorder = _HookRecorder()
+        async with await BotTestHarness.create(
+            bot_config=_config("simple"), main_responses=["ok"], middleware=[recorder]
+        ) as harness:
+            with pytest.raises(ValidationError):
+                await _turn(harness, stream=stream, **refused)
+            assert recorder.hooks == []
+            await _turn(harness, stream=stream)
+            assert recorder.hooks[0] == "on_turn_start"
+            assert recorder.hooks[-1] == "finally_turn"
 
 
 class TestACallersKeyword:

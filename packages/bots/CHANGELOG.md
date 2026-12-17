@@ -345,7 +345,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extraction, keep the provider's configuration. A configured default the
   provider was built with is not sent again as an override. Giving a field as
   an argument and in `llm_config_overrides` with different values raises
-  `ValidationError`, before the user's message is added to the conversation.
+  `ValidationError` before the turn starts: no middleware runs, and the
+  user's message is not added to the conversation.
 
 - **Breaking: a keyword given to `DynaBot.chat()` or `stream_chat()` reaches
   every LLM call that produces the reply.** `chat()` accepted keywords and
@@ -357,7 +358,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   turn's first LLM call. A keyword that names a parameter the bot passes
   itself (`metadata`, `tools`, `branch_name`, `system_prompt_override`,
   `manager`, `llm`) raises `ValidationError` naming the collision before the
-  turn starts.
+  turn starts, as a conflicting field does.
 
 - **Every aware timestamp bots writes reads `dataknobs_common.clock`**, so
   `use_clock` fixes it in a test: artifacts, their provenance and revisions,
