@@ -2283,6 +2283,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         # Get or restore wizard state
         wizard_state = self._get_wizard_state(manager)
+        wizard_state.call_settings = dict(kwargs)
         handle.wizard_state = wizard_state
 
         # Clear per-turn keys from previous turn to prevent stale values
@@ -2515,6 +2516,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 system_prompt_override=enhanced + help_context,
                 tools=self._response.filter_tools_for_stage(stage, tools),
                 metadata=wizard_snapshot,
+                **wizard_state.call_settings,
             )
             self._response.add_wizard_metadata(response, wizard_state, stage)
             await self._save_wizard_state(manager, wizard_state)

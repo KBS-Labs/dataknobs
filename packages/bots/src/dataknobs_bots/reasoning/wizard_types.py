@@ -507,6 +507,11 @@ class WizardState:
             Persisted (not transient) because it must survive state
             serialization between the auto-advance turn and the user's
             next reply.
+        call_settings: The settings this turn's LLM calls are made with
+            (``llm_config_overrides`` and the caller's keywords), as
+            :meth:`WizardReasoning.begin_turn` received them. Every call that
+            produces a reply passes them on. Never persisted: they belong to
+            one turn, and the state is rebuilt from storage at the next.
     """
 
     current_stage: str
@@ -520,6 +525,7 @@ class WizardState:
     tasks: WizardTaskList = field(default_factory=WizardTaskList)
     subflow_stack: list[SubflowContext] = field(default_factory=list)
     skip_extraction: bool = False
+    call_settings: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Seed history with current_stage when constructed with empty history.

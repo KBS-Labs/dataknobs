@@ -713,6 +713,7 @@ class WizardNavigator:
                 "Kindly explain we can't go back further and continue with "
                 "the current step."
             ),
+            **state.call_settings,
         )
 
     async def _execute_skip(
@@ -747,6 +748,7 @@ class WizardNavigator:
                     "Kindly explain the step cannot be skipped and ask for the "
                     "information needed."
                 ),
+                **state.call_settings,
             )
 
         _, auto_advance_messages = await self.navigate_skip(

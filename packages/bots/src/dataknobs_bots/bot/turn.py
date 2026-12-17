@@ -59,6 +59,11 @@ class TurnState:
     max_tokens: int | None = None
     llm_config_overrides: dict[str, Any] | None = None
     initial_context: dict[str, Any] | None = None  # greet only
+    # The settings every LLM call of the turn is made with: the merged
+    # ``llm_config_overrides`` (omitted when empty) plus the caller's other
+    # keywords. Built once by ``DynaBot._turn_call_settings`` before the turn
+    # touches the conversation; empty for a greeting.
+    call_settings: dict[str, Any] = field(default_factory=dict)
 
     # --- Pipeline state (set during execution) ---
     manager: Any = None  # ConversationManager, set by _prepare_turn

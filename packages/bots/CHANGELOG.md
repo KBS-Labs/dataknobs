@@ -336,13 +336,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model's defaults; an unset one is now left to the provider, and
   `default_temperature` / `default_max_tokens` are `None` unless configured.
   `temperature=0` and `max_tokens=0` given to `chat()` or `stream_chat()`
-  are applied rather than read as unset. With no strategy, `simple` or
-  `react`, every LLM call a turn makes, the first and each re-call after a
-  tool runs, carries the same settings through `llm_config_overrides`; the
-  `wizard` strategy does not yet pass them on. A configured default the
+  are applied rather than read as unset. Every LLM call that produces a
+  turn's reply carries the same settings through `llm_config_overrides`, on
+  every strategy: the first, each re-call after a tool runs, every reply a
+  wizard gives (a stage's, help, back and skip, clarification, validation,
+  restart offers, template assists) and every call a wizard stage's own
+  strategy makes. Generating a response template's variables, and
+  extraction, keep the provider's configuration. A configured default the
   provider was built with is not sent again as an override. Giving a field as
   an argument and in `llm_config_overrides` with different values raises
-  `ValidationError`.
+  `ValidationError` before the turn starts: no middleware runs, and the
+  user's message is not added to the conversation.
+
+- **Breaking: a keyword given to `DynaBot.chat()` or `stream_chat()` reaches
+  every LLM call that produces the reply.** `chat()` accepted keywords and
+  dropped them, and `stream_chat()` passed them on only with no reasoning
+  strategy, and then to the first call only. They now go to the provider on
+  every such call, on every strategy, with the meaning they have there: a
+  config field is a per-call override, a parameter the provider's API takes
+  is sent, and anything else raises `ValidationError` naming it from the
+  turn's first LLM call. A keyword that names a parameter the bot passes
+  itself (`metadata`, `tools`, `branch_name`, `system_prompt_override`,
+  `manager`, `llm`) raises `ValidationError` naming the collision before the
+  turn starts, as a conflicting field does.
 
 - **Every aware timestamp bots writes reads `dataknobs_common.clock`**, so
   `use_clock` fixes it in a test: artifacts, their provenance and revisions,
