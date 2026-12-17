@@ -375,8 +375,9 @@ words only: a retrieval over it finds nothing the rest of the text said, and
 nothing on the vector shows it. Any other value is a `ValidationError` when the
 config is built. The key reaches the provider through every config form,
 including the legacy flat one, and `dataknobs-bots`' `build_embedding_config`
-takes it as `embedding_overflow=`. It is named for embeddings on purpose: it
-says nothing about chat.
+takes it as `embedding_overflow=`. It is named for embeddings on purpose: a chat
+prompt longer than the window is `prompt_overflow`'s (see
+[A prompt longer than the window](#a-prompt-longer-than-the-window)).
 
 **Honoured or refused, never ignored** — the width rule again. A provider that
 cannot be told to truncate refuses `"truncate"` by name on the first `embed()`,
@@ -951,7 +952,9 @@ and `num_predict: -1` means unlimited output — no ceiling to clamp).
 The binding replaces the hardcoded capability-substring lists that rotted each
 release: modern families the old lists missed (`llama4`, `gpt-oss`, `qwen3`, …)
 are now tool/vision-detected from the server's own report, `max_input_tokens` is
-populated from the reported context window (previously dead for Ollama), and
+populated from the reported context window (previously dead for Ollama), or from
+`options["num_ctx"]` where that is smaller (see
+[Ollama: `num_ctx`](#ollama-num_ctx)), and
 `validate_model` reads the resolved `available` facet (installed → `True`;
 not-installed / unreachable → `False`), force-refreshing the live cache first so
 a model pulled since the last request is seen immediately (an authoritative
@@ -1115,11 +1118,14 @@ rejected sampling parameter, a malformed request) remains a plain
 `ValidationError`.
 
 Ollama is the one vendor that reports an overflow on another status: its
-embedding endpoint answers an over-long text with a **500** (`the input length
-exceeds the context length`), so `OllamaProvider.embed()` raises
-`ContextLengthExceededError` for it. A 500 alone is not enough — Ollama also
-answers a completion model asked to embed with a 500, and that stays an
-`OperationError` — the marker decides. If you catch `OperationError` around
+embedding endpoint answers an over-long text with a **400**, or a **413** when the
+text fits the model's trained window but not the server's micro-batch, with the
+same body (`the input length exceeds the context length`; Ollama 0.40.11), so
+`OllamaProvider.embed()` raises `ContextLengthExceededError` for either. A 413
+alone is not enough — the marker decides, so one without it stays an
+`OperationError`. Its chat endpoint refuses a prompt longer than the window
+with a 400 that states both counts (see
+[A prompt longer than the window](#a-prompt-longer-than-the-window)). If you catch `OperationError` around
 `embed()` to handle an over-long text, catch `ContextLengthExceededError` (or
 `ValidationError`) instead.
 
@@ -1230,6 +1236,89 @@ message and in `context["node_id"]`. There is no option to skip it: a caller
 that wants the record exactly as written already has it, in the dictionary
 being loaded.
 
+
+<!-- --8<-- [start:prompt-overflow] -->
+## A prompt longer than the window
+
+What a chat request (`complete` / `stream_complete`) does with a prompt longer
+than the model's window is `prompt_overflow`'s to say, and the default is to
+**refuse** it:
+
+| `prompt_overflow` | A prompt longer than the window |
+|---|---|
+| `"refuse"` (default) | raises `ContextLengthExceededError`, a `ValidationError` subclass, before any reply |
+| `"truncate"` | is cut by the provider, answered, and reported |
+
+```python
+from dataknobs_llm import LLMConfig
+from dataknobs_llm.llm.providers import create_llm_provider
+
+# Ask for a window large enough for the conversation:
+llm = create_llm_provider(
+    LLMConfig(provider="ollama", model="llama3.2:3b", options={"num_ctx": 8192})
+)
+
+# Or let the provider cut an over-long prompt, for the whole config ...
+cutting = create_llm_provider(
+    LLMConfig(provider="ollama", model="llama3.2:3b", prompt_overflow="truncate")
+)
+# ... or for one call:
+#     await llm.complete(messages, config_overrides={"prompt_overflow": "truncate"})
+```
+
+Refusing is the default because a cut prompt is answered as though what was
+kept were the whole question: the reply answers less than was asked, and
+nothing on it shows that. Any other value is a `ValidationError` when the
+config is built. `prompt_overflow` is in `ALLOWED_CONFIG_OVERRIDES`, so one
+call can opt in.
+
+**Honoured or refused, never ignored.** Every provider checks the policy in the
+request-shaping step both chat methods share, before anything is sent:
+
+| Provider | `"truncate"` |
+|---|---|
+| Ollama | honoured: every chat request says `truncate: false`, and one the server refuses as too long is sent again with `truncate: true` |
+| Echo | honoured, against a synthetic window: `options["prompt_window"]`, counted in words across the conversation, keeping the last words |
+| OpenAI, Anthropic, Bedrock, HuggingFace | refused by name, as a `ValidationError`: their APIs cannot be told to cut a prompt |
+
+`prompt_overflow_policy(config)` returns the policy a provider will carry out,
+or raises that refusal. A wrapper (`CachingEmbedProvider`, `CapturingProvider`,
+`SyncProviderAdapter`) answers with what it wraps.
+
+**The counts reach the caller.** `ContextLengthExceededError` carries
+`prompt_tokens` and `context_window` where the provider can state them (Ollama
+reads them from the server's refusal and Echo from its synthetic window; the
+other providers leave both `None` for now). Under `"truncate"` the response
+(the final chunk, when streaming) carries
+`metadata["prompt_truncated"] == {"prompt_tokens": N, "context_window": M}`, and
+one `WARNING` names the model and both counts, never the prompt.
+`LLMResponse.truncated` is a different fact: the *reply* hit its token budget.
+
+### Ollama: `num_ctx`
+
+`options["num_ctx"]` is the window an Ollama chat request asks the server to
+load: a positive whole number of tokens, as an `int` or as a string of digits
+(config substitution produces strings). Anything else is a `ValidationError`
+when the provider is built, or, through `config_overrides`, when the call is
+made, before anything is sent. It is a request, not a promise: the server may
+load more than it was asked for, and `context_window` on a refusal is the
+window it actually used.
+
+With `num_ctx` set, `get_constraints().max_input_tokens` is the smaller of the
+model's trained window and `num_ctx` (`num_ctx` alone when no window is known),
+so a budget read from it, such as ReAct's history compaction, matches the window
+the request runs in. Since the server may load more, it is a floor. The model
+profile's `context_window` stays the trained window, because that is a fact
+about the model, and `LLMConfig.constraints` still overrides the result.
+
+Other keys Ollama accepts in its request `options` (`top_k`, `repeat_penalty`,
+…) are not sent: dataknobs reads `options` keys by name, and `num_ctx` is the
+only one it sends among Ollama's.
+
+**Not covered:** `truncate: false` governs the prompt only. A long *answer* can
+still run past the window, because the server shifts its context as it
+generates.
+<!-- --8<-- [end:prompt-overflow] -->
 
 ## Response truncation signal
 
