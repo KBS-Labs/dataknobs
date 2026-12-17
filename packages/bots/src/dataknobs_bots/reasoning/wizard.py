@@ -4862,27 +4862,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         """Delegate to responder.  See :meth:`WizardResponder._resolve_stage_strategy`."""
         return self._response._resolve_stage_strategy(stage)
 
-    async def _strategy_stage_response(
-        self,
-        strategy: ReasoningStrategy,
-        manager: Any,
-        enhanced_prompt: str,
-        stage: dict[str, Any],
-        state: WizardState,
-        tools: list[Any],
-        metadata: dict[str, Any] | None = None,
-    ) -> tuple[Any, bool, str, bool]:
-        """Delegate to responder.  See :meth:`WizardResponder._strategy_stage_response`."""
-        return await self._response._strategy_stage_response(
-            strategy,
-            manager,
-            enhanced_prompt,
-            stage,
-            state,
-            tools,
-            metadata=metadata,
-        )
-
     def _get_max_iterations(self, stage: dict[str, Any]) -> int:
         """Delegate to responder.  See :meth:`WizardResponder._get_max_iterations`."""
         return self._response._get_max_iterations(stage)

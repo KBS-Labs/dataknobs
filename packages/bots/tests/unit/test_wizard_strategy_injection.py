@@ -267,7 +267,7 @@ class TestResolveStageStrategy:
 
 
 class TestStrategyStageResponse:
-    """Test _strategy_stage_response delegates correctly."""
+    """A stage reply delegates to its strategy."""
 
     async def _run(
         self,
@@ -276,21 +276,14 @@ class TestStrategyStageResponse:
         stage: dict[str, Any],
         tools: list[Any],
     ) -> Any:
-        strategy = reasoning._resolve_stage_strategy(stage)
-        assert strategy is not None
+        assert reasoning._resolve_stage_strategy(stage) is not None
         state = WizardState(
             current_stage=stage.get("name", "test"),
             data={},
         )
-        response, *_ = await reasoning._strategy_stage_response(
-            strategy,
-            manager,
-            "Test prompt",
-            stage,
-            state,
-            tools,
-        )
-        return response
+        # The stage offers the tools it is given, as a stage listing them does.
+        stage = {**stage, "tools": [t.name for t in tools]}
+        return await reasoning._generate_stage_response(manager, None, stage, state, tools)
 
     @pytest.mark.asyncio
     async def test_react_via_registry_executes_tool(
@@ -341,20 +334,10 @@ class TestStrategyStageResponse:
         reasoning = WizardReasoning(wizard_fsm=wizard_fsm)
 
         stage = {"name": "greet", "reasoning": "react"}
-        strategy = reasoning._resolve_stage_strategy(stage)
-        assert strategy is not None
 
         # Dispatch with no tools — strategy still runs, ReAct falls
         # back to simple completion internally
-        state = WizardState(current_stage="greet", data={})
-        response, *_ = await reasoning._strategy_stage_response(
-            strategy,
-            manager,
-            "Test prompt",
-            stage,
-            state,
-            tools=[],
-        )
+        response = await self._run(reasoning, manager, stage, [])
         assert response.content == "Hi there"
 
 
