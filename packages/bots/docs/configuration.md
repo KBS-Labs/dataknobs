@@ -596,15 +596,28 @@ A bot sends the `temperature` and `max_tokens` its configuration sets and no
 others: an unset one is left to the provider, so a model's own default applies
 (Anthropic, whose API requires a token budget, sends its own). For one turn,
 `chat()` and `stream_chat()` take `temperature=` and `max_tokens=`, or the same
-fields in `llm_config_overrides`; `0` is a setting, not an absence. With no
-reasoning strategy, `simple` or `react`, every LLM call the turn makes carries
-the same values, including the re-call after a tool runs; the `wizard` strategy
-does not yet pass them on. Giving one field both ways with different values
-raises `ValidationError`.
+fields in `llm_config_overrides`; `0` is a setting, not an absence. Giving one
+field both ways with different values raises `ValidationError`, before the
+user's message is added to the conversation.
+
+Any other keyword given to `chat()` or `stream_chat()` is passed to the
+provider with the meaning it has there: a config field (`seed`, `top_p`, ...)
+is a per-call override, a parameter the provider's API takes is sent as one,
+and anything else is refused by name with `ValidationError`. A keyword that
+names a parameter the bot passes itself (`metadata`, `tools`, `branch_name`,
+`system_prompt_override`, `manager`, `llm`) is refused before the turn starts.
+
+These settings reach every LLM call that produces the turn's reply, on every
+strategy: the re-call after a tool runs, each of a wizard's replies (a stage's,
+help, back and skip, clarification, validation, restart offers, template
+assists), and every call a wizard stage's own `reasoning:` strategy makes.
+Calls that do not produce the reply keep the provider's configuration:
+extraction, and generating a response template's variables.
 
 ```python
 await bot.chat("Summarize this.", context, temperature=0)
 await bot.chat("Summarize this.", context, llm_config_overrides={"max_tokens": 200})
+await bot.chat("Summarize this.", context, seed=7)
 ```
 
 ### Provider-Specific Configurations
