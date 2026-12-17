@@ -83,6 +83,7 @@ from ..base import (
     LLMResponse,
     LLMStreamResponse,
     ModelCapability,
+    check_caller_payload,
     normalize_claude_stop_reason,
     normalize_llm_config,
 )
@@ -139,7 +140,24 @@ _AWS_SESSION_OPTION_KEYS = frozenset(
 #: What ``_build_converse_request`` builds itself. A keyword naming one is not
 #: placeable: the model, the conversation, the sampling settings
 #: (``inferenceConfig``, from config fields) and the tools are the config's.
-_CONVERSE_BUILT = frozenset({"modelId", "messages", "system", "inferenceConfig", "toolConfig"})
+_CONVERSE_BUILT = frozenset(
+    {"modelId", "messages", "system", "inferenceConfig", "toolConfig", "guardrailConfig"}
+)
+
+#: What a Claude request body sent through ``additionalModelRequestFields`` may
+#: not carry: the settings ``inferenceConfig`` already sends, in the model's own
+#: names and in Converse's. Either would contradict the shaped value.
+_INFERENCE_CONFIG_FIELDS = frozenset(
+    {
+        "temperature",
+        "max_tokens",
+        "top_p",
+        "stop_sequences",
+        "maxTokens",
+        "topP",
+        "stopSequences",
+    }
+)
 
 
 @functools.cache
@@ -827,6 +845,9 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
             guardrail["trace"] = opts["guardrail_trace"]
         return guardrail
 
+    #: The generation settings its requests carry: what the Converse ``inferenceConfig`` carries.
+    sent_config_fields = frozenset({"temperature", "max_tokens", "top_p", "stop_sequences"})
+
     option_keys = _AWS_SESSION_OPTION_KEYS | frozenset(
         {
             "model_availability_live",
@@ -921,6 +942,12 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         guardrail = self._guardrail_config(runtime_config)
         if guardrail:
             request["guardrailConfig"] = guardrail
+        if "additionalModelRequestFields" in wire_extra:
+            wire_extra["additionalModelRequestFields"] = check_caller_payload(
+                "additionalModelRequestFields",
+                wire_extra["additionalModelRequestFields"],
+                _INFERENCE_CONFIG_FIELDS,
+            )
         request.update(wire_extra)
         return request
 

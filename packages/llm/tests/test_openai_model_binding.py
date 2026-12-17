@@ -274,11 +274,17 @@ class TestRequestShaping:
         """A genuine wire-only kwarg (not a config field) is still passed through.
 
         Regression guard: the fix must only route *config-field* kwargs through
-        shaping — a provider-specific wire param the caller supplies (here a
-        ``user`` tracking id) must reach the API untouched.
+        shaping — a provider-specific wire param the caller supplies (here
+        ``n``, the number of choices) must reach the API untouched.
         """
         provider = _provider("gpt-4o")
-        await provider.complete("hi", user="acct-123")
+        await provider.complete("hi", n=2)
+        assert provider._client.captured_kwargs["n"] == 2
+
+    async def test_a_per_call_user_id_is_sent_as_user(self) -> None:
+        """``user`` is built from ``LLMConfig.user_id``, so it is set per call by that name."""
+        provider = _provider("gpt-4o")
+        await provider.complete("hi", user_id="acct-123")
         assert provider._client.captured_kwargs["user"] == "acct-123"
 
     async def test_response_format_dict_kwarg_preserved(self) -> None:

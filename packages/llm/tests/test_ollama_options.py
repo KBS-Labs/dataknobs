@@ -115,6 +115,23 @@ class TestAnOptionsKeyOllamaWouldIgnore:
             await provider.close()
         assert wire.requests == []
 
+    async def test_on_a_call_with_no_override(self, wire: VendorWireServer) -> None:
+        """Every call's options are checked, not only those an override replaced.
+
+        The configured options are the same object a call with no override
+        sends, so a key added to them after construction reaches the request
+        unless the call checks them itself.
+        """
+        provider = OllamaProvider(_config(wire))
+        await provider.initialize()
+        provider.config.options["top_kk"] = 5
+        try:
+            with pytest.raises(ValidationError, match="top_kk"):
+                await provider.complete("hi")
+        finally:
+            await provider.close()
+        assert wire.requests == []
+
     async def test_another_provider_s_key_is_tolerated_and_logged_once(
         self, wire: VendorWireServer, caplog: pytest.LogCaptureFixture
     ) -> None:

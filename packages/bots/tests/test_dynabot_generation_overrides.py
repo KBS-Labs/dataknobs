@@ -81,6 +81,34 @@ class TestNothingIsSentThatNobodySet:
             await _turn(harness, stream=False)
             assert _settings(harness) == [(0.4, 64)]
 
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_by_the_provider_s_config_not_as_an_override(self, stream: bool) -> None:
+        """The provider was built from the same ``llm`` section, so it already has them.
+
+        Re-sending them as per-call overrides changes no request, but fires the
+        override callbacks and records an override on every turn. The harness
+        builds its provider from ``main_llm_config``, so the settings go there
+        too, as ``from_config`` builds the provider from the ``llm`` section.
+        """
+        settings = {"temperature": 0.4, "max_tokens": 64}
+        async with await BotTestHarness.create(
+            bot_config=_config("simple", **settings),
+            main_llm_config=settings,
+            main_responses=["ok"],
+        ) as harness:
+            await _turn(harness, stream=stream)
+            overrides = harness.provider.calls[-1]["config_overrides"] or {}
+            assert "temperature" not in overrides and "max_tokens" not in overrides
+            assert _settings(harness) == [(0.4, 64)]
+
+    async def test_a_bot_default_the_provider_lacks_is_sent(self) -> None:
+        async with await BotTestHarness.create(
+            bot_config=_config("simple", temperature=0.4), main_responses=["ok"]
+        ) as harness:
+            harness.bot.default_temperature = 0.8
+            await _turn(harness, stream=False)
+            assert _settings(harness) == [(0.8, None)]
+
 
 class TestACallersSettingIsApplied:
     @pytest.mark.parametrize("temperature", [0.2, 0])

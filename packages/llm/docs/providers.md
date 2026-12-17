@@ -1245,34 +1245,63 @@ or it is refused by name. None is dropped without a word.
 
 ### Keyword arguments to `complete` and `stream_complete`
 
-Keyword arguments to `complete()`, `stream_complete()` and
-`function_call()` are read in one of two ways:
+Keyword arguments to `complete()` and `stream_complete()` are read in one of
+two ways:
 
 - **A config field** (`temperature`, `max_tokens`, `top_p`, `stop_sequences`,
-  `seed`, `presence_penalty`, `frequency_penalty`, `options`, …) is a per-call
-  override, exactly as if it were in `config_overrides`. It is validated and
-  applied, and the provider's own adapter turns it into the vendor's wire form:
-  Bedrock's `inferenceConfig`, Ollama's `options`, Anthropic's top-level
-  fields. `response_format` is a config field when it is `"text"` or `"json"`;
-  a vendor dictionary is sent as it is.
+  `seed`, `presence_penalty`, `frequency_penalty`, `user_id`, `options`,
+  `preset`, …) is a per-call override, exactly as if it were in
+  `config_overrides`. It is validated and applied, and the provider's own
+  adapter turns it into the vendor's wire form: Bedrock's `inferenceConfig`,
+  Ollama's `options`, Anthropic's top-level fields. `response_format` is the config field when it is a string, which
+  must be `"text"` or `"json"` (any other raises `ValidationError`); a vendor
+  dictionary is sent as it is.
 - **Anything else** must be a parameter the vendor's request takes and the
-  provider does not already build, such as OpenAI's `user`, Anthropic's
+  provider does not already build, such as OpenAI's `n`, Anthropic's
   `metadata`, Bedrock's `additionalModelRequestFields` or Ollama's
   `keep_alive`. The provider reads its list from the vendor's SDK (OpenAI,
   Anthropic) or service model (Bedrock), so a parameter the SDK adds is
   accepted with no change here. A name that is not on the list raises
-  `ValidationError` naming it and what can be sent, before any request.
+  `ValidationError` naming it and what can be sent, before any request. A
+  vendor's name for a config field, such as OpenAI's `stop` and `user` or
+  Ollama's `num_predict`, is refused naming the field to use
+  (`stop_sequences`, `user_id`, `max_tokens`). A raw vendor payload (OpenAI's
+  and Anthropic's `extra_body`, Bedrock's `additionalModelRequestFields`) may
+  add request fields, but not one the provider builds (`temperature`,
+  `max_tokens`, …) or the SDK takes as an argument.
+
+Not every provider can send every generation setting. Each declares the ones
+its requests carry as `sent_config_fields`, out of `GENERATION_FIELDS`
+(`dataknobs_llm.llm.base`):
+
+| Provider | Sends |
+|---|---|
+| OpenAI, Echo | all of them |
+| Ollama | `temperature`, `max_tokens`, `top_p`, `stop_sequences`, `seed`, `presence_penalty`, `frequency_penalty` |
+| Anthropic, Bedrock | `temperature`, `max_tokens`, `top_p`, `stop_sequences` |
+| HuggingFace | `temperature`, `max_tokens`, `top_p` |
+
+One given for a call, as a keyword, in `config_overrides` or through a preset,
+that the provider does not send raises `ValidationError` naming it. One set in
+the provider's configuration is logged once, as a warning, when the provider is
+built, so a configuration shared by several providers still builds each.
+`response_format` is outside this check: a provider without a JSON mode takes it
+as a request it may not honour. A consumer provider that declares nothing is
+taken to send them all.
 
 ```python
 # A config field: applied the same way on every provider.
 await llm.complete(messages, temperature=0.2, max_tokens=256)
 
 # A vendor parameter: sent as given.
-await llm.complete(messages, user="acme-user-42")          # OpenAI
+await llm.complete(messages, n=2)                           # OpenAI
 await llm.complete(messages, keep_alive="10m")              # Ollama
 
 # A misspelling is refused, not silently sent or dropped.
 await llm.complete(messages, temprature=0.2)                # ValidationError
+
+# So is a setting the provider cannot send.
+await bedrock_llm.complete(messages, seed=42)               # ValidationError
 ```
 
 Giving one field both as a keyword and in `config_overrides` with different

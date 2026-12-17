@@ -596,10 +596,11 @@ A bot sends the `temperature` and `max_tokens` its configuration sets and no
 others: an unset one is left to the provider, so a model's own default applies
 (Anthropic, whose API requires a token budget, sends its own). For one turn,
 `chat()` and `stream_chat()` take `temperature=` and `max_tokens=`, or the same
-fields in `llm_config_overrides`; `0` is a setting, not an absence. Every LLM
-call the turn makes carries the same values, including the re-call after a
-tool runs. Giving one field both ways with different values raises
-`ValidationError`.
+fields in `llm_config_overrides`; `0` is a setting, not an absence. With no
+reasoning strategy, `simple` or `react`, every LLM call the turn makes carries
+the same values, including the re-call after a tool runs; the `wizard` strategy
+does not yet pass them on. Giving one field both ways with different values
+raises `ValidationError`.
 
 ```python
 await bot.chat("Summarize this.", context, temperature=0)

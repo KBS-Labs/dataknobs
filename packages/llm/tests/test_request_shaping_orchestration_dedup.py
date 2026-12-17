@@ -120,7 +120,7 @@ class TestRequestShapingParity:
     def test_p2_openai_wire_only_kwargs_pass_through(self) -> None:
         """P2: wire-only kwargs ride through untouched (the ``wire_extra`` merge).
 
-        ``user`` (a genuine wire-only param) and a ``response_format`` dict
+        ``n`` (a genuine wire-only param) and a ``response_format`` dict
         (richer than the narrow ``str`` config field) are not shaped fields, so
         they land on the wire verbatim. This pins passthrough, not merge order:
         the merge point is unobservable through the public build method here,
@@ -129,8 +129,8 @@ class TestRequestShapingParity:
         """
         p = _openai(_OPENAI_REASONING)
         rf = {"type": "json_object"}
-        wire = p._build_api_kwargs(p.config, {"user": "u", "response_format": rf})
-        assert wire["user"] == "u"
+        wire = p._build_api_kwargs(p.config, {"n": 2, "response_format": rf})
+        assert wire["n"] == 2
         assert wire["response_format"] == rf
 
     def test_p3_bedrock_drops_rejected_and_merges_wire_only_last(self) -> None:
@@ -245,8 +245,8 @@ class TestShapeRequestParams:
     def test_wire_only_kwarg_is_split_out(self) -> None:
         """A non-shaped kwarg is returned in ``wire_extra``, untouched."""
         p = _openai(_OPENAI_REASONING)
-        result = p._shape_request_params(p.config, {"user": "u"})
-        assert result.wire_extra == {"user": "u"}
+        result = p._shape_request_params(p.config, {"n": 2})
+        assert result.wire_extra == {"n": 2}
 
     def test_extra_none_yields_empty_wire_extra(self) -> None:
         p = _anthropic(_ANTHROPIC_CLAUDE5)
@@ -268,7 +268,7 @@ class TestShapeRequestParams:
             return original(config)
 
         p.get_constraints = _counting  # type: ignore[method-assign]
-        p._shape_request_params(p.config, {"user": "u"})
+        p._shape_request_params(p.config, {"n": 2})
         assert calls["n"] == 1
 
     def test_constraints_threaded_back_for_remap(self) -> None:

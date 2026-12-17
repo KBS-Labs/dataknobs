@@ -499,3 +499,27 @@ class TestTruncationRetryMergesOverrides:
         assert retry_overrides["max_tokens"] == RETRY_BUDGET
         # The caller's own dict must not have been mutated by the merge.
         assert provider.calls[0]["config_overrides"] == {"temperature": 0.9}
+
+    @pytest.mark.asyncio
+    async def test_a_max_tokens_keyword_is_replaced_by_the_budget(self) -> None:
+        """A caller's ``max_tokens=`` keyword gives way to the retry's budget.
+
+        A provider refuses one call that gives ``max_tokens`` twice with two
+        values, so a retry that kept the keyword beside the merged override
+        would fail and fall back to synthesis, never calling the tool.
+        """
+        provider = _make_provider(
+            [
+                tool_call_response("echo_tool", {"message": "part"}, truncated=True),
+                tool_call_response("echo_tool", {"message": "whole"}),
+                text_response("Recovered answer"),
+            ]
+        )
+        manager = await _make_manager(provider)
+        tool = EchoTool()
+        strategy = ReActReasoning(ReActReasoningConfig(truncation_retry_max_tokens=RETRY_BUDGET))
+
+        await strategy.generate(manager, provider, tools=[tool], max_tokens=500)
+
+        assert tool.call_count == 1
+        assert provider.calls[1]["runtime_config"].max_tokens == RETRY_BUDGET

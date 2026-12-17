@@ -336,10 +336,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model's defaults; an unset one is now left to the provider, and
   `default_temperature` / `default_max_tokens` are `None` unless configured.
   `temperature=0` and `max_tokens=0` given to `chat()` or `stream_chat()`
-  are applied rather than read as unset. Every LLM call a turn makes, the
-  first, a strategy's and each re-call after a tool runs, carries the same
-  settings through `llm_config_overrides`. Giving a field as an argument and
-  in `llm_config_overrides` with different values raises `ValidationError`.
+  are applied rather than read as unset. With no strategy, `simple` or
+  `react`, every LLM call a turn makes, the first and each re-call after a
+  tool runs, carries the same settings through `llm_config_overrides`; the
+  `wizard` strategy does not yet pass them on. A configured default the
+  provider was built with is not sent again as an override. Giving a field as
+  an argument and in `llm_config_overrides` with different values raises
+  `ValidationError`.
 
 - **Every aware timestamp bots writes reads `dataknobs_common.clock`**, so
   `use_clock` fixes it in a test: artifacts, their provenance and revisions,

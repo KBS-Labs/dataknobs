@@ -100,6 +100,8 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Union, AsyncIterator
 
+from dataknobs_common.exceptions import ValidationError
+
 from ..base import (
     LLMAdapter,
     LLMConfig,
@@ -112,7 +114,6 @@ from ..base import (
     normalize_llm_config,
     positive_whole_option,
 )
-from dataknobs_common.exceptions import ValidationError
 
 from ..model_profile import (
     CallableModelMetadataSource,
@@ -1218,9 +1219,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         Returns:
             The request body.
         """
-        # A per-call ``options`` override is checked as the configured one was.
-        if config.options is not self.config.options:
-            self._check_options(config.options)
+        # Every call's options are checked, as the configured ones were at
+        # construction: a per-call ``options`` override reaches here merged.
+        self._check_options(config.options)
 
         if isinstance(messages, str):
             messages = [LLMMessage(role="user", content=messages)]
@@ -1267,6 +1268,19 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
         payload.update(self._check_wire_kwargs(config, extra))
         return payload
+
+    #: The generation settings its requests carry: what ``OllamaAdapter.adapt_config`` puts in the request's ``options``.
+    sent_config_fields = frozenset(
+        {
+            "temperature",
+            "max_tokens",
+            "top_p",
+            "stop_sequences",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+        }
+    )
 
     option_keys = _OLLAMA_RUNTIME_OPTIONS | frozenset(
         {

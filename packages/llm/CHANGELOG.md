@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checked against the whole set. A consumer provider declares its own, and is
   included once registered.
 
+- **`GENERATION_FIELDS`, `LLMProvider.sent_config_fields` and
+  `LLMProvider.unsent_config_fields()`**: the generation settings a provider
+  may have no way to send, the ones each provider declares it sends, and
+  which of a given set it does not.
+
+- **`check_caller_payload(name, given, built)`** (`dataknobs_llm.llm.base`):
+  checks a caller's raw vendor payload, such as an `extra_body`, and refuses
+  one that names a field the provider builds.
+
 - **`sdk_parameters(*methods)`** (`dataknobs_llm.llm.base`): the named
   parameters every given SDK method takes, the list a provider's
   `_placeable_wire_kwargs()` reads to decide which keyword arguments it can
@@ -151,6 +160,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reaching the API. A request parameter the SDK has no argument for now goes
   in `extra_body`, and the 400 drop-and-retry for a parameter a model rejects
   looks there too.
+
+- **An Anthropic request with extended thinking no longer turns off the
+  configured `temperature` for its model.** A 400 refusing a sampling
+  parameter is retried without it; it was also remembered for the model for
+  the life of the process, which under `thinking` dropped the setting from
+  every later request without thinking. It is now remembered only when
+  thinking was off.
 
 - **Ollama sends `presence_penalty` and `frequency_penalty`.** Both are
   `LLMConfig` fields and both are Ollama request options, and the provider
@@ -371,26 +387,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking: a keyword argument to `complete`, `stream_complete` or
-  `function_call` means the same thing on every provider, and is honoured or
-  refused by name.** A config field (`temperature`, `max_tokens`, `top_p`,
-  `stop_sequences`, `seed`, `presence_penalty`, `frequency_penalty`,
-  `options`, …) is a per-call override, validated and applied exactly as in
-  `config_overrides`, and the provider's adapter places it in the vendor's
-  wire form; `response_format` is one when it is `"text"` or `"json"`, and a
-  vendor dictionary is sent as given. Anything else must be a parameter the
-  vendor's request takes and the provider does not already build (OpenAI's
-  `user`, Anthropic's `metadata`, Bedrock's `additionalModelRequestFields`,
-  Ollama's `keep_alive`): the list is read from the vendor SDK or service
-  model, so a parameter the SDK adds needs no change here. Any other name
-  raises `ValidationError` naming it and what can be sent, before a request.
-  Previously Anthropic dropped every keyword, Bedrock placed `temperature`
-  at the top level where Converse refuses it, HuggingFace and Echo ignored
-  theirs, and OpenAI sent a misspelling to the vendor. A field given both as
-  a keyword and in `config_overrides` with different values is refused.
-  HuggingFace and `EchoProvider` take no vendor parameters, so a keyword
-  there must be a config field; Echo applies the same check, so a test
-  refuses what production would.
+- **Breaking: a keyword argument to `complete` or `stream_complete` means
+  the same thing on every provider, and is honoured or refused by name.** A
+  config field (`temperature`, `max_tokens`, `top_p`, `stop_sequences`,
+  `seed`, `user_id`, `options`, `preset`, …) is a per-call override,
+  validated and applied exactly as in `config_overrides`, and the provider's
+  adapter places it in the vendor's wire form; `response_format` is one when
+  it is `"text"` or `"json"`, and a vendor dictionary is sent as given.
+  Anything else must be a parameter the vendor's request takes and the
+  provider does not already build (OpenAI's `n`, Anthropic's `metadata` and
+  `thinking`, Bedrock's `additionalModelRequestFields`, Ollama's
+  `keep_alive`): the list is read from the vendor SDK or service model, so a
+  parameter the SDK adds needs no change here. Any other name raises
+  `ValidationError` naming it and what can be sent, before a request; a
+  vendor's name for a config field (`stop`, `user`, `num_predict`,
+  `max_completion_tokens`, `system`, …) is refused, naming the field to use
+  (`stop=` on OpenAI becomes `stop_sequences=`, `user=` becomes `user_id=`).
+  A raw vendor payload (OpenAI's and Anthropic's `extra_body`, Bedrock's
+  `additionalModelRequestFields`) may add request fields but not one the
+  provider builds, so Bedrock's configured `guardrailConfig` and the shaped
+  sampling settings cannot be replaced per call. Previously Anthropic dropped
+  every keyword, Bedrock placed `temperature` at the top level where Converse
+  refuses it, HuggingFace and Echo ignored theirs, and OpenAI sent a
+  misspelling to the vendor. A field given both as a keyword and in
+  `config_overrides` with different values is refused. HuggingFace and
+  `EchoProvider` take no vendor parameters, so a keyword there must be a
+  config field; Echo applies the same check, so a test refuses what
+  production would.
+
+- **Breaking: a generation setting a provider cannot send is refused per
+  call and warned about when configured.** Each provider declares the
+  `GENERATION_FIELDS` its requests carry as `sent_config_fields`: all of them
+  on OpenAI and Echo; Ollama all but `logit_bias`, `functions`,
+  `function_call` and `user_id`; Anthropic and Bedrock `temperature`,
+  `max_tokens`, `top_p` and `stop_sequences`; HuggingFace `temperature`,
+  `max_tokens` and `top_p`. Another given for one call, as a keyword, in
+  `config_overrides` or through a preset, raises `ValidationError` (a `seed`
+  on Bedrock, say, which was ignored); one set in the provider's configuration
+  is logged once as a warning when the provider is built. `response_format`
+  is outside the check. A consumer provider that declares nothing is taken to
+  send them all. `user_id` is now a per-call override too.
+
+- **Breaking: `LLMConfig.response_format` is `"text"` or `"json"`.** Any
+  other string, such as `"json_object"`, raises `ValidationError` where the
+  config is built, cloned or overridden, instead of being held and acted on
+  by no provider. A JSON shape is `response_schema`. The values are
+  `RESPONSE_FORMATS` (`ResponseFormat`).
 
 - **Breaking: Ollama forwards its runtime options and refuses ones it does
   not read.** `main_gpu`, `min_p`, `num_batch`, `num_gpu`, `num_keep`,

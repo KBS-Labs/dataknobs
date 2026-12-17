@@ -712,6 +712,14 @@ PromptOverflow = Literal["refuse", "truncate"]
 PROMPT_OVERFLOW_POLICIES: tuple[str, ...] = get_args(PromptOverflow)
 
 
+#: The values :attr:`LLMConfig.response_format` admits: plain text, or JSON
+#: with no shape. A JSON shape is :attr:`LLMConfig.response_schema`.
+ResponseFormat = Literal["text", "json"]
+
+#: The values :data:`ResponseFormat` admits, in the order they are listed.
+RESPONSE_FORMATS: tuple[str, ...] = get_args(ResponseFormat)
+
+
 def positive_whole_option(options: Mapping[str, Any], key: str, unit: str) -> int | None:
     """Read a window size from a provider's ``options``: a positive whole number.
 
@@ -912,7 +920,7 @@ class LLMConfig(StructuredConfig):
     # Mode settings
     mode: CompletionMode = CompletionMode.CHAT
     system_prompt: str | None = None
-    response_format: str | None = None  # 'text' or 'json'
+    response_format: str | None = None  # one of RESPONSE_FORMATS: 'text' or 'json'
     # A JSON Schema the reply must satisfy. Implies JSON, and is the narrower
     # request where both are set. Honoured or refused by name, never ignored:
     # a provider that can constrain its output to a schema sends it (Ollama as
@@ -1011,7 +1019,9 @@ class LLMConfig(StructuredConfig):
     # ``clone`` and ``generation_params`` below are LLM-specific and retained.
 
     def __post_init__(self) -> None:
-        """Refuse an overflow policy or ``response_schema`` no provider could send.
+        """Refuse a setting here that no provider could act on.
+
+        An overflow policy, a ``response_format`` or a ``response_schema``.
 
         Checked here, when the config is built, so a typo fails where it was
         written rather than as a provider refusing an unknown policy on its
@@ -1022,8 +1032,9 @@ class LLMConfig(StructuredConfig):
         Raises:
             ValidationError: *embedding_overflow* is not one of
                 :data:`EMBEDDING_OVERFLOW_POLICIES`, *prompt_overflow* is not
-                one of :data:`PROMPT_OVERFLOW_POLICIES`, or *response_schema*
-                is not a non-empty mapping that serializes as JSON.
+                one of :data:`PROMPT_OVERFLOW_POLICIES`, *response_format* is
+                not one of :data:`RESPONSE_FORMATS`, or *response_schema* is
+                not a non-empty mapping that serializes as JSON.
         """
         if self.embedding_overflow not in EMBEDDING_OVERFLOW_POLICIES:
             raise ValidationError(
@@ -1036,6 +1047,12 @@ class LLMConfig(StructuredConfig):
                 f"prompt_overflow must be one of "
                 f"{', '.join(repr(p) for p in PROMPT_OVERFLOW_POLICIES)}; "
                 f"got {self.prompt_overflow!r}"
+            )
+        if self.response_format is not None and self.response_format not in RESPONSE_FORMATS:
+            raise ValidationError(
+                f"response_format must be one of "
+                f"{', '.join(repr(f) for f in RESPONSE_FORMATS)}; got "
+                f"{self.response_format!r}. For a JSON shape, set response_schema."
             )
         if self.response_schema is not None:
             _check_response_schema(self.response_schema)
@@ -1262,6 +1279,82 @@ def sdk_parameters(*methods: Callable[..., Any]) -> frozenset[str]:
     return frozenset(set.intersection(*sets)) if sets else frozenset()
 
 
+#: The :class:`LLMConfig` fields that ask a provider for something in the
+#: request, and that a provider may have no way to send. Each provider declares
+#: the ones it sends (:attr:`LLMProvider.sent_config_fields`); one given per call
+#: that it does not send is refused, and one configured is warned about once.
+#: ``response_format`` is not among them: a provider without a JSON mode treats
+#: it as a request it may not honour, and callers rely on that.
+GENERATION_FIELDS: frozenset[str] = frozenset(
+    {
+        "temperature",
+        "max_tokens",
+        "top_p",
+        "stop_sequences",
+        "seed",
+        "presence_penalty",
+        "frequency_penalty",
+        "logit_bias",
+        "functions",
+        "function_call",
+        "user_id",
+    }
+)
+
+
+def check_caller_payload(name: str, given: Any, built: Iterable[str]) -> Dict[str, Any]:
+    """Check a caller's raw vendor payload, such as an ``extra_body``, and copy it.
+
+    A vendor's escape hatch (OpenAI's and Anthropic's ``extra_body``,
+    Bedrock's ``additionalModelRequestFields``) adds request fields the
+    provider does not build. One the provider does build would replace the
+    value its config and the model family's constraints shaped, so it is
+    refused by name.
+
+    Args:
+        name: The keyword the payload was given as, for the message.
+        given: The payload, or ``None`` for none.
+        built: The fields the provider builds, or takes as arguments.
+
+    Returns:
+        A copy of *given*, or ``{}`` for ``None``.
+
+    Raises:
+        ValidationError: *given* is not a mapping, or names a field in *built*.
+    """
+    if given is None:
+        return {}
+    if not isinstance(given, Mapping):
+        raise ValidationError(
+            f"{name} must be a mapping of request fields; got {type(given).__name__}"
+        )
+    built = frozenset(built)
+    clashes = sorted(key for key in given if key in built)
+    if clashes:
+        raise ValidationError(
+            f"{name} cannot carry {', '.join(clashes)}: the provider builds it, or the "
+            f"SDK takes it as an argument. Set the config field (config_overrides, or "
+            f"a keyword to complete) or pass the argument as a keyword."
+        )
+    return dict(given)
+
+
+#: A vendor's name for a setting :class:`LLMConfig` holds under another name.
+#: A provider builds that setting from the config field, so a keyword spelled
+#: the vendor's way is refused; the refusal names the field to use instead.
+_CONFIG_FIELD_FOR_VENDOR_NAME: Mapping[str, str] = {
+    "stop": "stop_sequences",
+    "num_predict": "max_tokens",
+    "max_new_tokens": "max_tokens",
+    "max_completion_tokens": "max_tokens",
+    "maxTokens": "max_tokens",
+    "topP": "top_p",
+    "stopSequences": "stop_sequences",
+    "system": "system_prompt",
+    "user": "user_id",
+}
+
+
 def _is_config_field_kwarg(key: str, value: Any, fields: Iterable[str]) -> bool:
     """Whether a per-call keyword names a config field, and so is an override.
 
@@ -1325,6 +1418,14 @@ class LLMProvider(ABC):
     #: omission.
     _response_schema_supported: ClassVar[bool] = False
 
+    #: The :data:`GENERATION_FIELDS` this provider's requests carry. All of
+    #: them by default, so a provider that declares nothing is taken at its
+    #: word; each built-in provider narrows it to what its request builder
+    #: reads. A field outside it is refused when given per call
+    #: (:meth:`ConfigOverrideMixin._resolve_call`) and warned about once when
+    #: configured, rather than ignored without a word.
+    sent_config_fields: ClassVar[frozenset[str]] = GENERATION_FIELDS
+
     def __init__(
         self,
         config: Union[LLMConfig, Config, Dict[str, Any]],
@@ -1336,8 +1437,18 @@ class LLMProvider(ABC):
             config: Configuration as LLMConfig, dataknobs Config object, or dict
             prompt_builder: Optional prompt builder for integrated prompting
         """
-        self.config = normalize_llm_config(config)
+        normalized = normalize_llm_config(config)
+        self.config = normalized
         self.prompt_builder = prompt_builder
+        # Read from the config given, not ``self.config``: a wrapper forwards
+        # that property to what it wraps, which is not set yet.
+        configured = {name: getattr(normalized, name, None) for name in GENERATION_FIELDS}
+        for field_name in self.unsent_config_fields(configured):
+            logger.warning(
+                "%s does not send LLMConfig.%s; the configured value is ignored",
+                type(self).__name__,
+                field_name,
+            )
         # The slot every provider keeps its SDK client in. The types are
         # unrelated (``AsyncOpenAI``, ``AsyncAnthropic``, an aiohttp
         # session) and share no protocol, so the base names none; a
@@ -1348,6 +1459,28 @@ class LLMProvider(ABC):
         self._is_initialized = False
         self._is_closing = False
         self._in_flight: set[asyncio.Task[Any]] = set()
+
+    def unsent_config_fields(self, values: Mapping[str, Any]) -> list[str]:
+        """The fields in *values* that are set and that this provider does not send.
+
+        A field counts as set when its value is not ``None``. Only
+        :data:`GENERATION_FIELDS` are considered; the rest of a config is read
+        by every provider or by none.
+
+        Args:
+            values: Config field names and values: a config's own, or a
+                call's overrides.
+
+        Returns:
+            Their names, sorted, outside :attr:`sent_config_fields`.
+        """
+        return sorted(
+            name
+            for name, value in values.items()
+            if name in GENERATION_FIELDS
+            and value is not None
+            and name not in self.sent_config_fields
+        )
 
     @property
     def provider_name(self) -> str:
@@ -2363,9 +2496,20 @@ class LLMProvider(ABC):
                 can = f"It can send: {', '.join(shown[:12])}{more}."
             else:
                 can = "It sends no per-call keyword other than a config field."
+            renamed = [
+                f"{key!r} is the config field {_CONFIG_FIELD_FOR_VENDOR_NAME[key]!r}"
+                for key in refused
+                if key in _CONFIG_FIELD_FOR_VENDOR_NAME
+            ]
+            if "response_format" in refused:
+                renamed.append(
+                    "a 'response_format' dict is OpenAI's own parameter; for a reply "
+                    "shape any provider can send, set response_schema"
+                )
+            hint = f" ({'; '.join(renamed)}.)" if renamed else ""
             raise ValidationError(
                 f"{type(self).__name__} cannot send {', '.join(refused)}: not a config "
-                f"field, and not a parameter its API takes. {can}"
+                f"field, and not a parameter its API takes.{hint} {can}"
             )
         return wire
 
@@ -2550,6 +2694,7 @@ class ConfigOverrideMixin:
         "presence_penalty",
         "frequency_penalty",
         "logit_bias",
+        "user_id",
         "response_format",
         "response_schema",
         "prompt_overflow",
@@ -2727,9 +2872,13 @@ class ConfigOverrideMixin:
 
     if TYPE_CHECKING:
         # Supplied by ``LLMProvider``, which every concrete provider mixes in.
+        sent_config_fields: ClassVar[frozenset[str]]
+
         def _check_wire_kwargs(
             self, config: LLMConfig, extra: Mapping[str, Any] | None
         ) -> Dict[str, Any]: ...
+
+        def unsent_config_fields(self, values: Mapping[str, Any]) -> list[str]: ...
 
     def _resolve_call(
         self,
@@ -2767,8 +2916,9 @@ class ConfigOverrideMixin:
         overrides = config_overrides
         wire: Dict[str, Any] = {}
         field_kwargs: Dict[str, Any] = {}
+        fields = self.ALLOWED_CONFIG_OVERRIDES | {"preset"}
         for key, value in kwargs.items():
-            if _is_config_field_kwarg(key, value, self.ALLOWED_CONFIG_OVERRIDES):
+            if _is_config_field_kwarg(key, value, fields):
                 field_kwargs[key] = value
             else:
                 wire[key] = value
@@ -2783,6 +2933,15 @@ class ConfigOverrideMixin:
                 merged[key] = value
             overrides = merged
         config = self._get_runtime_config(overrides)
+        if overrides:
+            unsent = self.unsent_config_fields(self._expand_preset(overrides))
+            if unsent:
+                sent = sorted(self.sent_config_fields)
+                raise ValidationError(
+                    f"{type(self).__name__} does not send {', '.join(unsent)}, so this "
+                    f"call's value would be ignored. Of the generation settings it "
+                    f"sends: {', '.join(sent) or 'none'}."
+                )
         return _ResolvedCall(config, self._check_wire_kwargs(config, wire))
 
     def _get_runtime_config(self, config_overrides: Dict[str, Any] | None = None) -> LLMConfig:

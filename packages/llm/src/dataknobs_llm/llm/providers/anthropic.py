@@ -66,6 +66,7 @@ from ..base import (
     LLMStreamResponse,
     AsyncLLMProvider,
     ModelConstraints,
+    check_caller_payload,
     normalize_claude_stop_reason,
     normalize_llm_config,
     sdk_parameters,
@@ -1007,6 +1008,9 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
             param_remaps=dict(profile.param_remaps or {}),
         )
 
+    #: The generation settings its requests carry: what ``AnthropicAdapter.adapt_config`` reads.
+    sent_config_fields = frozenset({"temperature", "max_tokens", "top_p", "stop_sequences"})
+
     option_keys = frozenset(
         {
             "model_limits_dynamic",
@@ -1057,11 +1061,20 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         A field the API reads but the SDK has no argument for (``temperature``
         and ``top_p`` since SDK 2.x, whose signatures are closed) is moved into
         ``extra_body``, which the SDK merges into the request body. Passed as
-        an argument, it would raise ``TypeError`` before any request.
+        an argument, it would raise ``TypeError`` before any request. A
+        caller's own ``extra_body`` is merged with it, and may carry only
+        fields the request does not already build or take as an argument
+        (:func:`~..base.check_caller_payload`), so it cannot replace a shaped
+        setting.
 
         Args:
             config: Runtime config, from :meth:`_resolve_call`.
             extra: The wire-only keywords :meth:`_resolve_call` returned.
+
+        Raises:
+            ValidationError: The caller's ``extra_body`` is not a mapping, or
+                names a field the request builds or the SDK takes as an
+                argument.
 
         Returns:
             Anthropic API parameter dict with rejected params removed and
@@ -1072,8 +1085,13 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         wire = self._apply_param_remaps(wire, constraints.param_remaps)
         arguments = _anthropic_sdk_arguments()
         body = {key: wire.pop(key) for key in list(wire) if key not in arguments}
+        body.update(
+            check_caller_payload(
+                "extra_body", wire_extra.pop("extra_body", None), _ANTHROPIC_BUILT | arguments
+            )
+        )
         if body:
-            wire["extra_body"] = {**body, **wire_extra.pop("extra_body", {})}
+            wire["extra_body"] = body
         wire.update(wire_extra)
         return wire
 
@@ -1115,7 +1133,9 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         know yet. On a 400 whose message unambiguously names exactly one
         sampling param that is present in ``api_kwargs`` (or its ``extra_body``),
         this **mutates**
-        ``api_kwargs`` to drop that param, memoizes the discovery in
+        ``api_kwargs`` to drop that param, memoizes the discovery (unless the
+        request turned on extended thinking, which makes the refusal
+        per-request) in
         :data:`_DISCOVERED_REJECTED_PARAMS` (so subsequent requests to the same
         model drop it up front — ≤1 wasted round-trip per model per process),
         and returns the dropped param name so the caller can retry once.
@@ -1146,8 +1166,12 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
             del api_kwargs[param]
         else:
             api_kwargs["extra_body"] = {k: v for k, v in body.items() if k != param}
-        model = str(api_kwargs.get("model", "")).lower()
-        _DISCOVERED_REJECTED_PARAMS.setdefault(model, set()).add(param)
+        # With extended thinking on, the API refuses a sampling param for that
+        # request only; the model takes it without thinking. Remembering the
+        # refusal would drop the configured value from every later request.
+        if not api_kwargs.get("thinking"):
+            model = str(api_kwargs.get("model", "")).lower()
+            _DISCOVERED_REJECTED_PARAMS.setdefault(model, set()).add(param)
         return param
 
     async def _create_message(self, api_kwargs: Dict[str, Any]) -> Any:

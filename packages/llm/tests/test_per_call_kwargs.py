@@ -27,6 +27,7 @@ from dataknobs_llm.llm.base import (
     ConfigOverrideMixin,
     LLMConfig,
 )
+from dataknobs_llm.llm.providers import anthropic as anthropic_module
 from dataknobs_llm.llm.providers.anthropic import AnthropicProvider
 from dataknobs_llm.llm.providers.bedrock import BedrockProvider
 from dataknobs_llm.llm.providers.echo import EchoProvider
@@ -42,6 +43,14 @@ PROVIDERS = ["openai", "anthropic", "bedrock", "ollama", "huggingface", "echo"]
 #: A Claude model that still takes ``temperature`` (the Claude 5 family does not).
 _CLAUDE = "claude-sonnet-4-5-20250929"
 _BEDROCK_CLAUDE = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+@pytest.fixture(autouse=True)
+def _clear_discovered_rejections() -> Iterator[None]:
+    """A 400 that names a param is remembered per model for the process; forget it."""
+    anthropic_module._DISCOVERED_REJECTED_PARAMS.clear()
+    yield
+    anthropic_module._DISCOVERED_REJECTED_PARAMS.clear()
 
 
 @pytest.fixture
@@ -247,7 +256,7 @@ class TestAKeywordNoProviderCanSend:
 
 
 _PLACEABLE: list[tuple[str, str, Any, Callable[[dict[str, Any]], Any]]] = [
-    ("openai", "user", "acct-1", lambda body: body.get("user")),
+    ("openai", "n", 2, lambda body: body.get("n")),
     ("anthropic", "metadata", {"user_id": "u"}, lambda body: body.get("metadata")),
     (
         "bedrock",
@@ -385,3 +394,142 @@ class TestTheFoldHasOneHome:
         provider = OpenAIProvider(LLMConfig(provider="openai", model="gpt-4o"))
         with pytest.raises(ValidationError, match="max_tokens"):
             provider._build_api_kwargs(provider.config, {"max_tokens": 5})
+
+
+class TestAResponseFormatStringOutsideTheConfigsValues:
+    """``response_format`` holds ``"text"`` or ``"json"``; any other string is refused."""
+
+    def test_is_refused_where_the_config_is_built(self) -> None:
+        with pytest.raises(ValidationError, match="response_format") as caught:
+            LLMConfig(provider="echo", model="m", response_format="json_object")
+        assert "response_schema" in str(caught.value)
+
+    @pytest.mark.parametrize("name", PROVIDERS)
+    async def test_is_refused_as_a_keyword_before_any_request(
+        self, wire: VendorWireServer, name: str
+    ) -> None:
+        provider = await _provider(name, wire)
+        try:
+            with pytest.raises(ValidationError, match="json_object"):
+                await provider.complete("hi", response_format="json_object")
+        finally:
+            await provider.close()
+        assert wire.requests == []
+
+
+class TestARefusedVendorSpellingOfAConfigField:
+    """The refusal names the config field the setting is held under."""
+
+    @pytest.mark.parametrize(
+        ("name", "key", "value", "field"),
+        [
+            ("openai", "stop", ["END"], "stop_sequences"),
+            ("ollama", "num_predict", 5, "max_tokens"),
+            ("anthropic", "system", "be brief", "system_prompt"),
+        ],
+    )
+    async def test_names_the_field(
+        self, wire: VendorWireServer, name: str, key: str, value: Any, field: str
+    ) -> None:
+        provider = await _provider(name, wire)
+        try:
+            with pytest.raises(ValidationError, match=f"'{key}' is the config field '{field}'"):
+                await provider.complete("hi", **{key: value})
+        finally:
+            await provider.close()
+        assert wire.requests == []
+
+
+class TestACallersAnthropicExtraBody:
+    """A caller's ``extra_body`` adds fields; it cannot replace one the request builds."""
+
+    async def test_none_sends_no_extra_field(self, wire: VendorWireServer) -> None:
+        provider = await _provider("anthropic", wire, temperature=0.3)
+        try:
+            await provider.complete("hi", extra_body=None)
+        finally:
+            await provider.close()
+        assert wire.last.body["temperature"] == 0.3
+
+    async def test_a_non_mapping_is_refused_by_name(self, wire: VendorWireServer) -> None:
+        provider = await _provider("anthropic", wire)
+        try:
+            with pytest.raises(ValidationError, match="extra_body must be a mapping"):
+                await provider.complete("hi", extra_body=["temperature"])
+        finally:
+            await provider.close()
+        assert wire.requests == []
+
+    @pytest.mark.parametrize("key", ["temperature", "max_tokens", "metadata"])
+    async def test_a_field_the_request_builds_or_takes_is_refused(
+        self, wire: VendorWireServer, key: str
+    ) -> None:
+        provider = await _provider("anthropic", wire, temperature=0.3)
+        try:
+            with pytest.raises(ValidationError, match=f"extra_body cannot carry {key}"):
+                await provider.complete("hi", extra_body={key: 0.9})
+        finally:
+            await provider.close()
+        assert wire.requests == []
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_another_field_is_sent_beside_the_built_ones(
+        self, wire: VendorWireServer, stream: bool
+    ) -> None:
+        provider = await _provider("anthropic", wire, temperature=0.3)
+        try:
+            await _call(provider, stream=stream, extra_body={"vendor_preview_flag": True})
+        finally:
+            await provider.close()
+        assert wire.last.body["vendor_preview_flag"] is True
+        assert wire.last.body["temperature"] == 0.3
+
+
+class TestAResponseFormatDroppedForASchema:
+    async def test_is_warned_about_once(
+        self, wire: VendorWireServer, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "additionalProperties": False,
+        }
+        provider = await _provider("openai", wire, response_schema=schema)
+        try:
+            with caplog.at_level("WARNING"):
+                await provider.complete("hi", response_format={"type": "json_object"})
+        finally:
+            await provider.close()
+        dropped = [
+            r for r in caplog.records if "dropping the per-call response_format" in r.message
+        ]
+        assert len(dropped) == 1
+        assert wire.last.body["response_format"]["type"] == "json_schema"
+
+
+class TestARefusalUnderExtendedThinking:
+    """With thinking on, a refused ``temperature`` is that request's alone."""
+
+    async def test_is_retried_without_being_remembered_for_the_model(
+        self, wire: VendorWireServer
+    ) -> None:
+        wire.refusals.append(
+            (
+                400,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "temperature may only be set to 1 when thinking is enabled",
+                    },
+                },
+            )
+        )
+        provider = await _provider("anthropic", wire, temperature=0.3)
+        try:
+            await provider.complete("hi", thinking={"type": "enabled", "budget_tokens": 1024})
+            await provider.complete("hi")
+        finally:
+            await provider.close()
+        assert [r.body.get("temperature") for r in wire.requests] == [0.3, None, 0.3]

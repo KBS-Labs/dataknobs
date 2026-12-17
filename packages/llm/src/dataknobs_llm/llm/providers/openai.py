@@ -61,6 +61,7 @@ from ..base import (
     AsyncLLMProvider,
     ModelCapability,
     LLMAdapter,
+    check_caller_payload,
     normalize_llm_config,
     sdk_parameters,
 )
@@ -348,6 +349,7 @@ _OPENAI_BUILT = frozenset(
         "max_tokens",
         "max_completion_tokens",
         "stop",
+        "user",
         "seed",
         "presence_penalty",
         "frequency_penalty",
@@ -359,11 +361,16 @@ _OPENAI_BUILT = frozenset(
 
 
 @functools.cache
-def _openai_placeable() -> frozenset[str]:
-    """The parameters ``chat.completions.create`` takes that a caller may set."""
+def _openai_sdk_arguments() -> frozenset[str]:
+    """The parameters ``chat.completions.create`` takes."""
     from openai.resources.chat.completions import AsyncCompletions
 
-    return sdk_parameters(AsyncCompletions.create) - _OPENAI_BUILT
+    return sdk_parameters(AsyncCompletions.create)
+
+
+def _openai_placeable() -> frozenset[str]:
+    """The parameters ``chat.completions.create`` takes that a caller may set."""
+    return _openai_sdk_arguments() - _OPENAI_BUILT
 
 
 class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
@@ -574,13 +581,21 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         *config* comes from :meth:`_resolve_call`, which has already applied a
         config-field keyword (``max_tokens=``, ``temperature=``) as an override,
         so it is clamped, dropped and renamed like one. *extra* holds only
-        keywords OpenAI takes that are not config fields (``user``, a
+        keywords OpenAI takes that are not config fields (``n``, a
         ``response_format`` dict such as ``{"type": "json_object"}``); they are
-        merged **before** the remap. An unknown model resolves an
+        merged **before** the remap. A caller's ``extra_body`` may not carry a
+        field the request builds or the SDK takes as an argument
+        (:func:`~..base.check_caller_payload`). An unknown model resolves an
         all-permissive profile, so this is a pass-through for it.
         """
         shaped_config, wire_extra, constraints = self._shape_request_params(config, extra)
         wire = self.adapter.adapt_config(shaped_config)
+        if "extra_body" in wire_extra:
+            wire_extra["extra_body"] = check_caller_payload(
+                "extra_body",
+                wire_extra["extra_body"],
+                _OPENAI_BUILT | _openai_sdk_arguments(),
+            )
         wire.update(wire_extra)
         return self._apply_param_remaps(wire, constraints.param_remaps)
 

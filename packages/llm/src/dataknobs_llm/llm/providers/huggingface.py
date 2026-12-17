@@ -130,6 +130,9 @@ _HF_HEURISTIC_SOURCE = CallableModelMetadataSource("hf_heuristic", _hf_heuristic
 class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
     """HuggingFace Inference API provider."""
 
+    #: The generation settings its requests carry: what ``_build_hf_parameters`` reads.
+    sent_config_fields = frozenset({"temperature", "max_tokens", "top_p"})
+
     def __init__(
         self,
         config: Union[LLMConfig, "Config", Dict[str, Any]],

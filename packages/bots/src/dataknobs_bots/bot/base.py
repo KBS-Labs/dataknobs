@@ -1975,8 +1975,10 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
           have two.
         - Otherwise the bot's :attr:`default_temperature` /
           :attr:`default_max_tokens` apply, unless ``llm_config_overrides``
-          sets the field; a default that is ``None`` sends nothing, so an
-          unset setting is left to the provider.
+          sets the field. A default the provider's config already holds (the
+          usual case: both are read from the ``llm`` section) is not sent
+          again, and one that is ``None`` sends nothing, so an unset setting
+          is left to the provider.
         - ``0`` is a setting, not an absence.
 
         Raises:
@@ -1984,6 +1986,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 field two values.
         """
         merged = dict(llm_config_overrides or {})
+        provider_config = getattr(self.llm, "config", None)
         for key, given, default in (
             ("temperature", temperature, self.default_temperature),
             ("max_tokens", max_tokens, self.default_max_tokens),
@@ -1995,7 +1998,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                         f"argument and {merged[key]!r} in llm_config_overrides. Give it once."
                     )
                 merged[key] = given
-            elif default is not None:
+            elif default is not None and default != getattr(provider_config, key, None):
                 merged.setdefault(key, default)
         return merged or llm_config_overrides
 
@@ -2715,7 +2718,8 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                       middleware runs.  Enables caller-managed lifecycle
                       patterns (e.g., passing a DB session handle that
                       middleware can use and ``finally_turn`` can close).
-            **kwargs: Additional arguments
+            **kwargs: Accepted, and not passed on to the provider; use
+                      ``llm_config_overrides`` for a per-turn setting.
 
         Returns:
             Bot response as string
@@ -2940,10 +2944,13 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                       with a different value raises ``ValidationError``.
             plugin_data: Optional dict to seed ``turn.plugin_data`` before
                       middleware runs.  See ``chat()`` for details.
-            **kwargs: Passed to the provider's ``stream_complete`` as keywords,
-                      with the meaning they have there: a config field is a
-                      per-call override, anything else must be a parameter the
-                      provider can send, or it is refused by name.
+            **kwargs: Passed to the provider's ``stream_complete`` as keywords
+                      only when the bot has no reasoning strategy, with the
+                      meaning they have there: a config field is a per-call
+                      override, anything else must be a parameter the provider
+                      can send, or it is refused by name. With a strategy they
+                      are not passed on; use ``llm_config_overrides`` for a
+                      per-turn setting.
 
         Yields:
             LLMStreamResponse objects with ``.delta`` (text), ``.is_final``,
