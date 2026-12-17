@@ -57,6 +57,7 @@ from .tool_loop import (
     _record_stream_chunk,
     _StreamingDelivery,
     _ToolLoopDelivery,
+    _TurnToolRunner,
 )
 from .turn import ToolExecution, TurnMode, TurnState
 
@@ -2098,6 +2099,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             turn.manager,
             self.llm,
             tools=list(self.tool_registry) or None,
+            tool_runner=_TurnToolRunner(self, turn),
             **turn.call_settings,
         )
 
@@ -2285,7 +2287,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             if time.monotonic() - loop_start >= self._tool_loop_timeout:
                 logger.warning(delivery.MSG_TIMEOUT, self._tool_loop_timeout, extra=extra)
                 break
-            await self._execute_tools(turn, delivery.pending_calls())
+            await self._execute_tools(
+                turn, delivery.pending_calls(), extra_context=delivery.tool_context()
+            )
             delivery.accumulate_usage(turn)
             # Streaming clears pending here (before the budget gate) so a
             # budget-break flags no orphan; buffered inherits a no-op.
@@ -3077,6 +3081,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     turn.manager,
                     self.llm,
                     tools=list(self.tool_registry) or None,
+                    tool_runner=_TurnToolRunner(self, turn),
                     **turn.call_settings,
                 )
 

@@ -29,7 +29,13 @@ from dataknobs_llm.llm.message_sequence import (
 )
 from dataknobs_llm.tools import ToolExecutionContext
 
-from .base import ProcessResult, ReasoningStrategy, StrategyCapabilities, TurnHandle
+from .base import (
+    ProcessResult,
+    ReasoningStrategy,
+    StrategyCapabilities,
+    ToolCallRunner,
+    TurnHandle,
+)
 from .compaction import CompactionStrategy, build_compaction_strategy
 from .react_config import HistoryCompactionConfig, ReActReasoningConfig
 
@@ -260,6 +266,8 @@ class ReActReasoning(
         manager: Any,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        tool_runner: ToolCallRunner | None = None,
         **kwargs: Any,
     ) -> ReActTurnHandle:
         """Phase A: Setup ReAct iteration state.
@@ -273,6 +281,8 @@ class ReActReasoning(
             manager: Conversation manager for this turn.
             llm: LLM provider instance.
             tools: Optional list of available tools.
+            tool_runner: Ignored: ReAct runs its own tool calls. Named so
+                it stays out of ``kwargs``, which reach the model calls.
             **kwargs: Additional generation parameters.
 
         Returns:

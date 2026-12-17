@@ -52,6 +52,7 @@ from .wizard_grounding import MergeFilter
 from .wizard_utils import word_in_text
 
 if TYPE_CHECKING:
+    from .base import ToolCallRunner
     from .wizard_fsm import WizardFSM
 
 logger = logging.getLogger(__name__)
@@ -512,6 +513,12 @@ class WizardState:
             :meth:`WizardReasoning.begin_turn` received them. Every call that
             produces a reply passes them on. Never persisted: they belong to
             one turn, and the state is rebuilt from storage at the next.
+        tool_runner: Runs the tool calls in this turn's stage replies, for a
+            stage whose strategy does not run them itself, as
+            :meth:`WizardReasoning.begin_turn` received it. ``None`` when
+            the wizard is driven without a bot, and a stage reply then
+            returns its calls to the caller. Never persisted, like
+            ``call_settings``.
     """
 
     current_stage: str
@@ -526,6 +533,7 @@ class WizardState:
     subflow_stack: list[SubflowContext] = field(default_factory=list)
     skip_extraction: bool = False
     call_settings: dict[str, Any] = field(default_factory=dict)
+    tool_runner: ToolCallRunner | None = None
 
     def __post_init__(self) -> None:
         """Seed history with current_stage when constructed with empty history.

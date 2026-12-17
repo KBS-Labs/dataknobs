@@ -42,6 +42,7 @@ from .base import (
     ReasoningManagerProtocol,
     ReasoningStrategy,
     StreamStageContext,
+    ToolCallRunner,
     ToolCallSpec,
     TurnHandle,
 )
@@ -2263,6 +2264,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         manager: Any,
         llm: Any,
         tools: list[Any] | None = None,
+        *,
+        tool_runner: ToolCallRunner | None = None,
         **kwargs: Any,
     ) -> WizardTurnHandle:
         """Phase A: Restore state, handle navigation and amendments.
@@ -2276,6 +2279,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             manager: ConversationManager instance.
             llm: LLM provider instance.
             tools: Optional list of available tools.
+            tool_runner: Runs the tool calls in this turn's stage replies,
+                for a stage whose strategy does not run them itself. Kept
+                on the state for the turn, so every stage reply finds it,
+                including one made before ``finalize_turn``.
             **kwargs: Additional generation parameters.
 
         Returns:
@@ -2291,6 +2298,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # Get or restore wizard state
         wizard_state = self._get_wizard_state(manager)
         wizard_state.call_settings = dict(kwargs)
+        wizard_state.tool_runner = tool_runner
         handle.wizard_state = wizard_state
 
         # Clear per-turn keys from previous turn to prevent stale values

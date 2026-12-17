@@ -21,6 +21,14 @@ the axes on which the two modes genuinely differ:
   vs a streaming ``stream_complete`` whose chunks are yielded through);
 * the exact warning strings emitted per mode.
 
+The same core also runs inside a phased strategy's reply.
+``_TurnToolRunner`` is the
+:class:`~dataknobs_bots.reasoning.base.ToolCallRunner` the bot hands a phased
+strategy for each turn. A wizard stage passes it a reply whose tool calls its
+strategy does not run, and the runner drives the core with a delivery built
+on that reply's call: the re-call keywords and the tools' extra context come
+from the call, read afresh for each re-call.
+
 Two asymmetries are **load-bearing behavior** and are preserved deliberately,
 not tidied away:
 
@@ -44,6 +52,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from dataknobs_llm import LLMStreamResponse
 
 if TYPE_CHECKING:
+    from ..reasoning.base import StageCallLike
+    from .base import DynaBot
     from .turn import TurnState
 
 logger = logging.getLogger(__name__)
@@ -109,6 +119,34 @@ class _ToolLoopDelivery(ABC):
     #: Buffered sets this ``True`` when its re-call exceeds the per-call
     #: deadline, signalling the core to break; streaming never sets it.
     broke: bool = False
+
+    #: The keywords of the call whose tool calls are being run, when they
+    #: are fixed for the whole loop (a bot-level reply).
+    _recall_base: dict[str, Any]
+
+    #: The stage reply whose calls are being run, when the loop runs inside
+    #: one; its keywords and prompt are then read afresh for each re-call.
+    _call: StageCallLike | None = None
+
+    def recall_kwargs(self) -> dict[str, Any]:
+        """The keywords of the next re-call.
+
+        Inside a stage reply, the reply's own keywords with its prompt
+        rendered again, so what a tool changed is in the prompt the model
+        sees next. Otherwise the keywords the loop was given.
+        """
+        if self._call is None:
+            return dict(self._recall_base)
+        return {
+            **self._call.call_kwargs(),
+            "system_prompt_override": self._call.refresh_prompt(),
+        }
+
+    def tool_context(self) -> dict[str, Any] | None:
+        """Extra context the pending calls are executed with, if any."""
+        if self._call is None:
+            return None
+        return self._call.tool_context() or None
 
     #: The per-mode warning strings every concrete delivery must supply.
     _REQUIRED_MESSAGES: ClassVar[tuple[str, ...]] = (
@@ -187,11 +225,13 @@ class _BufferedDelivery(_ToolLoopDelivery):
         self,
         response: Any,
         *,
-        recall_kwargs: dict[str, Any],
+        recall_kwargs: dict[str, Any] | None = None,
+        call: StageCallLike | None = None,
         turn_timeout: float,
     ) -> None:
         self.response = response
-        self._recall_kwargs = recall_kwargs
+        self._recall_base = recall_kwargs or {}
+        self._call = call
         self._turn_timeout = turn_timeout
 
     def has_pending(self) -> bool:
@@ -212,7 +252,7 @@ class _BufferedDelivery(_ToolLoopDelivery):
     ) -> AsyncIterator[LLMStreamResponse] | None:
         try:
             self.response = await asyncio.wait_for(
-                turn.manager.complete(**self._recall_kwargs),
+                turn.manager.complete(**self.recall_kwargs()),
                 timeout=remaining,
             )
         except TimeoutError:
@@ -241,7 +281,9 @@ class _StreamingDelivery(_ToolLoopDelivery):
         *,
         provider: Any,
         has_tools: bool,
-        recall_kwargs: dict[str, Any],
+        recall_kwargs: dict[str, Any] | None = None,
+        call: StageCallLike | None = None,
+        record: bool = True,
     ) -> None:
         self.pending = pending
         self._provider = provider
@@ -250,7 +292,13 @@ class _StreamingDelivery(_ToolLoopDelivery):
         # is equivalent to the historical live ``self.tool_registry`` read in
         # the inline re-stream.
         self._has_tools = has_tools
-        self._recall_kwargs = recall_kwargs
+        self._recall_base = recall_kwargs or {}
+        self._call = call
+        # ``False`` when whoever consumes the stream records each chunk on
+        # the turn already: a stage reply streams out through the bot's
+        # phased branch, which records it, so recording here would count
+        # every re-streamed chunk twice.
+        self._record = record
 
     def has_pending(self) -> bool:
         return bool(self.pending)
@@ -272,9 +320,63 @@ class _StreamingDelivery(_ToolLoopDelivery):
         return self._restream(turn)
 
     async def _restream(self, turn: TurnState) -> AsyncIterator[LLMStreamResponse]:
-        async for chunk in turn.manager.stream_complete(**self._recall_kwargs):
-            _record_stream_chunk(turn, chunk, self._provider)
+        async for chunk in turn.manager.stream_complete(**self.recall_kwargs()):
+            if self._record:
+                _record_stream_chunk(turn, chunk, self._provider)
             out, calls = _hold_back_tool_calls(chunk, has_tools=self._has_tools)
             if calls:
                 self.pending = calls
             yield out
+
+
+class _TurnToolRunner:
+    """Runs a stage reply's tool calls with the bot's loop, for one turn.
+
+    The :class:`~dataknobs_bots.reasoning.base.ToolCallRunner` the bot
+    hands a phased strategy. It drives the same
+    ``DynaBot._run_monolithic_tool_loop`` as a non-phased reply, with the
+    same deliveries, so the cap, the time budget and the re-call are the
+    bot's. What differs is where the keywords come from: the stage reply
+    (``call``), read afresh for each re-call, with its tool context.
+
+    A loop that stops with calls still pending (cap, timeout, budget)
+    records it on the turn, so the turn's finalize pairs the call in
+    history.
+    """
+
+    def __init__(self, bot: DynaBot, turn: TurnState) -> None:
+        self._bot = bot
+        self._turn = turn
+
+    async def run_calls(self, response: Any, call: StageCallLike) -> Any:
+        delivery = _BufferedDelivery(
+            response,
+            call=call,
+            turn_timeout=self._bot._tool_loop_timeout,
+        )
+        async for _chunk in self._bot._run_monolithic_tool_loop(self._turn, delivery):
+            pass  # buffered mode yields nothing
+        if delivery.has_pending():
+            self._turn.tool_loop_left_pending_call = True
+        return delivery.response
+
+    async def stream_calls(
+        self, chunks: AsyncIterator[Any], call: StageCallLike
+    ) -> AsyncIterator[Any]:
+        has_tools = bool(self._bot.tool_registry)
+        delivery = _StreamingDelivery(
+            None,
+            provider=self._bot.llm,
+            has_tools=has_tools,
+            call=call,
+            record=False,
+        )
+        async for chunk in chunks:
+            out, calls = _hold_back_tool_calls(chunk, has_tools=has_tools)
+            if calls:
+                delivery.pending = calls
+            yield out
+        async for chunk in self._bot._run_monolithic_tool_loop(self._turn, delivery):
+            yield chunk
+        if delivery.has_pending():
+            self._turn.tool_loop_left_pending_call = True

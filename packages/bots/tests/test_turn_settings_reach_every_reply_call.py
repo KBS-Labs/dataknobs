@@ -41,7 +41,10 @@ REPLY_METHODS = frozenset(
 FORWARDERS: dict[str, str] = {
     "call_settings": "the turn's settings, on TurnState or WizardState",
     "kwargs": "a strategy's keywords, which are the turn's settings",
-    "_recall_kwargs": "the tool loop's re-call keywords, built from the turn's settings",
+    "recall_kwargs": (
+        "the tool loop's re-call keywords: the turn's settings, or a stage reply's"
+        " keywords with its prompt rendered again"
+    ),
     "retry_kwargs": "ReAct's truncation retry, built from its kwargs",
     "call_kwargs": "a wizard stage reply's keywords, built from the turn's settings",
 }
