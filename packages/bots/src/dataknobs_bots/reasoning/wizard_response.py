@@ -403,6 +403,7 @@ class WizardResponder:
                 system_prompt_override=enhanced_prompt,
                 tools=stage_tools,
                 metadata=wizard_snapshot,
+                **state.call_settings,
             )
 
         # Log response details
@@ -1385,6 +1386,7 @@ class WizardResponder:
             system_prompt_override=base + additional_context,
             tools=tools,
             metadata=wizard_snapshot,
+            **(wizard_state.call_settings if wizard_state else {}),
         )
 
     async def _resolve_template_content(
@@ -1445,6 +1447,7 @@ class WizardResponder:
             response = await manager.complete(
                 system_prompt_override=scoped_prompt,
                 metadata=wizard_snapshot,
+                **state.call_settings,
             )
             content = getattr(response, "content", str(response))
             return content, response
@@ -2024,6 +2027,7 @@ class WizardResponder:
             tools=tools,
             system_prompt_override=enhanced_prompt,
             metadata=metadata,
+            **state.call_settings,
         )
 
         comp_req, comp_summary, restart_req = self._read_lifecycle_signals(
@@ -2152,6 +2156,7 @@ class WizardResponder:
                 system_prompt_override=enhanced_prompt,
                 tools=stage_tools,
                 metadata=wizard_snapshot,
+                **state.call_settings,
             ):
                 yield chunk
 
@@ -2212,6 +2217,7 @@ class WizardResponder:
             tools=tools,
             system_prompt_override=enhanced_prompt,
             metadata=metadata,
+            **state.call_settings,
         ):
             if isinstance(chunk, LLMStreamResponse):
                 yield chunk

@@ -2,8 +2,10 @@
 
 An unset ``temperature`` or ``max_tokens`` is left to the provider: its own
 configuration, or its vendor's default. A bot does not fill one in. Every LLM
-call a turn makes carries the same settings, including a tool-loop re-call, and
-``temperature=0`` is a setting rather than an absence.
+call that produces a turn's reply carries the same settings, on every strategy:
+a tool-loop re-call, each of a wizard's reply kinds, and a wizard stage's own
+strategy. ``temperature=0`` is a setting rather than an absence. A caller's
+other keywords travel with them.
 
 Read through Echo's call record, whose ``runtime_config`` is the config the call
 resolved to after its overrides and keywords were applied, as on any provider.
@@ -11,16 +13,16 @@ resolved to after its overrides and keywords were applied, as on any provider.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
-from dataknobs_bots.testing import BotTestHarness
+from dataknobs_bots.testing import BotTestHarness, WizardConfigBuilder
 from dataknobs_common.exceptions import ValidationError
 from dataknobs_llm.testing import text_response, tool_call_response
 from dataknobs_llm.tools.base import Tool
 
-STRATEGIES = [None, "simple", "react"]
+STRATEGIES = [None, "simple", "react", "wizard"]
 
 
 class _LookupTool(Tool):
@@ -40,9 +42,21 @@ def _config(strategy: str | None, **llm: Any) -> dict[str, Any]:
         "llm": {"provider": "echo", "model": "test", **llm},
         "conversation_storage": {"backend": "memory"},
     }
-    if strategy is not None:
+    if strategy == "wizard":
+        config["reasoning"] = {"strategy": "wizard", "wizard_config": _TALK_WIZARD}
+    elif strategy is not None:
         config["reasoning"] = {"strategy": strategy}
     return config
+
+
+# One open stage: every turn is a stage reply, with no extraction.
+_TALK_WIZARD = (
+    WizardConfigBuilder("talk")
+    .stage("talk", is_start=True, prompt="Talk with the user.")
+    .transition("done", "False")
+    .stage("done", is_end=True, prompt="Done.")
+    .build()
+)
 
 
 async def _turn(harness: BotTestHarness, *, stream: bool, **kwargs: Any) -> None:
@@ -181,9 +195,13 @@ class TestARefusedSettingWritesNothing:
 
 class TestACallersKeyword:
     @pytest.mark.parametrize("stream", [False, True])
-    @pytest.mark.parametrize("strategy", STRATEGIES)
+    @pytest.mark.parametrize("strategy", [s for s in STRATEGIES if s != "wizard"])
     async def test_reaches_every_call_of_the_turn(self, strategy: str | None, stream: bool) -> None:
-        """The first call and the call after a tool result both carry it."""
+        """The first call and the call after a tool result both carry it.
+
+        A wizard stage runs a tool loop only through a stage strategy, which
+        :class:`TestEveryReplyOfAWizardCarriesThem` covers with a ReAct stage.
+        """
         async with await BotTestHarness.create(
             bot_config=_config(strategy),
             main_responses=[
@@ -226,3 +244,126 @@ class TestACallersKeyword:
         ) as harness:
             with pytest.raises(ValidationError, match="stores it on the conversation"):
                 await _turn(harness, stream=False, metadata={"user_id": "u"})
+
+
+def _stage(name: str, **stage: Any) -> dict[str, Any]:
+    return {"name": name, "prompt": f"{name} stage.", **stage}
+
+
+def _wizard(*stages: dict[str, Any]) -> dict[str, Any]:
+    return {"name": "settings", "version": "1.0", "stages": list(stages)}
+
+
+_NAME_SCHEMA = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}},
+    "required": ["name"],
+}
+
+
+class TestEveryReplyOfAWizardCarriesThem:
+    """Each kind of reply a wizard can give is made with the turn's settings."""
+
+    _SETTINGS: ClassVar[dict[str, Any]] = {"temperature": 0.2, "max_tokens": 33, "seed": 7}
+
+    @staticmethod
+    def _carried(harness: BotTestHarness) -> list[tuple[Any, Any, Any]]:
+        calls = harness.provider.calls
+        assert calls, "the provider was not called"
+        configs = [c["runtime_config"] for c in calls]
+        return [(c.temperature, c.max_tokens, c.seed) for c in configs]
+
+    async def _reply(self, harness: BotTestHarness, message: str, *, stream: bool) -> None:
+        if stream:
+            await harness.stream_chat(message, **self._SETTINGS)
+        else:
+            await harness.chat(message, **self._SETTINGS)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_a_stage_reply(self, stream: bool) -> None:
+        config = _wizard(_stage("talk", is_start=True), _stage("done", is_end=True))
+        async with await BotTestHarness.create(
+            wizard_config=config, main_responses=["ok"]
+        ) as harness:
+            await self._reply(harness, "hi", stream=stream)
+            assert self._carried(harness) == [(0.2, 33, 7)]
+
+    async def test_a_help_reply(self) -> None:
+        config = _wizard(
+            _stage(
+                "collect",
+                is_start=True,
+                is_end=True,
+                collection_mode="collection",
+                collection_config={"bank_name": "items", "done_keywords": ["done"]},
+                schema={"type": "object", "properties": {"item": {"type": "string"}}},
+            )
+        )
+        async with await BotTestHarness.create(
+            wizard_config=config, main_responses=["Here is some help."]
+        ) as harness:
+            await self._reply(harness, "help", stream=False)
+            assert self._carried(harness) == [(0.2, 33, 7)]
+
+    @pytest.mark.parametrize("message", ["back", "skip"])
+    async def test_a_reply_that_the_wizard_cannot_go_there(self, message: str) -> None:
+        """At the first stage there is nothing to go back to; a required stage cannot be skipped."""
+        config = _wizard(
+            _stage("gather", is_start=True, schema=_NAME_SCHEMA, can_skip=False),
+            _stage("done", is_end=True),
+        )
+        async with await BotTestHarness.create(
+            wizard_config=config, main_responses=["I can't do that."]
+        ) as harness:
+            await self._reply(harness, message, stream=False)
+            assert self._carried(harness) == [(0.2, 33, 7)]
+
+    async def test_a_clarification_reply(self) -> None:
+        config = _wizard(
+            _stage("gather", is_start=True, schema=_NAME_SCHEMA),
+            _stage("done", is_end=True),
+        )
+        async with await BotTestHarness.create(
+            wizard_config=config,
+            main_responses=["What is your name?"],
+            extraction_results=[[{}]],
+        ) as harness:
+            await self._reply(harness, "hmm", stream=False)
+            assert harness.wizard_stage == "gather"
+            assert self._carried(harness) == [(0.2, 33, 7)]
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_every_call_of_a_stage_s_own_strategy(self, stream: bool) -> None:
+        config = (
+            WizardConfigBuilder("react-stage")
+            .stage(
+                "look",
+                is_start=True,
+                prompt="Look it up.",
+                reasoning="react",
+                max_iterations=3,
+                tools=["lookup"],
+            )
+            .transition("done", "False")
+            .stage("done", is_end=True, prompt="Done.")
+            .build()
+        )
+        async with await BotTestHarness.create(
+            wizard_config=config,
+            main_responses=[tool_call_response("lookup", {"q": "x"}), text_response("found")],
+            tools=[_LookupTool()],
+        ) as harness:
+            await self._reply(harness, "find it", stream=stream)
+            assert self._carried(harness) == [(0.2, 33, 7), (0.2, 33, 7)]
+
+    async def test_they_are_not_stored_with_the_wizard_s_state(self) -> None:
+        """They belong to one turn: the next turn without them carries none."""
+        config = _wizard(_stage("talk", is_start=True), _stage("done", is_end=True))
+        async with await BotTestHarness.create(
+            wizard_config=config, main_responses=["one", "two"]
+        ) as harness:
+            await self._reply(harness, "hi", stream=False)
+            assert harness.wizard_state is not None
+            assert "call_settings" not in harness.wizard_state
+            await harness.chat("again")
+            assert self._carried(harness)[-1] == (None, None, None)
