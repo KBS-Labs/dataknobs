@@ -71,6 +71,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A wizard stage runs the tool calls in its reply.** A stage that lists
+  `tools` offered them to the model, but under `single` (the default),
+  `simple` or a custom strategy that returns the model's calls, the calls were
+  never run: the reply was the call's empty text or the model's preamble, and
+  on `stream_chat()` the call was left in history with no result, which a
+  provider such as Anthropic refuses on the next turn. The bot now runs them
+  inside the stage reply with its own tool loop, capped by
+  `max_tool_iterations`, re-calling the model with the stage prompt rendered
+  afresh, and the wizard saves its state after the loop. Middleware hears
+  each call once through `on_tool_executed`. The same holds for the replies
+  the wizard makes about a stage before `finalize_turn`: a clarification, a
+  validation error, a restart offer, a transform error and a collection-mode
+  help reply, as well as a post-completion amendment. **This changes
+  behaviour**: a stage that listed tools its model called now executes them.
+
+- **A lifecycle tool called in any of a turn's replies is applied in that
+  turn.** `complete_wizard` and `restart_wizard` requests were read only from
+  the stage reply `finalize_turn` makes, so one made in a reply that ended the
+  turn early, or in the first reply of a pushed subflow, was dropped: the
+  model told the user the wizard was done while it stayed open on its stage.
+  Every reply of a turn now records into the turn's
+  `WizardState.lifecycle_signals`, and the wizard applies them once at every
+  way a turn ends. A restart asked for in a reply not yet sent replaces it
+  with the first stage's reply.
+
+- **A streamed turn no longer leaves an unanswered tool call in history.**
+  On `stream_chat()`, a call the bot's tool loop left pending at its cap, or
+  one on the final chunk of a phased strategy's streamed reply, was not
+  paired with a result before the next turn, as it is on `chat()`.
+
+- **The replies a wizard makes about a stage offer the stage's tools, and no
+  others.** A clarification, validation error, restart offer and transform
+  error offered the bot's whole tool list, whatever the stage's `tools:`
+  said, so a stage listing no tools offered all of them on those replies.
+  They now offer what the stage's own reply offers.
+
 - **A wizard stage with `reasoning: grounded` replies.** It raised
   `TypeError` on every turn, because the strategy passed the stage prompt on
   beside its own synthesis prompt and the manager refused the duplicate
@@ -340,6 +376,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package that lives in.
 
 ### Changed
+
+- **Breaking: `PhasedReasoningProtocol.begin_turn()` takes a keyword-only
+  `tool_runner`**, a `ToolCallRunner` (`dataknobs_bots.reasoning.base`) that
+  runs the tool calls in a reply the strategy makes and does not run itself
+  (`run_calls()`, `stream_calls()`). `DynaBot` passes one to every phased
+  strategy. A custom phased strategy must accept it; one whose `begin_turn`
+  takes only `**kwargs` receives it there, and must not forward it to a model
+  call with its other keywords. `ReActReasoning` ignores it;
+  `WizardReasoning` keeps it on `WizardState.tool_runner` for the turn.
+
+- **Breaking: `WizardResponder.generate_clarification_response()`,
+  `generate_validation_response()`, `generate_transform_error_response()` and
+  `generate_restart_offer()` require a keyword-only `wizard_state`**, from
+  which each reply takes its stage tools, turn settings and tool runner.
+  `FinalizePreambleResult` loses `completed_before`, which nothing reads now
+  that the wizard applies lifecycle requests from the state.
 
 - **Breaking: a wizard stage's strategy is given the wizard's runtime
   objects as components.** The stage prompt refresher, the `extra_context`

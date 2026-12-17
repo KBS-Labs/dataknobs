@@ -267,7 +267,8 @@ context_transform: string   # Dotted import path to a (str) -> str callable
 # Optional: Tool Execution
 max_tool_iterations: int     # Max tool execution rounds (default: 5)
                              # Caps the DynaBot-level tool loop for strategies
-                             # that don't handle tool_calls internally
+                             # that don't handle tool_calls internally, including
+                             # a wizard stage whose strategy returns its calls
 
 # Optional: Per-conversation state bounds (see "Bounding Per-Conversation
 # State" below). Both default to None (unbounded — today's behavior).
@@ -2554,7 +2555,11 @@ operating even if some hooks are misconfigured.
 
 Tools are only available to stages that explicitly list them via the `tools` property.
 Stages without a `tools` key receive **no tools** by default. This prevents accidental
-tool calls during data collection stages that could produce blank responses.
+tool calls during data collection stages that could produce blank responses. The same
+list governs every reply the wizard makes about the stage, not only the stage's own:
+a clarification, a validation error, a restart offer, a transform error or a collection-mode help reply
+offers the stage's tools and no others, and runs the calls the model makes in it (see
+[A stage's tool calls](#a-stages-tool-calls)).
 
 ```yaml
 stages:
@@ -3441,11 +3446,11 @@ The `reasoning` field accepts any registered strategy name. Built-in options:
 
 | Value | Behavior |
 |-------|----------|
-| `single` (default) | Direct `manager.complete()` call — fast, one LLM round-trip |
+| `single` (default) | Direct `manager.complete()` call; the bot runs the reply's tool calls |
 | `react` | ReAct reason-act loop with tool calls |
 | `grounded` | Deterministic multi-source KB retrieval + synthesis, built on the stage prompt |
 | `hybrid` | Grounded retrieval + ReAct tool loop, built on the stage prompt |
-| `simple` | Routes through `SimpleReasoning.generate()` (functionally equivalent to `single`) |
+| `simple` | Routes through `SimpleReasoning.generate()` (functionally equivalent to `single`); the bot runs the reply's tool calls |
 | *custom name* | Any strategy registered via `register_strategy()` |
 
 The optional `reasoning_config` dict is forwarded to the strategy's `from_config()`.
@@ -3466,6 +3471,28 @@ the one inside `hybrid`, re-renders the stage prompt between iterations from
 them, and lifecycle tools such as `complete_wizard` reach the wizard through
 them. See [Custom Strategies](custom-strategies.md#used-as-a-wizard-stage) for
 what a strategy of your own reads.
+
+<a id="a-stages-tool-calls"></a>
+
+**A stage's tool calls.** A stage that lists `tools` offers them to the model, and
+every call the model makes is run in the same turn. `react` and `hybrid` run their
+own calls in their loop, capped by `max_iterations`. For any other strategy, `single`,
+`simple` or one of your own that returns the model's calls with its reply, the bot
+runs them with its own tool loop inside the stage reply, capped by the bot's
+`max_tool_iterations`: the tools execute, the model is called again with the stage
+prompt rendered afresh (so it sees what a tool changed), and the reply is the model's
+answer. Middleware hears each call once through `on_tool_executed`, as it does for a
+bot without a wizard. A call the loop leaves unanswered at the cap is paired with a
+result in history before the next turn, on `chat()` and `stream_chat()` alike, so a
+provider that refuses an unanswered call (such as Anthropic) accepts the next turn.
+
+The wizard saves its state only after the loop has finished, and applies what a
+lifecycle tool asked for in the same turn: `complete_wizard` completes the wizard and
+`restart_wizard` restarts it, whichever of the turn's replies the model called them
+in, including one made before the stage's own (a clarification, a help reply, an
+amendment). A restart asked for in a reply that has not yet been sent replaces it with
+the first stage's reply; in a `stream_chat()` reply already streamed, the wizard
+restarts and the next turn begins at the first stage. `grounded` offers no tools.
 
 **ReAct Behavior:**
 
