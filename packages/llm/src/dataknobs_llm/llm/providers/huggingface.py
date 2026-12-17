@@ -366,12 +366,7 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
         response = await self.complete(
             messages, config_overrides=config_overrides, tools=tools, **kwargs
         )
-        yield LLMStreamResponse(
-            delta=response.content,
-            is_final=True,
-            finish_reason=response.finish_reason,
-            model=response.model,
-        )
+        yield LLMStreamResponse.final_from(response, delta=response.content)
 
     async def embed(
         self, texts: Union[str, List[str]], **kwargs: Any

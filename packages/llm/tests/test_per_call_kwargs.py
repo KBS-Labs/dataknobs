@@ -174,12 +174,7 @@ def _sent_generation(name: str, body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _modes(name: str) -> list[bool]:
-    # Bedrock's converse_stream is not served locally: test 7 checks its request.
-    return [False] if name == "bedrock" else [False, True]
-
-
-_CASES = [(name, stream) for name in PROVIDERS if name != "echo" for stream in _modes(name)]
+_CASES = [(name, stream) for name in PROVIDERS if name != "echo" for stream in (False, True)]
 
 
 class TestAConfigFieldKeywordIsAppliedEverywhere:

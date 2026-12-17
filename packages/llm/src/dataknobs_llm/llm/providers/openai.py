@@ -237,6 +237,8 @@ class OpenAIAdapter(LLMAdapter):
 
         Returns:
             Standard ``LLMResponse`` with content, tool_calls, and usage.
+            ``metadata["system_fingerprint"]`` names the backend configuration
+            that answered, when the response carries one.
 
         Raises:
             ValidationError: If a tool call carries arguments that are not a
@@ -258,14 +260,30 @@ class OpenAIAdapter(LLMAdapter):
             # 'length' — the same silent-truncation hazard as Anthropic's
             # 'max_tokens' (see LLMResponse.truncated).
             truncated=choice.finish_reason == "length",
-            usage={
-                "prompt_tokens": response.usage.prompt_tokens,
-                "completion_tokens": response.usage.completion_tokens,
-                "total_tokens": response.usage.total_tokens,
-            }
-            if response.usage
-            else None,
+            usage=self.adapt_usage(response.usage),
+            metadata=self.response_metadata(getattr(response, "system_fingerprint", None)),
         )
+
+    @staticmethod
+    def adapt_usage(usage: Any) -> Dict[str, int] | None:
+        """A response's or a stream's ``usage`` object in the standard shape."""
+        if not usage:
+            return None
+        return {
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "total_tokens": usage.total_tokens,
+        }
+
+    @staticmethod
+    def response_metadata(system_fingerprint: str | None) -> Dict[str, Any]:
+        """What a response keeps in ``metadata``, buffered or streamed.
+
+        ``system_fingerprint`` identifies the backend configuration that
+        served the request; with the response's ``model`` it says which build
+        answered. Absent when the server sends none.
+        """
+        return {"system_fingerprint": system_fingerprint} if system_fingerprint else {}
 
     def adapt_config(self, config: LLMConfig) -> Dict[str, Any]:
         """Convert config to OpenAI parameters."""
@@ -727,6 +745,9 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         adapted_messages = self.adapter.adapt_messages(messages)
         params = self._build_api_kwargs(runtime_config, wire_extra)
         params["stream"] = True
+        # A stream reports usage only when asked, in a chunk of its own with
+        # no choices, after the chunk carrying finish_reason.
+        params["stream_options"] = {"include_usage": True}
 
         # Handle tools if provided
         if tools:
@@ -740,17 +761,28 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # Accumulate tool call deltas across chunks. OpenAI sends them
         # incrementally via delta.tool_calls[i].index.
         tool_call_accumulators: dict[int, dict[str, Any]] = {}
+        # What the final chunk reports, gathered as the chunks arrive: the
+        # finish reason, then the usage chunk after it, so the final chunk is
+        # built once the stream has ended.
+        finish_reason: str | None = None
+        usage: Dict[str, int] | None = None
+        answered_model: str | None = None
+        system_fingerprint: str | None = None
 
         # Iterate through the translating wrapper so a vendor error surfacing
         # mid-stream (rate limit, connection drop) is translated too — not
         # just the create() above.
         async for chunk in self._iter_translated(stream):
+            answered_model = chunk.model or answered_model
+            system_fingerprint = getattr(chunk, "system_fingerprint", None) or system_fingerprint
+            usage = self.adapter.adapt_usage(getattr(chunk, "usage", None)) or usage
             choice = chunk.choices[0] if chunk.choices else None
             if not choice:
                 continue
 
             delta = choice.delta
-            finish_reason = choice.finish_reason
+            if choice.finish_reason is not None:
+                finish_reason = choice.finish_reason
 
             # Accumulate tool call deltas
             if delta.tool_calls:
@@ -771,28 +803,35 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
                         if tc_delta.function.arguments:
                             acc["arguments"] += tc_delta.function.arguments
 
-            # Yield content chunks
-            content = delta.content or ""
-            if content or finish_reason is not None:
-                # Build tool_calls on final chunk
-                accumulated_tool_calls = None
-                if finish_reason is not None and tool_call_accumulators:
-                    accumulated_tool_calls = self.adapter.build_tool_calls(
-                        (acc["name"], acc["arguments"], acc["id"])
-                        for _, acc in sorted(tool_call_accumulators.items())
-                    )
+            if delta.content:
+                yield LLMStreamResponse(delta=delta.content, is_final=False)
 
-                chunk_resp = LLMStreamResponse(
-                    delta=content,
-                    is_final=finish_reason is not None,
-                    finish_reason=finish_reason,
-                    truncated=finish_reason == "length",
-                    tool_calls=accumulated_tool_calls,
-                    model=runtime_config.model if finish_reason is not None else None,
-                )
-                if chunk_resp.is_final:
-                    self._warn_if_truncated(chunk_resp)
-                yield chunk_resp
+        if finish_reason is None:
+            # The server ended the stream without saying why the answer
+            # stopped, so there is no final chunk to report; the caller sees
+            # the stream end without one, and this says why.
+            logger.warning(
+                "OpenAI stream for model %s ended without a finish reason: no final "
+                "chunk, so no usage or tool calls are reported",
+                answered_model or runtime_config.model,
+            )
+            return
+        final_chunk = LLMStreamResponse.final_from(
+            LLMResponse(
+                content="",
+                model=answered_model or runtime_config.model,
+                finish_reason=finish_reason,
+                truncated=finish_reason == "length",
+                usage=usage,
+                tool_calls=self.adapter.build_tool_calls(
+                    (acc["name"], acc["arguments"], acc["id"])
+                    for _, acc in sorted(tool_call_accumulators.items())
+                ),
+                metadata=self.adapter.response_metadata(system_fingerprint),
+            )
+        )
+        self._warn_if_truncated(final_chunk)
+        yield final_chunk
 
     async def embed(
         self, texts: Union[str, List[str]], **kwargs: Any

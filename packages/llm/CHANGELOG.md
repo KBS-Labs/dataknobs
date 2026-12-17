@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`LLMStreamResponse.final_from(response, *, delta="")`: a stream's final
+  chunk built from the whole answer.** It copies `model`, `usage`,
+  `finish_reason`, `truncated`, `tool_calls`, `cost_usd` and a copy of
+  `metadata` from an `LLMResponse`. Every provider builds its final chunk this
+  way, so a stream reports what `complete` returns for the same call.
+
+- **Ollama keeps where a reply's time went.** `metadata` carries
+  `total_duration`, `load_duration`, `prompt_eval_duration` and
+  `eval_duration` (nanoseconds), and `prompt_eval_cached_count` (prompt tokens
+  served from the server's cache, which `usage["prompt_tokens"]` includes),
+  under Ollama's own names. A field the server does not send is `None`. They
+  are on the buffered response and on a stream's final chunk.
+
+- **OpenAI keeps `system_fingerprint`** in `metadata`, buffered and streamed,
+  when the server sends one.
+
 - **`LLMProvider.option_keys` and `option_key_readers()`: which provider
   reads which `options` key.** Each provider declares the `LLMConfig.options`
   keys it reads; `option_key_readers()` (`dataknobs_llm.llm.providers`) maps
@@ -153,6 +169,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirms.
 
 ### Fixed
+
+- **A stream's final chunk reports what the same call returns buffered.**
+  Before, each provider built its final chunk field by field, and most dropped
+  something:
+  - Ollama dropped all of `metadata`.
+  - Anthropic dropped `usage` and `metadata`, and named the requested model
+    rather than the snapshot that answered.
+  - OpenAI named the requested model and never had `usage`.
+  - Bedrock dropped `metadata` (`raw_finish_reason`).
+  - `EchoProvider` dropped `cost_usd` and every `metadata` key except
+    `prompt_truncated`.
 
 - **An Anthropic config that sets `temperature` or `top_p` is sent.** The
   installed SDK's `messages.create` and `messages.stream` take neither as an
@@ -386,6 +413,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synchronous helpers still answer over it.
 
 ### Changed
+
+- **Streamed `model` is the model that answered.** OpenAI and Anthropic
+  streams name the dated snapshot that served an alias, as `complete` already
+  did. A bot's streamed turn now records the same `model` as a buffered one,
+  and a streamed Anthropic or OpenAI turn carries its token `usage`.
+
+- **An OpenAI stream sends `stream_options={"include_usage": True}`** and
+  emits its final chunk once the stream has ended, after the usage chunk
+  rather than on the chunk carrying `finish_reason`. Content on that chunk is
+  delivered as an ordinary chunk first. An OpenAI-compatible server behind
+  `api_base` must accept `stream_options`.
+
+- **`EchoProvider`'s stream reports a scripted answer's `finish_reason` as
+  given.** An empty answer with no finish reason used to end its stream with
+  `"stop"`. It now reports `None`, as `complete` does.
 
 - **Breaking: a keyword argument to `complete` or `stream_complete` means
   the same thing on every provider, and is honoured or refused by name.** A

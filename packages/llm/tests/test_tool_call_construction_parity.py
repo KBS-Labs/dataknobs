@@ -119,7 +119,8 @@ def _delta_chunk(
     ]
     delta = types.SimpleNamespace(content=content or None, tool_calls=calls or None)
     choice = types.SimpleNamespace(delta=delta, finish_reason=finish_reason)
-    return types.SimpleNamespace(choices=[choice])
+    # ``model`` is a required field of the SDK's ``ChatCompletionChunk``.
+    return types.SimpleNamespace(choices=[choice], model="gpt-4")
 
 
 class _Stream:
