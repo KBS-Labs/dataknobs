@@ -273,7 +273,16 @@ class TestACallersKeyword:
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize(
         "name",
-        ["metadata", "tools", "branch_name", "system_prompt_override", "manager", "llm"],
+        [
+            "metadata",
+            "tools",
+            "branch_name",
+            "system_prompt_override",
+            "manager",
+            "llm",
+            "tool_runner",
+            "initial_context",
+        ],
     )
     async def test_one_naming_a_parameter_of_the_turn_s_own_calls_is_refused(
         self, name: str, stream: bool

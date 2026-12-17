@@ -605,7 +605,8 @@ provider with the meaning it has there: a config field (`seed`, `top_p`, ...)
 is a per-call override, a parameter the provider's API takes is sent as one,
 and anything else is refused by name with `ValidationError`. A keyword that
 names a parameter the bot passes itself (`metadata`, `tools`, `branch_name`,
-`system_prompt_override`, `manager`, `llm`, `tool_runner`) is refused. Either refusal is
+`system_prompt_override`, `manager`, `llm`, `tool_runner`, `initial_context`)
+is refused. Either refusal is
 raised before the turn starts: no middleware runs, and the user's message is
 not added to the conversation.
 
