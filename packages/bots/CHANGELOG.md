@@ -71,6 +71,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A greeting is made as a turn is.** `DynaBot.greet()` took none of
+  `chat()`'s settings, sent none of the bot's defaults (`default_temperature`
+  / `default_max_tokens`), and offered no tools: a wizard's start stage that
+  listed `tools` greeted without them. It now takes `temperature`,
+  `max_tokens`, `llm_config_overrides` and provider keywords, refused as
+  `chat()` refuses them, before any middleware runs; sends the bot's
+  defaults; and a wizard's greeting offers the tools its start stage lists
+  and the bot runs the calls the model makes in it. A `complete_wizard` or
+  `restart_wizard` call in a greeting is applied, and a call left unanswered
+  is paired in history before the user's first turn.
+
+- **A wizard's greeting fires `on_turn_end`.** It fired `on_turn_start` and
+  never `on_turn_end`, so every greeting left an unpaired start for a hook
+  pairing the two. It now fires `on_turn_end` with `reason="greet"`, after
+  the state is saved.
+
+- **A refusal written while a reasoning strategy is built reaches the bot's
+  caller as itself.** `DynaBot.from_config` reported every wizard
+  construction refusal as `OperationError: Failed to create plugin 'wizard'
+  (ConfigurationError)`, with its words only on `__cause__`. The refusals the
+  wizard writes, which name only the stage, strategy or setting the config's
+  author wrote, now arrive with their own type and words: `ConfigurationError`
+  for a stage listing tools its strategy ignores and for `banks` with
+  `artifact`, `ValueError` for a missing `wizard_config`, a wizard with no
+  stages, and a transition with no `target`.
+
 - **A wizard stage runs the tool calls in its reply.** A stage that lists
   `tools` offered them to the model, but under `single` (the default),
   `simple` or a custom strategy that returns the model's calls, the calls were
@@ -386,6 +412,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package that lives in.
 
 ### Changed
+
+- **Breaking: a wizard stage that lists tools under a strategy that never
+  offers them is refused.** `grounded` replies from what it retrieves and
+  offers the model no tools, so a stage listing `tools:` under it, by
+  `reasoning: grounded` or the wizard's `settings.tool_reasoning` default,
+  had them silently unused. It is now refused with a `ConfigurationError`
+  naming the stage and the strategy, when the bot is built. Use
+  `reasoning: hybrid` or `react` for such a stage. A strategy declares this
+  with the new `StrategyCapabilities.ignores_tools`; one registered after
+  the wizard is built is refused at the stage's first reply.
+
+- **Breaking: errors from building a reasoning strategy keep their family.**
+  `create_reasoning_from_config` (and so `DynaBot.from_config`) builds through
+  `create_surfacing`, as the memory, knowledge-base and source factories do.
+  A factory's own error is still bounded to the strategy's name and the
+  error's type, but a `ValueError` or `ValidationError` now arrives as a
+  `FactoryValueError` and a `ConfigurationError`, `ResourceError`,
+  `TimeoutError`, `ConcurrencyError` or `SerializationError` as a bounded
+  error of its own family, where all of them were an `OperationError`. An
+  `except OperationError` around bot construction no longer catches them.
+
+- **Breaking: `ReasoningStrategy.greet()` takes keyword-only `tools` and
+  `tool_runner`.** `DynaBot.greet()` passes the bot's tools, a runner for the
+  greeting's tool calls, and the turn's settings in `**kwargs`. The base
+  implementation's template greeting ignores them; an override must accept
+  them, and pass `**kwargs` on to its model calls.
 
 - **Breaking: `PhasedReasoningProtocol.begin_turn()` takes a keyword-only
   `tool_runner`**, a `ToolCallRunner` (`dataknobs_bots.reasoning.base`) that

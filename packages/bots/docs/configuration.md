@@ -596,16 +596,16 @@ llm:
 A bot sends the `temperature` and `max_tokens` its configuration sets and no
 others: an unset one is left to the provider, so a model's own default applies
 (Anthropic, whose API requires a token budget, sends its own). For one turn,
-`chat()` and `stream_chat()` take `temperature=` and `max_tokens=`, or the same
+`chat()`, `stream_chat()` and `greet()` take `temperature=` and `max_tokens=`, or the same
 fields in `llm_config_overrides`; `0` is a setting, not an absence. Giving one
 field both ways with different values raises `ValidationError`.
 
-Any other keyword given to `chat()` or `stream_chat()` is passed to the
+Any other keyword given to `chat()`, `stream_chat()` or `greet()` is passed to the
 provider with the meaning it has there: a config field (`seed`, `top_p`, ...)
 is a per-call override, a parameter the provider's API takes is sent as one,
 and anything else is refused by name with `ValidationError`. A keyword that
 names a parameter the bot passes itself (`metadata`, `tools`, `branch_name`,
-`system_prompt_override`, `manager`, `llm`) is refused. Either refusal is
+`system_prompt_override`, `manager`, `llm`, `tool_runner`) is refused. Either refusal is
 raised before the turn starts: no middleware runs, and the user's message is
 not added to the conversation.
 
@@ -3034,6 +3034,11 @@ if greeting:
 # User's first message now answers the wizard's question
 ```
 
+`greet()` takes the settings `chat()` does (`temperature`, `max_tokens`,
+`llm_config_overrides` and provider keywords), and a greeting made by the model is
+sent with the bot's defaults when none is given, as a turn is. A refused setting
+raises `ValidationError` before any middleware runs.
+
 The greeting is generated from the wizard's **start stage**, taking the first
 of these that applies:
 
@@ -3047,6 +3052,14 @@ of these that applies:
    turn — the template is the stage's response, not its opening line, so the
    bot repeats it for as long as the wizard stays on that stage.
 4. The start stage's `prompt`, sent to the LLM to generate one.
+
+A greeting made by the model is the start stage's reply, made as any of its replies
+is: it offers the tools the stage lists, and the bot runs the calls the model makes
+in it (see [A stage's tool calls](#a-stages-tool-calls)), so a greeting can look
+something up before it is sent. A `complete_wizard` or `restart_wizard` call in it is
+applied, and a call left unanswered is paired in history before the user's first
+turn. The greeting is a turn: `on_turn_start` and then `on_turn_end`
+(`reason="greet"`) fire for it.
 
 > Only the **start** stage has a greeting turn, so the strategy-level field
 > reaches only that stage. To open a mid-flow stage with a fixed line, set
@@ -3449,7 +3462,7 @@ The `reasoning` field accepts any registered strategy name. Built-in options:
 |-------|----------|
 | `single` (default) | Direct `manager.complete()` call; the bot runs the reply's tool calls |
 | `react` | ReAct reason-act loop with tool calls |
-| `grounded` | Deterministic multi-source KB retrieval + synthesis, built on the stage prompt |
+| `grounded` | Deterministic multi-source KB retrieval + synthesis, built on the stage prompt. Offers no tools, so a stage listing `tools` under it is refused |
 | `hybrid` | Grounded retrieval + ReAct tool loop, built on the stage prompt |
 | `simple` | Routes through `SimpleReasoning.generate()` (functionally equivalent to `single`); the bot runs the reply's tool calls |
 | *custom name* | Any strategy registered via `register_strategy()` |
@@ -3461,7 +3474,7 @@ custom strategy options) at the stage level.
 **What a stage's strategy is given.** Every stage reply is made with the stage
 prompt (the bot's system prompt with the stage's context appended), the turn's
 settings (`temperature`, `max_tokens`, `llm_config_overrides` and keywords passed
-to `chat()` / `stream_chat()`), and the bot's LLM. A strategy receives the stage
+to `chat()`, `stream_chat()` or `greet()`), and the bot's LLM. A strategy receives the stage
 prompt as `system_prompt_override`. `grounded` and `hybrid` build what they
 retrieve onto it, so the stage's goal and the retrieved context reach the model
 together; the bot's LLM is what `intent: {mode: extract}` asks for search
@@ -3498,7 +3511,15 @@ lifecycle tool asked for in the same turn: `complete_wizard` completes the wizar
 in, including one made before the stage's own (a clarification, a help reply, an
 amendment). A restart asked for in a reply that has not yet been sent replaces it with
 the first stage's reply; in a `stream_chat()` reply already streamed, the wizard
-restarts and the next turn begins at the first stage. `grounded` offers no tools.
+restarts and the next turn begins at the first stage.
+
+**A stage cannot list tools its strategy never offers.** `grounded` replies from what
+it retrieves and offers the model no tools, so a stage that lists `tools` under it,
+by `reasoning: grounded` or through the wizard's `settings.tool_reasoning` default,
+is refused with a `ConfigurationError` naming the stage, when the bot is built. Use
+`reasoning: hybrid` (retrieval plus a tool loop) or `react` for such a stage. A
+strategy of your own declares the same with `ignores_tools` in its `capabilities()`;
+one registered after the bot is built is refused at the stage's first reply.
 
 **ReAct Behavior:**
 
