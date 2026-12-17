@@ -415,3 +415,56 @@ class TestEveryReplyOfAWizardCarriesThem:
             assert "call_settings" not in harness.wizard_state
             await harness.chat("again")
             assert self._carried(harness)[-1] == (None, None, None)
+
+
+#: A greeting has no user message, so the conversation must hold a system prompt.
+_GREETING_CONFIG = {**_config("wizard"), "system_prompt": "You are helpful."}
+
+
+class TestAGreetingIsMadeWithThem:
+    """``greet()`` takes ``chat``'s settings and sends the bot's defaults.
+
+    A greeting is the start stage's reply, made before the user speaks; the
+    same settings apply to it as to the turn that answers it.
+    """
+
+    async def test_a_bot_default_the_provider_lacks_is_sent(self) -> None:
+        async with await BotTestHarness.create(
+            bot_config=_GREETING_CONFIG, main_responses=["hello"]
+        ) as harness:
+            harness.bot.default_temperature = 0.8
+            await harness.bot.greet(harness.context)
+            assert _settings(harness) == [(0.8, None)]
+
+    async def test_a_caller_s_zero_is_sent(self) -> None:
+        async with await BotTestHarness.create(
+            bot_config=_GREETING_CONFIG, main_responses=["hello"]
+        ) as harness:
+            await harness.bot.greet(harness.context, temperature=0, max_tokens=12)
+            assert _settings(harness) == [(0, 12)]
+
+    async def test_a_caller_s_keyword_reaches_the_provider(self) -> None:
+        async with await BotTestHarness.create(
+            bot_config=_GREETING_CONFIG, main_responses=["hello"]
+        ) as harness:
+            await harness.bot.greet(harness.context, llm_config_overrides={"seed": 7})
+            assert harness.provider.calls[-1]["runtime_config"].seed == 7
+
+    @pytest.mark.parametrize(
+        "refused",
+        [
+            {"temperature": 0.2, "llm_config_overrides": {"temperature": 0.5}},
+            {"metadata": {"k": "v"}},
+            {"tool_runner": None},
+        ],
+        ids=["conflicting-fields", "reserved-keyword", "the-greeting-s-own-parameter"],
+    )
+    async def test_a_refused_setting_reaches_no_middleware(self, refused: dict[str, Any]) -> None:
+        recorder = _HookRecorder()
+        async with await BotTestHarness.create(
+            bot_config=_GREETING_CONFIG, main_responses=["hello"], middleware=[recorder]
+        ) as harness:
+            with pytest.raises(ValidationError):
+                await harness.bot.greet(harness.context, **refused)
+            assert recorder.hooks == []
+            assert harness.provider.calls == []

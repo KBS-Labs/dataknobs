@@ -33,7 +33,7 @@ import dataknobs_bots.reasoning
 
 #: The methods through which a turn's reply is produced.
 REPLY_METHODS = frozenset(
-    {"complete", "stream_complete", "generate", "stream_generate", "begin_turn"}
+    {"complete", "stream_complete", "generate", "stream_generate", "begin_turn", "greet"}
 )
 
 #: The last name of each mapping that carries a turn's settings, and where it

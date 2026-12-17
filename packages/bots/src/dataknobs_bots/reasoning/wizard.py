@@ -2131,6 +2131,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         llm: Any,
         *,
         initial_context: dict[str, Any] | None = None,
+        tools: list[Any] | None = None,
+        tool_runner: ToolCallRunner | None = None,
         **kwargs: Any,
     ) -> Any | None:
         """Generate a bot-initiated greeting from the wizard's start stage.
@@ -2148,6 +2150,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         (e.g. "Welcome! What is your name?") so the user's first turn answers
         the wizard's question rather than sending a throwaway message.
 
+        The greeting is a turn: it is made with the turn's settings, offers
+        the tools the stage's ``tools:`` lists and runs the calls the model
+        makes in it, applies a ``complete_wizard`` or ``restart_wizard``
+        request made in it, and fires ``on_turn_start`` and then
+        ``on_turn_end`` (``reason="greet"``).
+
         Args:
             manager: ConversationManager or compatible manager instance
             llm: LLM provider instance
@@ -2155,7 +2163,13 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 ``wizard_state.data`` before generating the greeting.
                 These values are available to the start stage's prompt
                 template and transforms.
-            **kwargs: Additional generation parameters
+            tools: The bot's tools; the greeting offers those the stage's
+                ``tools:`` lists.
+            tool_runner: Runs the tool calls in the greeting, for a stage
+                whose strategy does not run them itself, as
+                :meth:`begin_turn`'s does.
+            **kwargs: The turn's settings, for every model call the greeting
+                makes.
 
         Returns:
             LLM response object with wizard metadata
@@ -2166,6 +2180,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # Merge initial context into wizard state data
         if initial_context:
             wizard_state.data.update(initial_context)
+
+        # The turn's settings, runner and lifecycle requests, as begin_turn
+        # sets them: a greeting is the start stage's reply, made as any is.
+        wizard_state.call_settings = dict(kwargs)
+        wizard_state.tool_runner = tool_runner
+        wizard_state.lifecycle_signals = LifecycleSignals()
 
         logger.info(
             "Wizard greet: stage='%s', history=%s",
@@ -2201,7 +2221,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             llm,
             stage,
             wizard_state,
-            tools=[],
+            tools=tools,
         )
         response = stage_result.response
 
@@ -2234,7 +2254,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                     llm,
                     landing_stage,
                     wizard_state,
-                    tools=[],
+                    tools=tools,
                 )
                 response = stage_result.response
                 WizardResponder.prepend_messages_to_response(response, auto_advance_messages)
@@ -2244,10 +2264,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             # where the user's message was directed at the previous stage).
             wizard_state.skip_extraction = False
 
-        # Persist wizard state
-        await self._save_wizard_state(manager, wizard_state)
-
-        return response
+        # Apply what the greeting's tool calls asked, save, and end the turn.
+        return await self._end_turn_early(
+            manager, llm, wizard_state, "", response, tools, reason="greet"
+        )
 
     # =========================================================================
     # Phased Turn Protocol (PhasedReasoningProtocol)
@@ -3641,8 +3661,9 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         """End a turn whose reply was made before ``finalize_turn``.
 
         The one exit of :meth:`begin_turn` and :meth:`process_input` for an
-        early reply: applies the turn's lifecycle requests, saves the
-        state, and fires ``on_turn_end`` with *reason*.
+        early reply, and of :meth:`greet`, which has no ``finalize_turn``:
+        applies the turn's lifecycle requests, saves the state, and fires
+        ``on_turn_end`` with *reason*.
 
         Args:
             manager: ConversationManager instance.
@@ -3681,7 +3702,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         :meth:`begin_turn` (``"amendment"`` / ``"navigation"``) and
         :meth:`process_input` (``"clarification"`` /
         ``"collection_help"`` / ``"collection_loop"`` /
-        ``"confirmation"`` / ``"validation_error"``); the stream
+        ``"confirmation"`` / ``"validation_error"``); :meth:`greet`
+        (``"greet"``); the stream
         abandonment path (``"abandoned"``); and the non-conversational
         :meth:`advance` API (``"advance"``, with ``manager=None``).
         Resolves the active subflow FSM so a turn that ended deep in
