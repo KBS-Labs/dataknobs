@@ -769,7 +769,8 @@ Two provider `options` tune the dynamic path (both optional):
 | `model_limits_dynamic` | `true` | Set `false` to disable Models-API calls entirely (resource-only). |
 
 A consumer that prefers to drive freshness on its own schedule can call
-`await provider.refresh_model_limits()` to force an immediate refresh.
+`await provider.refresh_model_metadata()` to force an immediate refresh
+(`refresh_model_limits()`, its earlier name, does the same).
 
 The bundled fallback resource is kept current with a maintainer tool that
 reconciles it against the live API — `bin/update-model-limits.sh --check` reports
@@ -791,6 +792,7 @@ ordered list of sources **facet-by-facet, highest precedence first**.
 | `max_output_tokens` | `ModelConstraints.max_tokens_ceiling` |
 | `capabilities` | `get_capabilities()` |
 | `rejected_params` | `ModelConstraints.rejected_params` (family rule) |
+| `build` | `get_model_build()` (resolved by exact id only; see [Which build answered](#which-build-answered-get_model_build)) |
 | `param_remaps`, `pricing`, `available`, `aliases` | (per-provider bindings) |
 
 The merge is **override, not union**: for each facet the first source with a
@@ -956,9 +958,14 @@ matcher would false-resolve `nomic-embed-text` to `nomic-embed-text-v2-moe:lates
 consumer can still model private GPU cost through
 `model_profile_overrides.pricing`, which lights up `get_pricing` / `estimate_cost`.
 
+A bare name is read as Ollama itself reads it: `gemma3` is `gemma3:latest` when
+that is installed, so `initialize()` binds the provider to it (and rewrites
+`config.model` to the tagged id). With no `:latest` installed, a bare name binds
+to another installed tag of the same model, the first the server lists.
+
 ```python
-# Capabilities + context window come live from the local server; a bare alias
-# (llama3.1) resolves an installed tagged model (llama3.1:8b).
+# Capabilities + context window come live from the local server; a bare name
+# (llama3.1) resolves its installed :latest tag, else another installed tag (llama3.1:8b).
 create_llm_provider({"provider": "ollama", "model": "llama3.1"})
 
 # Model private GPU cost (Ollama serves no pricing of its own):
@@ -1068,6 +1075,81 @@ llm = create_llm_provider({"provider": "openai", "model": "gpt-4o"})
 cost = llm.estimate_cost(response)          # resolves gpt-4o pricing, then computes
 price = llm.get_pricing("gpt-4o-mini")      # ModelPricing (facts only)
 ```
+
+#### Which build answered (`get_model_build`)
+
+A model's name is not its identity: the same name is re-pulled, re-quantized and
+re-tagged. A caller recording what answered (an evaluation run, an audit log,
+vectors stored beside the model that made them) reads the profile's `build`
+facet, a `ModelBuild` (`from dataknobs_llm.llm import ModelBuild`):
+
+| Field | Ollama source (`/api/tags`) |
+|-------|-----------------------------|
+| `digest` | `digest`, which changes on a re-pull |
+| `family` | `details.family` |
+| `parameter_size` | `details.parameter_size`, as reported (`"3.2B"`) |
+| `quantization` | `details.quantization_level` |
+| `format` | `details.format` |
+| `size_bytes` | `size` |
+
+Each field is `None` when the server omits it. `details.parent_model` is not
+recorded: for a model created from a local file it is that file's path on the
+serving machine.
+
+Read it after a refresh, in two calls. The value is as fresh as the last refresh
+and no fresher, so a model re-pulled since then reports its old build until the
+next one:
+
+```python
+await provider.refresh_model_metadata()   # re-reads every live source, ignoring the TTL
+build = provider.get_model_build()        # ModelBuild | None; pass a model id for another model
+```
+
+| Provider | `get_model_build()` |
+|----------|---------------------|
+| Ollama | the installed model's build, from `/api/tags` |
+| OpenAI, Anthropic, Bedrock, HuggingFace | `None`: none reports a build outside a response, where `LLMResponse.model` names the snapshot that answered |
+| any, with a pinned override | the pinned build |
+
+`refresh_model_metadata()` is on every provider. It polls Ollama's
+`/api/tags` and `/api/show`, Anthropic's Models API, and Bedrock's account
+catalog when `options["model_availability_live"]` is set; a provider with no
+live source does nothing. It never raises: a failed poll leaves the last known
+values in place.
+
+**A build is resolved by exact id, never by family.** The other facets may come
+from a sibling: a request for an uninstalled `llama3.1:405b` takes the installed
+`llama3.1:8b`'s capabilities and window, and a bare alias takes a dated
+snapshot's ceilings. A sibling's build would be a false statement of which
+artifact answered, so `get_model_build("llama3.1:405b")` is `None` there. "Exact"
+compares canonical ids: for Ollama, `gemma3` and `gemma3:latest` are the same
+model. The set of facets resolved this way is
+`dataknobs_llm.llm.model_profile.EXACT_MATCH_FACETS`, and each built-in source
+(`ConfigOverrideSource`, `BundledResourceSource`, `LiveApiSource`) takes a
+`canonical_id=` argument to say what "exact" means for a vendor's ids.
+
+**A pinned build outranks the live one.** `model_profile_overrides` may pin a
+build for a provider that cannot report one (a hosted model whose snapshot you
+fix, a HuggingFace endpoint). Pinning one on Ollama replaces what the server
+reports, as every override does for its facet:
+
+```python
+create_llm_provider({
+    "provider": "openai",
+    "model": "gpt-4o-2024-08-06",
+    "model_profile_overrides": {"build": {"digest": "gpt-4o-2024-08-06"}},
+})
+```
+
+In a per-model override map, a build is pinned under the model's own id. An
+entry keyed by family, such as `{"gpt-4o": {"build": ...}}`, still lends its
+other facets to `gpt-4o-2024-08-06`, but not its build.
+
+A wrapping provider (`CachingEmbedProvider`, `CapturingProvider`, and the
+synchronous adapter `create_llm_provider(..., is_async=False)` returns) answers
+`get_capabilities`, `get_constraints`, `get_pricing` and `get_model_build` with
+what the provider it wraps answers, and `refresh_model_metadata()` refreshes that
+provider.
 
 ### Vendor-error translation (all providers)
 
