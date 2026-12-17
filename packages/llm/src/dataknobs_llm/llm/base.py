@@ -59,6 +59,7 @@ See Also:
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -1214,10 +1215,11 @@ class _ShapedRequest(NamedTuple):
     Three pieces a provider's build method needs to finish a request, with
     constraints resolved exactly once:
 
-    - ``config``: the runtime config after folding shaped per-call kwargs and
-      applying the canonical-space drop/clamp — feed this to ``adapt_config``.
-    - ``wire_extra``: per-call kwargs that are *not* shaped fields — merge these
-      straight into the adapted wire dict (each provider chooses where).
+    - ``config``: the runtime config after the canonical-space drop/clamp —
+      feed this to ``adapt_config``.
+    - ``wire_extra``: the per-call keywords that are not config fields, each one
+      this provider can send — place these on the wire (each provider chooses
+      where).
     - ``constraints``: the resolved constraints, threaded back so the caller's
       ``_apply_param_remaps`` reuses them (no second resolver build).
     """
@@ -1227,8 +1229,66 @@ class _ShapedRequest(NamedTuple):
     constraints: ModelConstraints
 
 
+class _ResolvedCall(NamedTuple):
+    """The output of :meth:`ConfigOverrideMixin._resolve_call`.
+
+    - ``config``: the runtime config, with ``config_overrides`` and every
+      config-field keyword applied as one set of overrides.
+    - ``wire_extra``: every other keyword, each one this provider can send;
+      the builder places them (:meth:`LLMProvider._shape_request_params`).
+    """
+
+    config: LLMConfig
+    wire_extra: Dict[str, Any]
+
+
+def sdk_parameters(*methods: Callable[..., Any]) -> frozenset[str]:
+    """The named parameters every one of *methods* takes, read from their signatures.
+
+    For a provider whose vendor SDK has a closed signature (no ``**kwargs``):
+    what the SDK takes is the vendor's published schema, so a provider's
+    :meth:`LLMProvider._placeable_wire_kwargs` is read from it rather than
+    listed by hand. ``self`` and variadic parameters are not counted.
+    """
+    sets = [
+        {
+            name
+            for name, parameter in inspect.signature(method).parameters.items()
+            if name != "self"
+            and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+        }
+        for method in methods
+    ]
+    return frozenset(set.intersection(*sets)) if sets else frozenset()
+
+
+def _is_config_field_kwarg(key: str, value: Any, fields: Iterable[str]) -> bool:
+    """Whether a per-call keyword names a config field, and so is an override.
+
+    ``response_format`` is decided by type: a string (or ``None``) is the
+    config field, and any other value, such as OpenAI's
+    ``{"type": "json_object"}``, is the vendor's own parameter.
+    """
+    if key not in fields:
+        return False
+    if key == "response_format":
+        return value is None or isinstance(value, str)
+    return True
+
+
 class LLMProvider(ABC):
     """Base LLM provider interface."""
+
+    #: The :attr:`LLMConfig.options` keys this provider reads. The base reads
+    #: ``embedding_dim``; a provider unions in its own. A provider that refuses
+    #: an ``options`` key it does not know tolerates any key another registered
+    #: provider declares (:func:`option_keys_known_anywhere`), so a consumer's
+    #: own provider takes part by declaring its keys here.
+    option_keys: ClassVar[frozenset[str]] = frozenset({"embedding_dim"})
+
+    #: Declared by :class:`ConfigOverrideMixin`, which every concrete provider
+    #: mixes in: the keys a per-call keyword may name as a config override.
+    ALLOWED_CONFIG_OVERRIDES: ClassVar[set[str]]
 
     #: Consumer-declared family key, or ``None`` to derive it from the config.
     #: A class-level default so :attr:`provider_name`'s getter works before any
@@ -2248,6 +2308,66 @@ class LLMProvider(ABC):
             f" and {rest} more" if rest else "",
         )
 
+    def _placeable_wire_kwargs(self) -> frozenset[str]:
+        """The per-call keywords, other than config fields, this provider can send.
+
+        Each one is placed where the vendor's API takes it; any other keyword
+        is refused by name (:meth:`_check_wire_kwargs`) before a request is
+        made. Empty by default, so a provider that places nothing refuses
+        everything rather than dropping it. A provider whose vendor publishes
+        a schema reads its set from that schema.
+        """
+        return frozenset()
+
+    def _check_wire_kwargs(
+        self, config: LLMConfig, extra: Mapping[str, Any] | None
+    ) -> Dict[str, Any]:
+        """Return the per-call keywords to send, or refuse one by name.
+
+        - Where *config* states a ``response_schema``, a ``response_format``
+          keyword is dropped with a warning: the schema is the narrower
+          request.
+        - A config field here means the caller skipped :meth:`_resolve_call`,
+          which is where a config-field keyword becomes an override; it is
+          refused, so there is one way a keyword is applied.
+        - A keyword not in :meth:`_placeable_wire_kwargs` is refused.
+
+        Raises:
+            ValidationError: A keyword names a config field, or one this
+                provider cannot send.
+        """
+        if not extra:
+            return {}
+        wire = dict(extra)
+        if config.response_schema is not None and "response_format" in wire:
+            logger.warning(
+                "%s: dropping the per-call response_format %r because response_schema "
+                "is set; the schema is the narrower request",
+                type(self).__name__,
+                wire.pop("response_format"),
+            )
+        fields = getattr(self, "ALLOWED_CONFIG_OVERRIDES", ())
+        for key, value in wire.items():
+            if _is_config_field_kwarg(key, value, fields):
+                raise ValidationError(
+                    f"{key!r} is a config field: pass it in config_overrides, or as a "
+                    f"keyword to complete or stream_complete, which apply it as one"
+                )
+        placeable = self._placeable_wire_kwargs()
+        refused = sorted(key for key in wire if key not in placeable)
+        if refused:
+            if placeable:
+                shown = sorted(placeable)
+                more = f" and {len(shown) - 12} more" if len(shown) > 12 else ""
+                can = f"It can send: {', '.join(shown[:12])}{more}."
+            else:
+                can = "It sends no per-call keyword other than a config field."
+            raise ValidationError(
+                f"{type(self).__name__} cannot send {', '.join(refused)}: not a config "
+                f"field, and not a parameter its API takes. {can}"
+            )
+        return wire
+
     def _shape_request_params(
         self, config: LLMConfig, extra: Mapping[str, Any] | None = None
     ) -> _ShapedRequest:
@@ -2258,71 +2378,46 @@ class LLMProvider(ABC):
         (:meth:`_apply_request_constraints` in canonical config space,
         :meth:`_apply_param_remaps` at the wire — the caller applies that one after
         its vendor-specific adapt). Resolves :class:`ModelConstraints` once
-        (:meth:`get_constraints`), then:
+        (:meth:`get_constraints`), shapes *config* through
+        :meth:`_apply_request_constraints`, and checks *extra*
+        (:meth:`_check_wire_kwargs`).
 
-        - **Folds** each per-call ``extra`` kwarg that names a *shaped* config field
-          — one the family drops (``rejected_params``), clamps (``max_tokens``), or
-          remaps to a different wire key (``param_remaps``) — into the config
-          **before** shaping, so it goes through the same drop/clamp/remap as
-          ``config_overrides`` instead of being appended raw afterward. That closes
-          the double-key / drop-bypass footgun. Every other kwarg is returned in
-          ``wire_extra`` for the caller to merge straight onto the wire.
-        - **Shapes** the (folded) config through :meth:`_apply_request_constraints`.
+        It folds nothing. A config-field keyword is applied before this, by
+        :meth:`_resolve_call`, through the same path ``config_overrides``
+        takes, so it is shaped (dropped, clamped, remapped) as one; a config
+        field found in *extra* is refused. Every other keyword must be one this
+        provider can send, and is returned in ``wire_extra`` for the caller to
+        place.
 
-        Returns the shaped config, the wire-only ``extra`` remainder, and the
-        resolved constraints (:class:`_ShapedRequest`). The caller supplies the
+        Returns the shaped config, the wire-only keywords, and the resolved
+        constraints (:class:`_ShapedRequest`). The caller supplies the
         vendor-specific wire assembly and the final
         ``_apply_param_remaps(wire, result.constraints.param_remaps)``.
 
-        A provider with no per-call kwargs passes ``extra=None`` and receives an
-        empty ``wire_extra`` — the front-half is identical, only the split is
-        skipped.
-
         It is also where a stated :attr:`LLMConfig.response_schema` is honoured
         or refused: a provider that cannot send one refuses it here, before any
-        request, and where one is set a per-call ``response_format`` kwarg is
-        dropped with a warning, because the schema is the narrower request.
-        A stated :attr:`LLMConfig.prompt_overflow` is checked here too
+        request. A stated :attr:`LLMConfig.prompt_overflow` is checked here too
         (:meth:`prompt_overflow_policy`), so it is refused before any request.
 
         Args:
-            config: Runtime config (with any ``config_overrides`` applied).
-            extra: Per-call ``**kwargs`` to split into shaped-field folds and
-                wire-only passthroughs; ``None`` (or empty) skips the split.
+            config: Runtime config, from :meth:`_resolve_call`.
+            extra: The wire-only keywords :meth:`_resolve_call` returned;
+                ``None`` (or empty) when there are none.
 
         Returns:
-            A :class:`_ShapedRequest` of the shaped config, the wire-only kwarg
-            remainder, and the resolved constraints.
+            A :class:`_ShapedRequest` of the shaped config, the wire-only
+            keywords, and the resolved constraints.
 
         Raises:
             ValidationError: *config* states a ``response_schema`` this
                 provider cannot send, or a ``prompt_overflow`` it cannot carry
-                out.
+                out; or *extra* holds a config field or a keyword this provider
+                cannot send.
         """
         self._refuse_unsupported_response_schema(config)
         self.prompt_overflow_policy(config)
-        if extra and config.response_schema is not None and "response_format" in extra:
-            logger.warning(
-                "%s: dropping the per-call response_format %r because response_schema "
-                "is set; the schema is the narrower request",
-                type(self).__name__,
-                extra["response_format"],
-            )
-            extra = {key: value for key, value in extra.items() if key != "response_format"}
+        wire_extra = self._check_wire_kwargs(config, extra)
         constraints = self.get_constraints(config)
-        wire_extra: Dict[str, Any] = {}
-        if extra:
-            shaped_fields = (
-                set(constraints.rejected_params) | set(constraints.param_remaps) | {"max_tokens"}
-            )
-            field_extra: Dict[str, Any] = {}
-            for key, value in extra.items():
-                if key in config.__dataclass_fields__ and key in shaped_fields:
-                    field_extra[key] = value
-                else:
-                    wire_extra[key] = value
-            if field_extra:
-                config = config.clone(**field_extra)
         shaped_config = self._apply_request_constraints(config, constraints)
         return _ShapedRequest(shaped_config, wire_extra, constraints)
 
@@ -2629,6 +2724,66 @@ class ConfigOverrideMixin:
                 # Don't let callback errors break the main flow
                 pass
 
+    if TYPE_CHECKING:
+        # Supplied by ``LLMProvider``, which every concrete provider mixes in.
+        def _check_wire_kwargs(
+            self, config: LLMConfig, extra: Mapping[str, Any] | None
+        ) -> Dict[str, Any]: ...
+
+    def _resolve_call(
+        self,
+        config_overrides: Dict[str, Any] | None,
+        kwargs: Mapping[str, Any],
+    ) -> _ResolvedCall:
+        """Resolve a call's settings: its ``config_overrides`` and its keywords.
+
+        The one way a keyword to ``complete`` / ``stream_complete`` is given
+        meaning, on every provider:
+
+        - A keyword that names a config field (any key in
+          :attr:`ALLOWED_CONFIG_OVERRIDES`) is a per-call override. It is
+          merged with *config_overrides* and applied through
+          :meth:`_get_runtime_config`, so validation, presets, the ``options``
+          merge and the override callbacks treat it exactly as an override.
+          ``response_format`` is decided by type: a string is the config field;
+          a dict is OpenAI's own parameter.
+        - Every other keyword must be one this provider can send
+          (``_placeable_wire_kwargs``); it is returned for the builder to
+          place, and any other is refused by name before a request.
+
+        Args:
+            config_overrides: The call's ``config_overrides``.
+            kwargs: The call's other keywords.
+
+        Returns:
+            The runtime config, and the keywords to place on the wire.
+
+        Raises:
+            ValidationError: A keyword and a ``config_overrides`` entry give
+                one field two values, or a keyword is one this provider cannot
+                send.
+        """
+        overrides = config_overrides
+        wire: Dict[str, Any] = {}
+        field_kwargs: Dict[str, Any] = {}
+        for key, value in kwargs.items():
+            if _is_config_field_kwarg(key, value, self.ALLOWED_CONFIG_OVERRIDES):
+                field_kwargs[key] = value
+            else:
+                wire[key] = value
+        if field_kwargs:
+            merged = dict(config_overrides or {})
+            for key, value in field_kwargs.items():
+                if key in merged and merged[key] != value:
+                    raise ValidationError(
+                        f"{key!r} is given twice with different values: {value!r} as a "
+                        f"keyword and {merged[key]!r} in config_overrides. Give it once."
+                    )
+                merged[key] = value
+            overrides = merged
+        config = self._get_runtime_config(overrides)
+        return _ResolvedCall(config, self._check_wire_kwargs(config, wire))
+
     def _get_runtime_config(self, config_overrides: Dict[str, Any] | None = None) -> LLMConfig:
         """Get runtime config, applying overrides if provided.
 
@@ -2696,13 +2851,20 @@ class AsyncLLMProvider(LLMProvider, ConfigOverrideMixin):
                 attributes. When provided, the LLM may return tool calls in the
                 response. Providers that do not support tools will raise
                 ``ToolsNotSupportedError``.
-            **kwargs: Additional provider-specific parameters. Common options:
-                - temperature (float): Sampling temperature (0.0-2.0)
-                - max_tokens (int): Maximum tokens to generate
-                - top_p (float): Nucleus sampling parameter (0.0-1.0)
-                - stop (List[str]): Stop sequences
-                - presence_penalty (float): Presence penalty (-2.0 to 2.0)
-                - frequency_penalty (float): Frequency penalty (-2.0 to 2.0)
+            **kwargs: The same meaning on every provider
+                (:meth:`_resolve_call`):
+
+                - A keyword naming a config field (any key in
+                  ``ALLOWED_CONFIG_OVERRIDES``: ``temperature``, ``max_tokens``,
+                  ``top_p``, ``stop_sequences``, ...) is a per-call override,
+                  applied exactly as the same key in *config_overrides*. Giving
+                  one field two different values, here and there, is refused.
+                  ``response_format`` is decided by type: a string is the
+                  config field; a dict is OpenAI's own parameter.
+                - Any other keyword is sent where the vendor's API takes it
+                  (``user`` on OpenAI, ``metadata`` on Anthropic,
+                  ``additionalModelRequestFields`` on Bedrock, ``keep_alive``
+                  on Ollama), or refused by name before any request.
 
         Returns:
             LLMResponse containing generated content, usage stats, and metadata
@@ -2710,6 +2872,8 @@ class AsyncLLMProvider(LLMProvider, ConfigOverrideMixin):
         Raises:
             ValueError: If messages format is invalid or config_overrides contains
                 unsupported fields
+            ValidationError: A keyword is one this provider cannot send, or a
+                keyword and *config_overrides* give one field two values.
             ConnectionError: If API connection fails
             TimeoutError: If request exceeds timeout
 
@@ -3171,7 +3335,7 @@ class SyncLLMProvider(LLMProvider, ConfigOverrideMixin):
                 ``model``, ``temperature`` or ``response_schema``. The original
                 config is not modified.
             tools: Optional list of Tool objects available for this completion.
-            **kwargs: Additional parameters
+            **kwargs: As in :meth:`AsyncLLMProvider.complete`.
 
         Returns:
             LLM response
@@ -3330,7 +3494,7 @@ class SyncLLMProvider(LLMProvider, ConfigOverrideMixin):
                 ``model``, ``temperature`` or ``response_schema``. The original
                 config is not modified.
             tools: Optional list of Tool objects available for this completion.
-            **kwargs: Additional parameters
+            **kwargs: As in :meth:`AsyncLLMProvider.complete`.
 
         Yields:
             Streaming response chunks

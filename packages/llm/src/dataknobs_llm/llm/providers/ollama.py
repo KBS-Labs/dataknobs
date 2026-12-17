@@ -1114,6 +1114,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         *,
         stream: bool,
         truncate: bool = False,
+        extra: Dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Build the ``/api/chat`` request body ``complete`` and ``stream_complete`` send.
 
@@ -1130,6 +1131,8 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             stream: Whether the server streams the reply.
             truncate: Whether the server may cut a prompt longer than the
                 window. Always sent: omitted, the server cuts without a word.
+            extra: The wire-only keywords :meth:`_resolve_call` returned
+                (``keep_alive``), placed at the top level of the body.
 
         Returns:
             The request body.
@@ -1177,7 +1180,18 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if think is not None:
             payload["think"] = bool(think)
 
+        payload.update(self._check_wire_kwargs(config, extra))
         return payload
+
+    def _placeable_wire_kwargs(self) -> frozenset[str]:
+        """``keep_alive``: how long the server keeps the model loaded after the call.
+
+        Declared rather than read from a schema, since Ollama publishes none
+        a client can load; the live test sends it. ``format`` and ``think``
+        are built from the config, and the rest of the chat body is the
+        request's frame.
+        """
+        return frozenset({"keep_alive"})
 
     # ``/api/embed`` takes a ``truncate`` flag, so both policies are honoured.
     _embedding_overflow_policies = frozenset({"refuse", "truncate"})
@@ -1270,6 +1284,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         tools: list[Any] | None,
         *,
         stream: bool,
+        extra: Dict[str, Any] | None = None,
     ) -> AsyncIterator[_OpenedChat]:
         """POST ``/api/chat`` with ``truncate: false``; resend a refused prompt if allowed.
 
@@ -1296,7 +1311,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             The accepted response, and the cut made to get it, if any.
         """
         truncating = self.prompt_overflow_policy(config) == "truncate"
-        payload = self._build_chat_payload(config, messages, tools, stream=stream, truncate=False)
+        payload = self._build_chat_payload(
+            config, messages, tools, stream=stream, truncate=False, extra=extra
+        )
         url = f"{self.base_url}/api/chat"
         try:
             async with self._session.post(url, json=payload) as response:
@@ -1398,7 +1415,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling
-            **kwargs: Additional provider-specific parameters
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; ``keep_alive`` is sent in the request body; any other
+                is refused by name (:meth:`_resolve_call`).
 
         Raises:
             ContextLengthExceededError: The prompt is longer than the window
@@ -1408,15 +1427,18 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings: config-field keywords applied as overrides,
+        # every other keyword checked as one Ollama's chat endpoint takes.
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
 
         # Keep the live model-metadata cache fresh (TTL-gated, ≤1 poll per TTL
         # per loop) so the constraint reads in _build_shaped_options see current
         # context-window / (consumer-overridden) shaping rules.
         await self._live_source.refresh_if_stale()
 
-        async with self._open_chat(runtime_config, messages, tools, stream=False) as opened:
+        async with self._open_chat(
+            runtime_config, messages, tools, stream=False, extra=wire_extra
+        ) as opened:
             data = await opened.response.json()
 
         parsed = self.adapter.adapt_response(data)
@@ -1446,7 +1468,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling.
-            **kwargs: Additional provider-specific parameters.
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; ``keep_alive`` is sent in the request body; any other
+                is refused by name (:meth:`_resolve_call`).
 
         Raises:
             ContextLengthExceededError: The prompt is longer than the window
@@ -1456,14 +1480,17 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings: config-field keywords applied as overrides,
+        # every other keyword checked as one Ollama's chat endpoint takes.
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
 
         # Keep the live model-metadata cache fresh before shaping (mirrors
         # complete()) — same choke point, TTL-gated.
         await self._live_source.refresh_if_stale()
 
-        async with self._open_chat(runtime_config, messages, tools, stream=True) as opened:
+        async with self._open_chat(
+            runtime_config, messages, tools, stream=True, extra=wire_extra
+        ) as opened:
             async for line in opened.response.content:
                 if not line:
                     continue

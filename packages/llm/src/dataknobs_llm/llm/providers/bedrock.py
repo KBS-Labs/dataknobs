@@ -65,6 +65,7 @@ See Also:
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import time
@@ -112,6 +113,30 @@ logger = logging.getLogger(__name__)
 # timeout is per-request (``LLMConfig.timeout``), sized to the generation
 # budget; see :meth:`BedrockProvider._client_kwargs`.
 _CONNECT_TIMEOUT_SECONDS = 10
+
+#: What ``_build_converse_request`` builds itself. A keyword naming one is not
+#: placeable: the model, the conversation, the sampling settings
+#: (``inferenceConfig``, from config fields) and the tools are the config's.
+_CONVERSE_BUILT = frozenset({"modelId", "messages", "system", "inferenceConfig", "toolConfig"})
+
+
+@functools.cache
+def _converse_placeable() -> frozenset[str]:
+    """The members of botocore's ``Converse`` and ``ConverseStream`` input shapes a caller may set.
+
+    Read from the service model the client validates against, so it is AWS's
+    own list. Loading it reads files: :meth:`BedrockProvider.initialize`
+    warms this cache off the event loop.
+    """
+    import botocore.session
+
+    model = botocore.session.get_session().get_service_model("bedrock-runtime")
+    members: list[set[str]] = []
+    for operation in ("Converse", "ConverseStream"):
+        shape = model.operation_model(operation).input_shape
+        # An operation with no input takes nothing a caller could set.
+        members.append(set(shape.members) if shape is not None else set())
+    return frozenset(set.intersection(*members)) - _CONVERSE_BUILT
 
 
 # Region / cross-region inference-profile prefixes prepended to a base model
@@ -711,6 +736,8 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         self._session = await create_aioboto3_session(
             self._session_config, warm_service="bedrock-runtime"
         )
+        # Reads the service model from disk; cached for every later call.
+        await asyncio.to_thread(_converse_placeable)
         self._is_initialized = True
 
     async def _close_client(self) -> None:
@@ -778,6 +805,15 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
             guardrail["trace"] = opts["guardrail_trace"]
         return guardrail
 
+    def _placeable_wire_kwargs(self) -> frozenset[str]:
+        """What the Converse API takes, less what this provider builds.
+
+        ``additionalModelRequestFields``, ``requestMetadata``,
+        ``performanceConfig`` and the rest, read from botocore's input shapes.
+        Placed at the top level of the request.
+        """
+        return _converse_placeable()
+
     def _build_converse_request(
         self,
         messages: str | list[LLMMessage],
@@ -792,7 +828,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         ``converse_stream`` and buffered-vs-streamed delivery (no parameter
         drift). Delegates the request-shaping front-half to the base
         :meth:`~..base.LLMProvider._shape_request_params` (resolves constraints
-        once, folds shaped per-call kwargs into the config, drops family-rejected
+        once, checks the wire-only keywords, drops family-rejected
         sampling params, clamps ``max_tokens`` to the model ceiling — all in
         canonical config space), then assembles the Converse request and applies
         any wire-level :meth:`~..base.LLMProvider._apply_param_remaps` — the same
@@ -800,15 +836,13 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         same Claude models. An unknown model resolves an all-permissive profile,
         so shaping is a pass-through for it (the historical behavior).
 
-        The vendor-specific tail: the wire-only kwarg remainder is merged **last**
+        The vendor-specific tail: the wire-only keywords are merged **last**
         via ``request.update(wire_extra)`` (after the full Converse assembly), so a
-        genuine wire-only Converse param (``additionalModelRequestFields``, ...)
-        lands as a top-level key. The fold-before-shape in the base closes the
-        bypass where a raw ``max_tokens=`` kwarg would otherwise land as an
-        un-clamped top-level Converse key (a hard ``converse()``
-        ValidationException) instead of the shaped ``inferenceConfig.maxTokens``,
-        and a ``temperature=`` kwarg on a Claude-5 id would bypass the
-        rejected-param drop.
+        Converse parameter (``additionalModelRequestFields``, ...) lands as a
+        top-level key. A config-field keyword never reaches here: it was applied
+        as an override by :meth:`_resolve_call`, so ``max_tokens=`` lands in
+        ``inferenceConfig.maxTokens``, clamped, rather than as a top-level key
+        Converse refuses.
         """
         if isinstance(messages, str):
             msg_list = [LLMMessage(role="user", content=messages)]
@@ -819,7 +853,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
         # NOTE: system_prompt / guardrail read the *unshaped* ``runtime_config``,
         # not ``shaped_config``. This is intentional and byte-identical: shaping
-        # only ever folds/drops/clamps *shaped* fields (the union of
+        # only ever drops/clamps *shaped* fields (the union of
         # ``rejected_params``, ``param_remaps``, and ``max_tokens`` — all
         # sampling/output params), never ``system_prompt`` or any guardrail field,
         # so the two configs are equal on exactly the fields these two calls read.
@@ -1013,17 +1047,18 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
             messages: Input prompt or message list.
             config_overrides: Optional per-request config overrides.
             tools: Optional list of Tool objects for tool use.
-            **kwargs: Additional Converse request parameters. Routed through the
-                request-shaping choke point (:meth:`_build_converse_request`): a
-                kwarg naming a shaped ``LLMConfig`` field is clamped/dropped/
-                remapped like a config override; a genuine wire-only Converse
-                param passes straight through.
+            **kwargs: A keyword naming a config field (``temperature``,
+                ``max_tokens``, ...) is applied as a per-call override
+                (:meth:`_resolve_call`), so it is shaped and placed in
+                ``inferenceConfig`` like one. Any other must be a Converse
+                parameter (``additionalModelRequestFields``, ...), sent at the
+                top level, or it is refused by name.
         """
         if not self._is_initialized:
             await self.initialize()
 
-        runtime_config = self._get_runtime_config(config_overrides)
-        request = self._build_converse_request(messages, runtime_config, tools, extra=kwargs)
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
+        request = self._build_converse_request(messages, runtime_config, tools, extra=wire_extra)
 
         start = time.perf_counter()
         async with self._session.client(
@@ -1068,15 +1103,13 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
             messages: Input prompt or message list.
             config_overrides: Optional per-request config overrides.
             tools: Optional list of Tool objects for tool use.
-            **kwargs: Additional Converse request parameters. Routed through the
-                request-shaping choke point (:meth:`_build_converse_request`), as
-                in :meth:`complete`.
+            **kwargs: As in :meth:`complete`.
         """
         if not self._is_initialized:
             await self.initialize()
 
-        runtime_config = self._get_runtime_config(config_overrides)
-        request = self._build_converse_request(messages, runtime_config, tools, extra=kwargs)
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
+        request = self._build_converse_request(messages, runtime_config, tools, extra=wire_extra)
 
         logger.debug("Bedrock converse_stream start (model=%s)", runtime_config.model)
         stream_start = time.perf_counter()

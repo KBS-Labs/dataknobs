@@ -51,6 +51,7 @@ See Also:
 """
 
 import asyncio
+import functools
 import logging
 import os
 from typing import TYPE_CHECKING, Any, Dict, List, Union, AsyncIterator
@@ -67,6 +68,7 @@ from ..base import (
     ModelConstraints,
     normalize_claude_stop_reason,
     normalize_llm_config,
+    sdk_parameters,
 )
 from ._claude_shared import (
     CLAUDE_5_TEMPERATURE_REJECTORS,
@@ -123,6 +125,38 @@ _SAMPLING_PARAMS: tuple[str, ...] = (
     "frequency_penalty",
     "presence_penalty",
 )
+
+#: What ``_build_api_kwargs`` and the entry points build: the request's frame,
+#: the wire names of config fields, and ``output_config`` (built from
+#: ``LLMConfig.response_schema``). A keyword naming one is not placeable.
+_ANTHROPIC_BUILT = frozenset(
+    {
+        "model",
+        "messages",
+        "system",
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "stop_sequences",
+        "tools",
+        "stream",
+        "output_config",
+    }
+)
+
+
+@functools.cache
+def _anthropic_sdk_arguments() -> frozenset[str]:
+    """The arguments both ``messages.create`` and ``messages.stream`` take.
+
+    The SDK's signatures are closed, so this is what it lets through. A
+    request field the API reads but the SDK has no argument for (``temperature``
+    and ``top_p`` since SDK 2.x) is sent in ``extra_body`` instead.
+    """
+    from anthropic.resources.messages import AsyncMessages
+
+    return sdk_parameters(AsyncMessages.create, AsyncMessages.stream)
+
 
 #: The Claude stop-reason normalization table + truncation detection live in
 #: ``dataknobs_llm.llm.base`` (:func:`normalize_claude_stop_reason`), shared
@@ -973,7 +1007,18 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
             param_remaps=dict(profile.param_remaps or {}),
         )
 
-    def _build_api_kwargs(self, config: LLMConfig) -> Dict[str, Any]:
+    def _placeable_wire_kwargs(self) -> frozenset[str]:
+        """What ``messages.create`` and ``messages.stream`` both take, less what is built.
+
+        Read from the SDK's closed signatures, so it is Anthropic's own list:
+        ``metadata``, ``thinking``, ``tool_choice``, ``extra_headers`` and the
+        rest. Placed as arguments to the SDK call.
+        """
+        return _anthropic_sdk_arguments() - _ANTHROPIC_BUILT
+
+    def _build_api_kwargs(
+        self, config: LLMConfig, extra: Dict[str, Any] | None = None
+    ) -> Dict[str, Any]:
         """Build Anthropic API params with the family's request-shape rules applied.
 
         Single choke point over :meth:`AnthropicAdapter.adapt_config` shared by
@@ -1000,16 +1045,28 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         are resolved once and threaded into both the config-space shaping and the
         wire remap.
 
+        A field the API reads but the SDK has no argument for (``temperature``
+        and ``top_p`` since SDK 2.x, whose signatures are closed) is moved into
+        ``extra_body``, which the SDK merges into the request body. Passed as
+        an argument, it would raise ``TypeError`` before any request.
+
         Args:
-            config: Runtime config (with any ``config_overrides`` applied).
+            config: Runtime config, from :meth:`_resolve_call`.
+            extra: The wire-only keywords :meth:`_resolve_call` returned.
 
         Returns:
             Anthropic API parameter dict with rejected params removed and
             ``max_tokens`` clamped to the family ceiling.
         """
-        shaped_config, _, constraints = self._shape_request_params(config)
+        shaped_config, wire_extra, constraints = self._shape_request_params(config, extra)
         wire = self.adapter.adapt_config(shaped_config)
-        return self._apply_param_remaps(wire, constraints.param_remaps)
+        wire = self._apply_param_remaps(wire, constraints.param_remaps)
+        arguments = _anthropic_sdk_arguments()
+        body = {key: wire.pop(key) for key in list(wire) if key not in arguments}
+        if body:
+            wire["extra_body"] = {**body, **wire_extra.pop("extra_body", {})}
+        wire.update(wire_extra)
+        return wire
 
     def _translate_api_error(self, exc: Exception) -> Exception | None:
         """Translate a raw Anthropic SDK error into a dataknobs exception.
@@ -1047,7 +1104,8 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
         The safety net for a model family the static constraint table doesn't
         know yet. On a 400 whose message unambiguously names exactly one
-        sampling param that is present in ``api_kwargs``, this **mutates**
+        sampling param that is present in ``api_kwargs`` (or its ``extra_body``),
+        this **mutates**
         ``api_kwargs`` to drop that param, memoizes the discovery in
         :data:`_DISCOVERED_REJECTED_PARAMS` (so subsequent requests to the same
         model drop it up front — ≤1 wasted round-trip per model per process),
@@ -1068,12 +1126,17 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if getattr(exc, "status_code", None) != 400:
             return None
         text = str(exc).lower()
-        present = [p for p in _SAMPLING_PARAMS if p in api_kwargs]
+        # A field the SDK has no argument for travels in ``extra_body``.
+        body = api_kwargs.get("extra_body") or {}
+        present = [p for p in _SAMPLING_PARAMS if p in api_kwargs or p in body]
         named = [p for p in present if p in text]
         if len(named) != 1:
             return None
         param = named[0]
-        del api_kwargs[param]
+        if param in api_kwargs:
+            del api_kwargs[param]
+        else:
+            api_kwargs["extra_body"] = {k: v for k, v in body.items() if k != param}
         model = str(api_kwargs.get("model", "")).lower()
         _DISCOVERED_REJECTED_PARAMS.setdefault(model, set()).add(param)
         return param
@@ -1119,13 +1182,17 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling
-            **kwargs: Additional provider-specific parameters
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; any other must be an argument the SDK's
+                ``messages.create`` takes (``metadata``, ``thinking``, ...), or
+                it is refused by name (:meth:`_resolve_call`).
         """
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings: config-field keywords applied as overrides,
+        # every other keyword checked as one Anthropic takes.
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
 
         # Convert to Anthropic format
         if isinstance(messages, str):
@@ -1143,7 +1210,7 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         await self._live_source.refresh_if_stale()
 
         # Build API call kwargs (drops params the model family rejects)
-        api_kwargs = self._build_api_kwargs(runtime_config)
+        api_kwargs = self._build_api_kwargs(runtime_config, wire_extra)
         api_kwargs["messages"] = anthropic_messages
         if system_content:
             api_kwargs["system"] = system_content
@@ -1171,13 +1238,17 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
             config_overrides: Optional dict to override config fields for this
                 request (any field in ``ALLOWED_CONFIG_OVERRIDES``)
             tools: Optional list of Tool objects for function calling.
-            **kwargs: Additional provider-specific parameters
+            **kwargs: A config field (``temperature=``, ...) is a per-call
+                override; any other must be an argument the SDK's
+                ``messages.create`` takes (``metadata``, ``thinking``, ...), or
+                it is refused by name (:meth:`_resolve_call`).
         """
         if not self._is_initialized:
             await self.initialize()
 
-        # Get runtime config (with overrides applied if provided)
-        runtime_config = self._get_runtime_config(config_overrides)
+        # The call's settings: config-field keywords applied as overrides,
+        # every other keyword checked as one Anthropic takes.
+        runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
 
         # Convert to Anthropic format
         if isinstance(messages, str):
@@ -1195,7 +1266,7 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         await self._live_source.refresh_if_stale()
 
         # Build stream kwargs (drops params the model family rejects)
-        stream_kwargs = self._build_api_kwargs(runtime_config)
+        stream_kwargs = self._build_api_kwargs(runtime_config, wire_extra)
         stream_kwargs["messages"] = anthropic_messages
         if system_content:
             stream_kwargs["system"] = system_content

@@ -156,7 +156,8 @@ class TestModelFamilyParamRejection:
         )
         with caplog.at_level(logging.WARNING):
             params = provider._build_api_kwargs(provider.config)
-        assert params["temperature"] == 0.3
+        # The SDK has no ``temperature`` argument, so it travels in the body.
+        assert params["extra_body"]["temperature"] == 0.3
         assert not caplog.records
 
 
@@ -836,14 +837,17 @@ class TestAnthropicParamRemaps:
     """
 
     async def test_param_remaps_override_renames_wire_key(self) -> None:
+        # ``max_tokens`` cannot be the renamed key: the SDK requires it, so a
+        # request without it is refused before it is sent. ``top_p`` → ``top_k``
+        # is a rename the API can receive (``top_k`` travels in ``extra_body``).
         provider, client = _provider_with_capture(
             "claude-sonnet-4-5",
-            max_tokens=100,
-            constraints={"param_remaps": {"max_tokens": "max_completion_tokens"}},
+            top_p=0.5,
+            constraints={"param_remaps": {"top_p": "top_k"}},
         )
         await provider.complete("hi")
-        assert client.captured_kwargs.get("max_completion_tokens") == 100
-        assert "max_tokens" not in client.captured_kwargs
+        assert client.captured_kwargs.get("top_k") == 0.5
+        assert "top_p" not in client.captured_kwargs
 
     def test_detect_constraints_carries_profile_param_remaps(self) -> None:
         """``_detect_constraints`` surfaces the profile's ``param_remaps`` facet.
