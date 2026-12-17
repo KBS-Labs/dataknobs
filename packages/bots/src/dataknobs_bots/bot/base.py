@@ -21,6 +21,7 @@ from dataknobs_common.exceptions import (
     ConfigurationError,
     DottedPathError,
     NotFoundError,
+    ValidationError,
 )
 from dataknobs_common.imports import resolve_callable, resolve_class
 from dataknobs_common.lifecycle import close_if_owned
@@ -284,8 +285,11 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         system_prompt_name: Name of the system prompt template to use
         system_prompt_content: Inline system prompt content (alternative to name)
         system_prompt_rag_configs: RAG configurations for inline system prompts
-        default_temperature: Default temperature for LLM generation
-        default_max_tokens: Default max tokens for LLM generation
+        default_temperature: Temperature for a call that gives none: the
+            configuration's ``llm.temperature``, or ``None`` when it sets none,
+            which leaves it to the provider
+        default_max_tokens: Token budget for a call that gives none, likewise
+            from ``llm.max_tokens``
     """
 
     CONFIG_CLS = DynaBotConfig
@@ -326,8 +330,8 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         system_prompt_name: str | None = None,
         system_prompt_content: str | None = None,
         system_prompt_rag_configs: list[dict[str, Any]] | None = None,
-        default_temperature: float = 0.7,
-        default_max_tokens: int = 1000,
+        default_temperature: float | None = None,
+        default_max_tokens: int | None = None,
         context_transform: Callable[[str], str] | None = None,
         max_tool_iterations: int = _DEFAULT_MAX_TOOL_ITERATIONS,
         tool_timeout: float = _DEFAULT_TOOL_TIMEOUT,
@@ -381,8 +385,11 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             system_prompt_name: Name of system prompt template (mutually exclusive with content)
             system_prompt_content: Inline system prompt content (mutually exclusive with name)
             system_prompt_rag_configs: RAG configurations for inline system prompts
-            default_temperature: Default temperature (0-1)
-            default_max_tokens: Default max tokens to generate
+            default_temperature: Temperature sent with every call that does not
+                give one. ``None`` (the default) sends none, leaving the
+                provider's own configuration, or its vendor's default, to apply.
+            default_max_tokens: Token budget sent with every call that does not
+                give one. ``None`` (the default) sends none, as above.
             context_transform: Optional callable applied to each content string
                 (KB chunks, memory context) before it is injected into the
                 prompt.  Use this to sanitize or fence external content
@@ -471,11 +478,17 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         # did not specify it so the DynaBotConfig default applies (one
         # source of truth for the default; pre-built and config paths
         # cannot drift).
+        # Only the settings given: an unset one is left to the provider.
+        llm_snapshot = {
+            key: value
+            for key, value in (
+                ("temperature", default_temperature),
+                ("max_tokens", default_max_tokens),
+            )
+            if value is not None
+        }
         snapshot_kwargs: dict[str, Any] = {
-            "llm": {
-                "temperature": default_temperature,
-                "max_tokens": default_max_tokens,
-            },
+            "llm": llm_snapshot,
             "max_tool_iterations": max_tool_iterations,
             "tool_timeout": tool_timeout,
             "tool_loop_timeout": tool_loop_timeout,
@@ -518,8 +531,10 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         which run after ``__init__``; nothing reads them in between.
         """
         llm_config = self.config.llm or {}
-        self.default_temperature = llm_config.get("temperature", 0.7)
-        self.default_max_tokens = llm_config.get("max_tokens", 1000)
+        # What the configuration sets, and nothing it does not: an unset
+        # setting is left to the provider, never filled in here.
+        self.default_temperature: float | None = llm_config.get("temperature")
+        self.default_max_tokens: int | None = llm_config.get("max_tokens")
         self._max_tool_iterations = self.config.max_tool_iterations
         self._tool_timeout = self.config.tool_timeout
         self._tool_loop_timeout = self.config.tool_loop_timeout
@@ -1943,6 +1958,47 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 turn.response_content, turn.context, **mw_kwargs
             )
 
+    def _call_overrides(
+        self,
+        temperature: float | None,
+        max_tokens: int | None,
+        llm_config_overrides: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """The per-call config overrides for one turn's LLM calls.
+
+        Every call a turn makes (the first, a strategy's, and each tool-loop
+        re-call) takes its settings from here, so they cannot differ:
+
+        - ``temperature`` / ``max_tokens`` given to :meth:`chat` or
+          :meth:`stream_chat` are applied; giving one with a different value
+          in ``llm_config_overrides`` too is refused, since one call cannot
+          have two.
+        - Otherwise the bot's :attr:`default_temperature` /
+          :attr:`default_max_tokens` apply, unless ``llm_config_overrides``
+          sets the field; a default that is ``None`` sends nothing, so an
+          unset setting is left to the provider.
+        - ``0`` is a setting, not an absence.
+
+        Raises:
+            ValidationError: An argument and ``llm_config_overrides`` give one
+                field two values.
+        """
+        merged = dict(llm_config_overrides or {})
+        for key, given, default in (
+            ("temperature", temperature, self.default_temperature),
+            ("max_tokens", max_tokens, self.default_max_tokens),
+        ):
+            if given is not None:
+                if key in merged and merged[key] != given:
+                    raise ValidationError(
+                        f"{key} is given twice with different values: {given!r} as an "
+                        f"argument and {merged[key]!r} in llm_config_overrides. Give it once."
+                    )
+                merged[key] = given
+            elif default is not None:
+                merged.setdefault(key, default)
+        return merged or llm_config_overrides
+
     async def _generate_response(
         self,
         manager: Any,
@@ -1966,15 +2022,15 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 manager=manager,
                 llm=self.llm,
                 tools=list(self.tool_registry) or None,
-                temperature=temperature or self.default_temperature,
-                max_tokens=max_tokens or self.default_max_tokens,
-                llm_config_overrides=llm_config_overrides,
+                llm_config_overrides=self._call_overrides(
+                    temperature, max_tokens, llm_config_overrides
+                ),
             )
         return await manager.complete(
             tools=list(self.tool_registry) or None,
-            llm_config_overrides=llm_config_overrides,
-            temperature=temperature or self.default_temperature,
-            max_tokens=max_tokens or self.default_max_tokens,
+            llm_config_overrides=self._call_overrides(
+                temperature, max_tokens, llm_config_overrides
+            ),
         )
 
     async def _generate_phased_response(
@@ -2008,9 +2064,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             turn.manager,
             self.llm,
             tools=list(self.tool_registry) or None,
-            temperature=temperature or self.default_temperature,
-            max_tokens=max_tokens or self.default_max_tokens,
-            llm_config_overrides=llm_config_overrides,
+            llm_config_overrides=self._call_overrides(
+                temperature, max_tokens, llm_config_overrides
+            ),
         )
 
         if handle.early_response:
@@ -2641,8 +2697,10 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         Args:
             message: User message to process
             context: Bot execution context
-            temperature: Optional temperature override
-            max_tokens: Optional max tokens override
+            temperature: Temperature for this turn's LLM calls. ``0`` is
+                      honoured. Unset, the bot's configured temperature applies,
+                      or none is sent and the provider's own applies.
+            max_tokens: Token budget for this turn's LLM calls, likewise.
             rag_query: Optional explicit query for knowledge base retrieval.
                       If provided, this is used instead of the message for RAG.
                       Useful when the message contains literal text to analyze
@@ -2650,7 +2708,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                       to search for analysis techniques instead.
             llm_config_overrides: Optional dict to override LLM config fields
                       for this request only. Supported fields: model, temperature,
-                      max_tokens, top_p, stop_sequences, seed, options.
+                      max_tokens, top_p, stop_sequences, seed, options. Giving
+                      ``temperature`` or ``max_tokens`` here and as an argument
+                      with a different value raises ``ValidationError``.
             plugin_data: Optional dict to seed ``turn.plugin_data`` before
                       middleware runs.  Enables caller-managed lifecycle
                       patterns (e.g., passing a DB session handle that
@@ -2724,9 +2784,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     response,
                     recall_kwargs={
                         "tools": list(self.tool_registry) or None,
-                        "temperature": temperature or self.default_temperature,
-                        "max_tokens": max_tokens or self.default_max_tokens,
-                        "llm_config_overrides": llm_config_overrides,
+                        "llm_config_overrides": self._call_overrides(
+                            temperature, max_tokens, llm_config_overrides
+                        ),
                     },
                     turn_timeout=self._tool_loop_timeout,
                 )
@@ -2867,16 +2927,23 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         Args:
             message: User message to process
             context: Bot execution context
-            temperature: Optional temperature override
-            max_tokens: Optional max tokens override
+            temperature: Temperature for this turn's LLM calls. ``0`` is
+                      honoured. Unset, the bot's configured temperature applies,
+                      or none is sent and the provider's own applies.
+            max_tokens: Token budget for this turn's LLM calls, likewise.
             rag_query: Optional explicit query for knowledge base retrieval.
                       If provided, this is used instead of the message for RAG.
             llm_config_overrides: Optional dict to override LLM config fields
                       for this request only. Supported fields: model, temperature,
-                      max_tokens, top_p, stop_sequences, seed, options.
+                      max_tokens, top_p, stop_sequences, seed, options. Giving
+                      ``temperature`` or ``max_tokens`` here and as an argument
+                      with a different value raises ``ValidationError``.
             plugin_data: Optional dict to seed ``turn.plugin_data`` before
                       middleware runs.  See ``chat()`` for details.
-            **kwargs: Additional arguments passed to LLM
+            **kwargs: Passed to the provider's ``stream_complete`` as keywords,
+                      with the meaning they have there: a config field is a
+                      per-call override, anything else must be a parameter the
+                      provider can send, or it is refused by name.
 
         Yields:
             LLMStreamResponse objects with ``.delta`` (text), ``.is_final``,
@@ -2965,9 +3032,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     turn.manager,
                     self.llm,
                     tools=list(self.tool_registry) or None,
-                    temperature=temperature or self.default_temperature,
-                    max_tokens=max_tokens or self.default_max_tokens,
-                    llm_config_overrides=llm_config_overrides,
+                    llm_config_overrides=self._call_overrides(
+                        temperature, max_tokens, llm_config_overrides
+                    ),
                 )
 
                 if handle.early_response:
@@ -3037,9 +3104,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                     manager=turn.manager,
                     llm=self.llm,
                     tools=list(self.tool_registry) or None,
-                    temperature=temperature or self.default_temperature,
-                    max_tokens=max_tokens or self.default_max_tokens,
-                    llm_config_overrides=llm_config_overrides,
+                    llm_config_overrides=self._call_overrides(
+                        temperature, max_tokens, llm_config_overrides
+                    ),
                 ):
                     if isinstance(chunk, LLMStreamResponse):
                         turn.stream_chunks.append(chunk.delta)
@@ -3079,9 +3146,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 # No reasoning strategy — stream directly from LLM
                 async for chunk in turn.manager.stream_complete(
                     tools=list(self.tool_registry) or None,
-                    llm_config_overrides=llm_config_overrides,
-                    temperature=temperature or self.default_temperature,
-                    max_tokens=max_tokens or self.default_max_tokens,
+                    llm_config_overrides=self._call_overrides(
+                        temperature, max_tokens, llm_config_overrides
+                    ),
                     **kwargs,
                 ):
                     turn.stream_chunks.append(chunk.delta)
@@ -3110,9 +3177,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
                 has_tools=bool(self.tool_registry),
                 recall_kwargs={
                     "tools": list(self.tool_registry) or None,
-                    "temperature": temperature or self.default_temperature,
-                    "max_tokens": max_tokens or self.default_max_tokens,
-                    "llm_config_overrides": llm_config_overrides,
+                    "llm_config_overrides": self._call_overrides(
+                        temperature, max_tokens, llm_config_overrides
+                    ),
                 },
             )
             async for chunk in self._run_monolithic_tool_loop(turn, streaming):
