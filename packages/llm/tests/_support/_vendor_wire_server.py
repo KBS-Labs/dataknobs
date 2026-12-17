@@ -6,14 +6,18 @@ SDK or the real ``aiohttp`` session: an argument the SDK does not take raises
 there, as it would against the vendor, and what reaches the server is the body
 the vendor would read.
 
-Answers are the smallest each client parses. Bedrock's ``converse_stream``
-speaks AWS's binary event stream and is not served; a streaming Bedrock request
-is checked against botocore's own input shape instead.
+Answers are small, but each carries every field the vendor reports that a
+provider reads (usage, ``system_fingerprint``, Ollama's durations), in both its
+buffered and its streamed shape, so a streamed answer can be compared with the
+buffered one field by field. Bedrock's ``converse_stream`` is served in AWS's
+binary event-stream encoding (:func:`_aws_event_stream`).
 """
 
 from __future__ import annotations
 
+import binascii
 import json
+import struct
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,6 +42,12 @@ class VendorWireServer:
     #: Answers to give, in order, before the vendor's ordinary one: each a
     #: status and a JSON body, as the vendor refuses a request.
     refusals: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
+    #: The model the vendor says answered, when it is not the one requested
+    #: (an alias served by a dated snapshot). ``None`` echoes the request's.
+    answered_model: str | None = None
+    #: An OpenAI stream that ends with no chunk carrying ``finish_reason``,
+    #: as a server that drops the end of an answer sends it.
+    openai_stream_unfinished: bool = False
 
     @property
     def base_url(self) -> str:
@@ -66,21 +76,45 @@ async def _stream(request: web.Request, body: bytes, content_type: str) -> web.S
     return response
 
 
-def _openai(body: dict[str, Any]) -> tuple[bytes, str] | dict[str, Any]:
+_OPENAI_USAGE = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+_OPENAI_FINGERPRINT = "fp_wire"
+
+
+def _openai(
+    body: dict[str, Any], model: str, *, unfinished: bool = False
+) -> tuple[bytes, str] | dict[str, Any]:
     if body.get("stream"):
-        chunk = {
-            "id": "c",
-            "object": "chat.completion.chunk",
-            "created": 0,
-            "model": body.get("model", "m"),
-            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
-        }
-        return _sse([(None, chunk), (None, "[DONE]")]), "text/event-stream"
+
+        def chunk(choices: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+            return {
+                "id": "c",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "system_fingerprint": _OPENAI_FINGERPRINT,
+                "choices": choices,
+                **extra,
+            }
+
+        events: list[tuple[str | None, dict[str, Any] | str]] = [
+            (None, chunk([{"index": 0, "delta": {"content": "o"}, "finish_reason": None}])),
+        ]
+        if not unfinished:
+            # OpenAI may put the last of the content on the finish chunk.
+            events.append(
+                (None, chunk([{"index": 0, "delta": {"content": "k"}, "finish_reason": "stop"}]))
+            )
+        # Usage is sent only when asked for, in a chunk of its own with no choices.
+        if (body.get("stream_options") or {}).get("include_usage"):
+            events.append((None, chunk([], usage=_OPENAI_USAGE)))
+        events.append((None, "[DONE]"))
+        return _sse(events), "text/event-stream"
     return {
         "id": "c",
         "object": "chat.completion",
         "created": 0,
-        "model": body.get("model", "m"),
+        "model": model,
+        "system_fingerprint": _OPENAI_FINGERPRINT,
         "choices": [
             {
                 "index": 0,
@@ -88,12 +122,11 @@ def _openai(body: dict[str, Any]) -> tuple[bytes, str] | dict[str, Any]:
                 "finish_reason": "stop",
             }
         ],
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        "usage": _OPENAI_USAGE,
     }
 
 
-def _anthropic(body: dict[str, Any]) -> tuple[bytes, str] | dict[str, Any]:
-    model = body.get("model", "m")
+def _anthropic(body: dict[str, Any], model: str) -> tuple[bytes, str] | dict[str, Any]:
     if body.get("stream"):
         return (
             _sse(
@@ -156,14 +189,25 @@ def _anthropic(body: dict[str, Any]) -> tuple[bytes, str] | dict[str, Any]:
     }
 
 
-def _ollama(body: dict[str, Any]) -> tuple[bytes, str] | dict[str, Any]:
+#: What Ollama reports on a reply's last line: nanoseconds and tokens.
+OLLAMA_TIMINGS = {
+    "total_duration": 614_000_000,
+    "load_duration": 563_000_000,
+    "prompt_eval_count": 11,
+    "prompt_eval_cached_count": 6,
+    "prompt_eval_duration": 21_000_000,
+    "eval_count": 3,
+    "eval_duration": 29_000_000,
+}
+
+
+def _ollama(body: dict[str, Any], model: str) -> tuple[bytes, str] | dict[str, Any]:
     final = {
-        "model": body.get("model", "m"),
+        "model": model,
         "message": {"role": "assistant", "content": "" if body.get("stream") else "ok"},
         "done": True,
         "done_reason": "stop",
-        "prompt_eval_count": 1,
-        "eval_count": 1,
+        **OLLAMA_TIMINGS,
     }
     if body.get("stream"):
         first = {"message": {"role": "assistant", "content": "ok"}, "done": False}
@@ -172,13 +216,54 @@ def _ollama(body: dict[str, Any]) -> tuple[bytes, str] | dict[str, Any]:
     return final
 
 
+_BEDROCK_USAGE = {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}
+
+
 def _bedrock(_body: dict[str, Any]) -> dict[str, Any]:
     return {
         "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
         "stopReason": "end_turn",
-        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        "usage": _BEDROCK_USAGE,
         "metrics": {"latencyMs": 1},
     }
+
+
+def _aws_event(event_type: str, payload: dict[str, Any]) -> bytes:
+    """One message of AWS's binary event stream, as botocore decodes it.
+
+    A prelude (total length, headers length, CRC32 of those eight bytes), the
+    headers (name, type 7 for a string, length-prefixed value), the JSON
+    payload, and a CRC32 of everything before it.
+    """
+    headers = b""
+    for name, value in (
+        (":event-type", event_type),
+        (":content-type", "application/json"),
+        (":message-type", "event"),
+    ):
+        raw_name, raw_value = name.encode(), value.encode()
+        headers += struct.pack(">B", len(raw_name)) + raw_name
+        headers += struct.pack(">BH", 7, len(raw_value)) + raw_value
+    body = json.dumps(payload).encode()
+    total = 12 + len(headers) + len(body) + 4
+    prelude = struct.pack(">II", total, len(headers))
+    prelude += struct.pack(">I", binascii.crc32(prelude))
+    message = prelude + headers + body
+    return message + struct.pack(">I", binascii.crc32(message))
+
+
+def _bedrock_stream(_body: dict[str, Any]) -> tuple[bytes, str]:
+    events = [
+        ("messageStart", {"role": "assistant"}),
+        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "ok"}}),
+        ("contentBlockStop", {"contentBlockIndex": 0}),
+        ("messageStop", {"stopReason": "end_turn"}),
+        ("metadata", {"usage": _BEDROCK_USAGE, "metrics": {"latencyMs": 1}}),
+    ]
+    return (
+        b"".join(_aws_event(name, payload) for name, payload in events),
+        "application/vnd.amazon.eventstream",
+    )
 
 
 async def start_vendor_wire_server() -> VendorWireServer:
@@ -195,14 +280,17 @@ async def start_vendor_wire_server() -> VendorWireServer:
             status, error = holder[0].refusals.pop(0)
             return web.json_response(error, status=status)
         answer: tuple[bytes, str] | dict[str, Any] | list[dict[str, Any]]
+        model = holder[0].answered_model or body.get("model", "m")
         if path.endswith("/chat/completions"):
-            answer = _openai(body)
+            answer = _openai(body, model, unfinished=holder[0].openai_stream_unfinished)
         elif path.endswith("/messages"):
-            answer = _anthropic(body)
+            answer = _anthropic(body, model)
         elif path == "/api/chat":
-            answer = _ollama(body)
+            answer = _ollama(body, model)
         elif path.endswith("/converse"):
             answer = _bedrock(body)
+        elif path.endswith("/converse-stream"):
+            answer = _bedrock_stream(body)
         elif path.startswith("/hf/"):
             answer = [{"generated_text": "ok"}]
         else:

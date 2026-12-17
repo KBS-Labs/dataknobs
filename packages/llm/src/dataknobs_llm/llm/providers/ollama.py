@@ -493,6 +493,17 @@ _OLLAMA_CONFIG_DERIVED_OPTIONS: Dict[str, str] = {
 #: (:func:`_num_ctx`).
 _OLLAMA_RUNTIME_OPTIONS = _OLLAMA_CHAT_OPTIONS - set(_OLLAMA_CONFIG_DERIVED_OPTIONS) - {"num_ctx"}
 
+#: Where a reply's time went, as the last line of ``/api/chat`` reports it
+#: (Ollama 0.40.11): durations in nanoseconds, and the prompt tokens its cache
+#: served. Kept in a response's ``metadata`` under these names.
+_OLLAMA_TIMING_KEYS = (
+    "total_duration",
+    "load_duration",
+    "prompt_eval_duration",
+    "prompt_eval_cached_count",
+    "eval_duration",
+)
+
 #: Ollama's answer to an option of the wrong type: a 500, read here as the
 #: caller's input rather than the server's failure.
 _OPTION_TYPE_REFUSAL = re.compile(r'option "([^"]+)" must be of type (\w+)')
@@ -601,6 +612,12 @@ class OllamaAdapter(LLMAdapter):
 
         Returns:
             Standard ``LLMResponse`` with content, tool_calls, and usage.
+            ``metadata`` keeps where the request's time went, under Ollama's
+            own names and units: ``total_duration``, ``load_duration``,
+            ``prompt_eval_duration`` and ``eval_duration`` in nanoseconds, and
+            ``prompt_eval_cached_count``, the prompt tokens served from the
+            server's cache (``prompt_eval_count``, in ``usage``, includes
+            them). A field the server did not send is ``None``.
 
         Raises:
             ValidationError: If a tool call carries arguments that are not,
@@ -651,8 +668,7 @@ class OllamaAdapter(LLMAdapter):
             usage=usage,
             tool_calls=tool_calls,
             metadata={
-                "eval_duration": data.get("eval_duration"),
-                "total_duration": data.get("total_duration"),
+                **{key: data.get(key) for key in _OLLAMA_TIMING_KEYS},
                 "model_info": data.get("model", ""),
             },
         )
@@ -1605,12 +1621,22 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         ) as opened:
             data = await opened.response.json()
 
+        return self._analyze_response(self._parse_reply(data, runtime_config, opened))
+
+    def _parse_reply(
+        self, data: Dict[str, Any], runtime_config: LLMConfig, opened: _OpenedChat
+    ) -> LLMResponse:
+        """A reply's last line as the response, for ``complete`` and a stream's end alike.
+
+        The model is the one this call asked for, which ``initialize`` bound
+        to an installed tag; a prompt the server cut is recorded as
+        ``metadata["prompt_truncated"]``.
+        """
         parsed = self.adapter.adapt_response(data)
-        # Override model with runtime config model (adapter uses response model)
         parsed.model = runtime_config.model
         if opened.prompt_truncated is not None:
             parsed.metadata["prompt_truncated"] = opened.prompt_truncated
-        return self._analyze_response(parsed)
+        return parsed
 
     async def stream_complete(
         self,
@@ -1661,19 +1687,8 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 data = json.loads(line.decode("utf-8"))
                 msg = data.get("message", {})
                 if data.get("done", False):
-                    # Use adapter for final chunk parsing
-                    parsed = self.adapter.adapt_response(data)
-                    final_chunk = LLMStreamResponse(
-                        delta=msg.get("content", ""),
-                        is_final=True,
-                        finish_reason=parsed.finish_reason,
-                        truncated=parsed.truncated,
-                        usage=parsed.usage,
-                        tool_calls=parsed.tool_calls,
-                        model=runtime_config.model,
-                    )
-                    if opened.prompt_truncated is not None:
-                        final_chunk.metadata["prompt_truncated"] = opened.prompt_truncated
+                    parsed = self._parse_reply(data, runtime_config, opened)
+                    final_chunk = LLMStreamResponse.final_from(parsed, delta=parsed.content)
                     self._warn_if_truncated(final_chunk)
                     yield final_chunk
                 else:

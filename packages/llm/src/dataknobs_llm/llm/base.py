@@ -692,6 +692,41 @@ class LLMStreamResponse:
     cost_usd: float | None = None  # Estimated USD cost (only set on final chunk)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    @classmethod
+    def final_from(cls, response: LLMResponse, *, delta: str = "") -> "LLMStreamResponse":
+        """The final chunk of a stream whose whole answer is *response*.
+
+        Every provider builds its final chunk here, from an
+        :class:`LLMResponse` it parsed or assembled, so a stream reports what
+        the same call buffered returns: the model that answered, usage, finish
+        reason, truncation, tool calls, cost and ``metadata``. A field a
+        provider adds to its response reaches its stream with nothing else to
+        change.
+
+        ``content`` is not copied: the stream delivered it in deltas. Pass the
+        last of it as *delta* when it arrives with the end of the answer.
+        ``metadata`` is a copy, so adding a key to the chunk leaves the
+        response as it was.
+
+        Args:
+            response: The whole answer the stream delivered.
+            delta: Content carried by the final chunk itself.
+
+        Returns:
+            A chunk with ``is_final=True``.
+        """
+        return cls(
+            delta=delta,
+            is_final=True,
+            finish_reason=response.finish_reason,
+            truncated=response.truncated,
+            usage=response.usage,
+            tool_calls=response.tool_calls,
+            model=response.model,
+            cost_usd=response.cost_usd,
+            metadata=dict(response.metadata),
+        )
+
 
 #: What an embedding call does with a text longer than the model's window.
 #: ``"refuse"`` raises :class:`~dataknobs_llm.exceptions.ContextLengthExceededError`;

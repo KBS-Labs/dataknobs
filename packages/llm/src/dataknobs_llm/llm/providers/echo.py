@@ -873,8 +873,10 @@ class EchoProvider(AsyncLLMProvider):
             **kwargs: As in :meth:`complete`.
 
         Yields:
-            Streaming response chunks with tool_calls on final chunk, and
-            ``metadata["prompt_truncated"]`` there when the prompt was cut.
+            One chunk per character. The final chunk reports what
+            :meth:`complete` returns (model, usage, finish reason, tool calls,
+            cost and ``metadata``, including ``prompt_truncated`` when the
+            prompt was cut).
         """
         if not self._is_initialized:
             await self.initialize()
@@ -884,46 +886,17 @@ class EchoProvider(AsyncLLMProvider):
             messages, config_overrides=config_overrides, tools=tools, **kwargs
         )
 
-        final_metadata = (
-            {"prompt_truncated": response.metadata["prompt_truncated"]}
-            if "prompt_truncated" in response.metadata
-            else {}
-        )
-
-        # Handle empty content (e.g. tool_call_response with content="")
-        if not response.content:
-            yield LLMStreamResponse(
-                delta="",
-                is_final=True,
-                finish_reason=response.finish_reason or "stop",
-                truncated=response.truncated,
-                usage=response.usage,
-                tool_calls=response.tool_calls,
-                model=response.model,
-                metadata=final_metadata,
-            )
-            return
-
-        # Stream character by character
-        for i, char in enumerate(response.content):
-            is_final = i == len(response.content) - 1
-
-            yield LLMStreamResponse(
-                delta=char,
-                is_final=is_final,
-                finish_reason=response.finish_reason if is_final else None,
-                truncated=response.truncated if is_final else False,
-                usage=response.usage if is_final else None,
-                tool_calls=response.tool_calls if is_final else None,
-                model=response.model if is_final else None,
-                metadata=final_metadata if is_final else {},
-            )
-
+        # Character by character; the last one (none, for an empty answer
+        # such as a bare tool call) rides on the final chunk, which reports
+        # what complete() returned.
+        for char in response.content[:-1]:
+            yield LLMStreamResponse(delta=char)
             # Optional delay for realistic streaming
             if self.stream_delay > 0:
                 import asyncio
 
                 await asyncio.sleep(self.stream_delay)
+        yield LLMStreamResponse.final_from(response, delta=response.content[-1:])
 
     def _fit_prompt_window(
         self, messages: List[LLMMessage], model: str, *, truncate: bool

@@ -1329,18 +1329,10 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
                                 yielded = True
                                 yield LLMStreamResponse(delta=chunk.delta.text, is_final=False)
 
-                    # Final message — use adapter to parse content blocks
+                    # The SDK assembles the whole message; the final chunk
+                    # reports what complete() would have returned for it.
                     message = await stream.get_final_message()
-                    parsed = self.adapter.adapt_response(message)
-
-                    final_chunk = LLMStreamResponse(
-                        delta="",
-                        is_final=True,
-                        finish_reason=parsed.finish_reason,
-                        truncated=parsed.truncated,
-                        tool_calls=parsed.tool_calls,
-                        model=runtime_config.model,
-                    )
+                    final_chunk = LLMStreamResponse.final_from(self.adapter.adapt_response(message))
                     self._warn_if_truncated(final_chunk)
                     yielded = True
                     yield final_chunk

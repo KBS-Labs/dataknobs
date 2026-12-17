@@ -1237,23 +1237,23 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 (usage or {}).get("total_tokens"),
                 int((time.perf_counter() - stream_start) * 1000),
             )
-            # Normalize onto the canonical finish_reason vocabulary through the
-            # shared Claude helper, so the streaming final chunk matches the
-            # buffered path (and the native Anthropic stream, which is already
-            # canonical because it is built from adapt_response).
-            finish_reason, truncated, _ = normalize_claude_stop_reason(stop_reason)
-            final_chunk = LLMStreamResponse(
-                delta="",
-                is_final=True,
-                finish_reason=finish_reason,
-                truncated=truncated,
-                tool_calls=tool_calls,
-                usage=usage,
-                model=runtime_config.model,
-                # Stamp cost on the final chunk from the resolved per-Mtok
-                # profile pricing — the buffered path stamps LLMResponse.cost_usd
-                # the same way; the stream previously carried no cost at all.
-                cost_usd=self._cost_for(runtime_config.model, usage),
+            # The events assembled into the response complete() would have
+            # returned: the stop reason normalized through the same shared
+            # Claude helper as adapt_response (raw value kept in metadata), and
+            # the cost stamped from the same per-Mtok profile pricing. The
+            # content was delivered in deltas.
+            finish_reason, truncated, metadata = normalize_claude_stop_reason(stop_reason)
+            final_chunk = LLMStreamResponse.final_from(
+                LLMResponse(
+                    content="",
+                    model=runtime_config.model,
+                    finish_reason=finish_reason,
+                    truncated=truncated,
+                    usage=usage,
+                    tool_calls=tool_calls,
+                    metadata=metadata,
+                    cost_usd=self._cost_for(runtime_config.model, usage),
+                )
             )
             self._warn_if_truncated(final_chunk)
             yield final_chunk
