@@ -25,6 +25,7 @@ from ..model_profile import (
     is_embedding_model_name,
 )
 from ..profile_detection import ProfileDetectionMixin
+from ..server_info import ServerInfo
 from ._aiohttp_shared import raise_for_status_with_body
 from dataknobs_llm.prompts import AsyncPromptBuilder
 
@@ -174,6 +175,10 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if hasattr(self, "_session") and self._session:
             await self._session.close()
             await asyncio.sleep(_AIOHTTP_DRAIN_SECS)
+
+    def _detect_server_info(self) -> ServerInfo:
+        """The address every request is sent to."""
+        return ServerInfo(kind="huggingface", endpoint=self.base_url)
 
     async def _probe_model_available(self) -> bool:
         """Authoritative ``GET {base_url}/{model}`` liveness probe.

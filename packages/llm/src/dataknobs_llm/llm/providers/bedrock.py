@@ -68,6 +68,7 @@ import asyncio
 import functools
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any, overload
@@ -97,6 +98,7 @@ from ..model_profile import (
     ModelProfile,
 )
 from ..profile_detection import ProfileDetectionMixin
+from ..server_info import ServerInfo
 from ._claude_shared import (
     CLAUDE_ONLY_HEURISTIC_PROFILE_SOURCE,
     CLAUDE_RESOURCE_PROFILE_SOURCE,
@@ -180,14 +182,28 @@ def _converse_placeable() -> frozenset[str]:
     return frozenset(set.intersection(*members)) - _CONVERSE_BUILT
 
 
-# Region / cross-region inference-profile prefixes prepended to a base model
-# id (e.g. ``us.anthropic.claude-...``). Stripped to recover the base id for
-# family / capability detection.
-_REGION_PREFIXES: tuple[str, ...] = ("us.", "eu.", "apac.", "us-gov.")
+# The geography a cross-region inference-profile id puts before a base model id
+# (``us.anthropic.claude-...``). Dropped to recover the base id for family and
+# capability detection. A shape rather than a list, because AWS adds
+# geographies (``global.``, ``jp.``, ``au.``, ``in.``): two letters, with or
+# without ``-gov``, or one of the two longer names. Every vendor segment is
+# longer, so ``zai.glm-4.7`` is a base id.
+_PROFILE_PREFIX = re.compile(r"(?:[a-z]{2}(?:-gov)?|apac|global)\.(?=[^.]+\.)")
+
+# The host that serves a request AWS may send to another region. Which region
+# is not read from the id: AWS says not to rely on its geography for that.
+_ANY_REGION_HOP = "bedrock-runtime.*.amazonaws.com"
+
+# The model ARNs served in the region they are called in. Any other ARN is an
+# inference profile or a prompt router, which may use another region.
+_IN_REGION_ARN = re.compile(
+    r"arn:[^:]+:bedrock:[^/]*:"
+    r"(?:foundation-model|provisioned-model|custom-model|custom-model-deployment|imported-model)/"
+)
 
 # Non-Claude vendor-id prefixes recognised as valid Bedrock foundation models
-# by the data-sourced ``validate_model`` heuristic. Region / inference-profile
-# prefixes (``us.`` / ``eu.`` / ``apac.`` / ``us-gov.``) are stripped by
+# by the data-sourced ``validate_model`` heuristic. Inference-profile prefixes
+# (``us.``, ``global.``, ...) are stripped by
 # :func:`_canonical_model_id` before this check, so only the bare vendor segment
 # matters. No control-plane call — inference-only task roles keep working (the
 # opt-in ``ListFoundationModels`` availability source is separate; see
@@ -222,10 +238,21 @@ def _canonical_model_id(model: str) -> str:
     and capability detection work uniformly for both plain model ids and
     cross-region inference-profile ids.
     """
-    for prefix in _REGION_PREFIXES:
-        if model.startswith(prefix):
-            return model[len(prefix) :]
-    return model
+    prefix = _PROFILE_PREFIX.match(model)
+    return model[prefix.end() :] if prefix else model
+
+
+def _may_leave_region(model: str) -> bool:
+    """Whether *model* may be served in a region other than the client's.
+
+    True for a cross-region inference profile, and for anything that does not
+    say what it stands for: an application profile, a prompt router, or an id
+    with no vendor in it. A base model id, and an ARN of a model deployed in
+    one region, are served where they are called.
+    """
+    if model.startswith("arn:"):
+        return _IN_REGION_ARN.match(model) is None
+    return "." not in model or _PROFILE_PREFIX.match(model) is not None
 
 
 def _bedrock_heuristic(model: str) -> ModelProfile:
@@ -723,6 +750,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         super().__init__(llm_config, prompt_builder=prompt_builder)
         self.adapter = BedrockConverseAdapter()
         self._session: Any = None  # aioboto3.Session
+        self._server_info: ServerInfo | None = None
         # Normalized AWS session config (region / credentials / endpoint /
         # retry+pool tuning) built once from LLMConfig.options and reused by
         # ``initialize`` (session build) and ``_client_kwargs`` (per-client
@@ -788,7 +816,49 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         )
         # Reads the service model from disk; cached for every later call.
         await asyncio.to_thread(_converse_placeable)
+        self._server_info = await self._read_server_info()
         self._is_initialized = True
+
+    async def _read_server_info(self) -> ServerInfo | None:
+        """The endpoint and region botocore resolves for this provider's requests.
+
+        Asked of a client, because region, endpoint and FIPS settings can each
+        come from the environment or ``~/.aws``. The client sends nothing. It
+        is given stand-in credentials, so that none are looked up, which on an
+        instance role is a network call.
+
+        Returns:
+            ``None`` when no client can be made (no region is set). The first
+            request raises that error itself.
+        """
+        try:
+            async with self._session.client(
+                "bedrock-runtime",
+                **{
+                    **self._client_kwargs(),
+                    "aws_access_key_id": "unused",
+                    "aws_secret_access_key": "unused",
+                },
+            ) as client:
+                return ServerInfo(
+                    kind="bedrock",
+                    endpoint=client.meta.endpoint_url,
+                    region=client.meta.region_name,
+                )
+        except Exception as exc:
+            logger.debug("Bedrock endpoint is not known: %s", exc)
+            return None
+
+    def _detect_server_info(self) -> ServerInfo | None:
+        """The endpoint read at :meth:`initialize`; ``None`` before it."""
+        return self._server_info
+
+    def _detect_route(self, config: LLMConfig) -> tuple[str, ...] | None:
+        """The endpoint, and any AWS region when another one may serve the model."""
+        here = super()._detect_route(config)
+        if here is None or not _may_leave_region(config.model):
+            return here
+        return (*here, _ANY_REGION_HOP)
 
     async def _close_client(self) -> None:
         """No-op — the session holds no open transport.
@@ -1062,7 +1132,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         """Resolve profiles under the canonical, region-stripped model id.
 
         A Bedrock id may carry a cross-region inference-profile prefix
-        (``us.``/``eu.``/``apac.``) that is not part of the model family. Stripping
+        (``us.``, ``global.``, ...) that is not part of the model family. Stripping
         it via :func:`_canonical_model_id` before the catalog lookup makes a
         cross-region id resolve the same profile (capabilities / ceiling /
         pricing) as its base id — so the shared

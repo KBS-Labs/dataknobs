@@ -916,7 +916,7 @@ populates `max_input_tokens` for Bedrock (the input budget was previously dead),
 wires `cost_usd` off the resolved per-Mtok `ModelPricing` on **both** the buffered
 and streaming paths, and turns `validate_model` from a hardcoded prefix whitelist
 into a data-sourced `available` read. A cross-region inference-profile id
-(`us.`/`eu.`/`apac.`/`us-gov.`) resolves the same family as its base id.
+(`us.`, `eu.`, `global.` and the rest) resolves the same family as its base id.
 
 **Opt-in live availability.** By default `validate_model` makes **no**
 control-plane call — `bedrock:ListFoundationModels` is a permission distinct from
@@ -1114,6 +1114,7 @@ facet, a `ModelBuild` (`from dataknobs_llm.llm import ModelBuild`):
 | `quantization` | `details.quantization_level` |
 | `format` | `details.format` |
 | `size_bytes` | `size` |
+| `remote_host`, `remote_model` | the same names: where a cloud model's requests are forwarded, and its name there |
 
 Each field is `None` when the server omits it. `details.parent_model` is not
 recorded: for a model created from a local file it is that file's path on the
@@ -1130,12 +1131,12 @@ build = provider.get_model_build()        # ModelBuild | None; pass a model id f
 
 | Provider | `get_model_build()` |
 |----------|---------------------|
-| Ollama | the installed model's build, from `/api/tags` |
+| Ollama | the listed model's build, from `/api/tags` |
 | OpenAI, Anthropic, Bedrock, HuggingFace | `None`: none reports a build outside a response, where `LLMResponse.model` names the snapshot that answered |
 | any, with a pinned override | the pinned build |
 
 `refresh_model_metadata()` is on every provider. It polls Ollama's
-`/api/tags` and `/api/show`, Anthropic's Models API, and Bedrock's account
+`/api/tags`, `/api/show` and `/api/version`, Anthropic's Models API, and Bedrock's account
 catalog when `options["model_availability_live"]` is set; a provider with no
 live source does nothing. It never raises: a failed poll leaves the last known
 values in place.
@@ -1170,9 +1171,64 @@ other facets to `gpt-4o-2024-08-06`, but not its build.
 
 A wrapping provider (`CachingEmbedProvider`, `CapturingProvider`, and the
 synchronous adapter `create_llm_provider(..., is_async=False)` returns) answers
-`get_capabilities`, `get_constraints`, `get_pricing`, `get_model_build` and
-`get_thinking` with what the provider it wraps answers, and `refresh_model_metadata()` refreshes that
-provider.
+`get_capabilities`, `get_constraints`, `get_pricing`, `get_model_build`,
+`get_thinking`, `get_server_info` and `get_route` with what the provider it wraps
+answers, and `refresh_model_metadata()` refreshes that provider.
+
+#### Which server answered, and where the text goes (`get_server_info`, `get_route`)
+
+`get_server_info()` says which server a provider sends its requests to, as a
+`ServerInfo` (`from dataknobs_llm.llm import ServerInfo`). `get_route()` lists
+every host a request for a model reaches, in order, since the first server may
+pass it on:
+
+```python
+await provider.refresh_model_metadata()   # reads Ollama's listing and version
+server = provider.get_server_info()       # ServerInfo | None
+route = provider.get_route()              # ("localhost",), or None; pass a model id for another model
+```
+
+| Provider | `get_server_info()` | `get_route()` |
+|----------|---------------------|---------------|
+| Ollama | its address, and its `version` from `/api/version` | the server, then the host a cloud model is forwarded to |
+| OpenAI, Anthropic | the SDK client's address; `None` before `initialize()` | that host |
+| Bedrock | the AWS client's endpoint and `region`; `None` before `initialize()` | the endpoint, then `bedrock-runtime.*.amazonaws.com` when another AWS region may serve the model |
+| HuggingFace | its address | that host |
+| Echo | `kind="echo"` alone | `("local",)`: it answers in process |
+
+`ServerInfo` has `kind` (the API spoken: an OpenAI-compatible server is
+`"openai"`), `endpoint`, `host`, `version` and `region`, each but `kind` `None`
+when unknown. The address is the one in use rather than the one configured: the
+OpenAI, Anthropic and AWS clients each read an endpoint from the environment when
+the configuration names none. `endpoint` has any user name, password, query and
+fragment removed, so the record can be stored.
+
+**`None` means unknown, never "it stays here".** Ollama's route is `None` until
+the model is in the server's listing: before the first refresh, with
+`options["model_metadata_live"]` set to `False`, or for a model the server does
+not list. A host containing `*` is a pattern, and which host matching it answered
+is not known.
+
+**An Ollama model can run elsewhere.** A server lists cloud models beside the ones
+it runs, and forwards their requests. The build says so (`remote_host`,
+`remote_model`), and so does each reply that was forwarded, in
+`metadata["remote_host"]` and `metadata["remote_model"]`, buffered and on a
+stream's final chunk. Neither key is present when the server answered itself. The
+route reads the server's listing even when `model_profile_overrides` pins a
+`build`.
+
+**A Bedrock model can run in another region.** That is what a cross-region
+inference profile is for (`us.anthropic...`, `global.anthropic...`). AWS says not
+to infer the regions from the id's prefix, so the route says only that it may be
+any. An application inference profile, a prompt router and an id naming no vendor
+are reported the same way, since the id does not say what it stands for.
+
+**What cannot be seen from here:** a network proxy, an HTTP redirect, and a gateway
+that forwards a request without saying so.
+
+A custom provider implements `_detect_server_info()`, and `_detect_route(config)`
+if its server passes requests on. The base `_detect_route` answers the server's
+host, and a provider that implements neither answers `None` to both.
 
 #### A model's reasoning
 

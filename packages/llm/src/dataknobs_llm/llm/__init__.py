@@ -47,6 +47,7 @@ from .model_profile import (
     merge_partials,
     model_metadata_sources,
 )
+from .server_info import ServerInfo
 from .providers import (
     OpenAIProvider,
     AnthropicProvider,
@@ -103,6 +104,7 @@ __all__ = [
     "ModelBuild",
     "ModelPricing",
     "ModelThinking",
+    "ServerInfo",
     "PartialModelProfile",
     "ModelMetadataSource",
     "LayeredModelProfileResolver",

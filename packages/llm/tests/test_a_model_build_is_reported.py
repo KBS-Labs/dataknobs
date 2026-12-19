@@ -14,7 +14,7 @@ even though its capabilities fall back to an installed sibling's.
 A hosted vendor reports no build anywhere but on the response itself, so its
 providers answer ``None`` unless the configuration pins one. And every
 wrapper answers what the provider it wraps answers, for every profile
-accessor, rather than the base class's defaults.
+and transport accessor, rather than the base class's defaults.
 
 Driven through each real provider against a local server answering as its
 vendor does (``_vendor_wire_server``).
@@ -375,7 +375,7 @@ async def test_refreshing_against_an_unreachable_server_does_not_raise() -> None
 
 
 # --------------------------------------------------------------------------
-# Wrappers answer what they wrap, for every profile accessor
+# Wrappers answer what they wrap, for every accessor
 # --------------------------------------------------------------------------
 
 #: Every facet pinned, so no accessor can pass by returning a default.
@@ -390,7 +390,7 @@ _PINNED: dict[str, Any] = {
 
 
 def _accessors() -> tuple[str, ...]:
-    return profile_detection.PROFILE_ACCESSORS
+    return profile_detection.FORWARDED_ACCESSORS
 
 
 async def _pinned_inner(wire: VendorWireServer) -> OllamaProvider:
@@ -398,13 +398,15 @@ async def _pinned_inner(wire: VendorWireServer) -> OllamaProvider:
     return await _ollama(wire, "llama3.2:3b", model_profile_overrides=copy.deepcopy(_PINNED))
 
 
-def test_the_accessor_list_names_every_profile_accessor() -> None:
+def test_the_accessor_list_names_every_forwarded_accessor() -> None:
     assert set(_accessors()) == {
         "get_capabilities",
         "get_constraints",
         "get_pricing",
         "get_model_build",
         "get_thinking",
+        "get_server_info",
+        "get_route",
     }
 
 
@@ -417,11 +419,14 @@ async def test_an_async_wrapper_answers_what_it_wraps(wrapper: str, wire: Vendor
         else CapturingProvider(inner)
     )
     try:
+        # Read the listing, so the route is known and cannot match as ``None``.
+        await inner.refresh_model_metadata()
         answers = {name: (getattr(outer, name)(), getattr(inner, name)()) for name in _accessors()}
     finally:
         await inner.close()
 
     for name, (outer_answer, inner_answer) in answers.items():
+        assert inner_answer is not None, name
         assert outer_answer == inner_answer, name
 
 
@@ -466,6 +471,7 @@ async def test_the_sync_adapter_answers_what_it_wraps(wire: VendorWireServer) ->
         await asyncio.to_thread(adapter.close)
 
     for name, (outer_answer, inner_answer) in answers.items():
+        assert inner_answer is not None, name
         assert outer_answer == inner_answer, name
 
 

@@ -13,7 +13,7 @@ buffered one field by field. Bedrock's ``converse_stream`` is served in AWS's
 binary event-stream encoding (:func:`_aws_event`).
 
 The model listings a provider reads its metadata from are served too: Ollama's
-``/api/tags`` and ``/api/show``, and a Models API's ``.../models``, each empty
+``/api/tags``, ``/api/show`` and ``/api/version``, and a Models API's ``.../models``, each empty
 until a test fills :attr:`VendorWireServer.ollama_tags` or
 :attr:`VendorWireServer.listed_models`.
 """
@@ -60,6 +60,11 @@ class VendorWireServer:
     #: What Ollama's ``POST /api/show`` answers for a model, by name. A model
     #: not named here gets a plain completion model's answer.
     ollama_show: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: What Ollama's ``GET /api/version`` answers; ``None`` is a server without it.
+    ollama_version: Any = None
+    #: Fields an Ollama reply adds to its last line: a server that forwarded
+    #: the request says where (``remote_host``, ``remote_model``).
+    ollama_reply_fields: dict[str, Any] = field(default_factory=dict)
     #: What a Models API (``GET .../models``) lists, one object per model.
     listed_models: list[dict[str, Any]] = field(default_factory=list)
     #: The visible answer. Empty with :attr:`output_tokens` raised is a model
@@ -247,6 +252,7 @@ def _ollama(
     body: dict[str, Any], model: str, wire: VendorWireServer
 ) -> tuple[bytes, str] | dict[str, Any]:
     final = {"model": model, "done": True, "done_reason": "stop", **OLLAMA_TIMINGS}
+    final.update(wire.ollama_reply_fields)
     if wire.output_tokens is not None:
         final["eval_count"] = wire.output_tokens
 
@@ -349,6 +355,8 @@ async def start_vendor_wire_server() -> VendorWireServer:
         path = request.path
         if path == "/api/tags":
             return web.json_response({"models": holder[0].ollama_tags})
+        if path == "/api/version" and holder[0].ollama_version is not None:
+            return web.json_response({"version": holder[0].ollama_version})
         body = await request.json() if request.can_read_body else {}
         holder[0].requests.append(RecordedRequest(path, body))
         if holder[0].refusals:
@@ -366,6 +374,8 @@ async def start_vendor_wire_server() -> VendorWireServer:
             answer = _bedrock(body, holder[0])
         elif path.endswith("/converse-stream"):
             answer = _bedrock_stream(body, holder[0])
+        elif path.endswith("/invoke"):
+            answer = {"embedding": [1.0, 0.0]}
         elif path == "/api/show":
             plain = {"capabilities": ["completion"], "model_info": {"llama.context_length": 4096}}
             answer = holder[0].ollama_show.get(model, plain)

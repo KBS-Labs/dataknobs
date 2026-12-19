@@ -65,6 +65,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only, and forwarded by every wrapper. Exported from `dataknobs_llm` and
   `dataknobs_llm.llm`.
 
+- **`get_server_info()`: which server a provider sends its requests to.** A
+  `ServerInfo` (`kind`, `endpoint`, `host`, `version`, `region`), on every
+  provider and forwarded by every wrapper. It is read from the client in use, so
+  an address the OpenAI, Anthropic or AWS client took from the environment is
+  the one reported, and it holds no credentials. Ollama adds its release, from
+  `/api/version`, as of the last refresh; Bedrock adds its region. OpenAI,
+  Anthropic and Bedrock answer `None` before `initialize()`. Exported from
+  `dataknobs_llm` and `dataknobs_llm.llm`.
+
+- **`get_route(model=None)`: every host a request for a model reaches, in
+  order.** An Ollama cloud model adds the host its server forwards to, and a
+  Bedrock model another region may serve adds
+  `"bedrock-runtime.*.amazonaws.com"`. `None` means the route is not known: an
+  Ollama model the server's listing does not name, or a client not yet built.
+  `EchoProvider` answers `("local",)`. A custom provider implements
+  `_detect_server_info()`, and `_detect_route()` if its server passes requests
+  on.
+
+- **An Ollama cloud model says where it runs.** The server lists one beside the
+  models it runs itself, and nothing told them apart. `ModelBuild` gains
+  `remote_host` and `remote_model`, and a forwarded reply has both in
+  `metadata`, buffered and on a stream's final chunk.
+
 - **`ModelCapability.THINKING`**, for a model whose Ollama server reports it.
   The hosted providers do not declare it yet.
 
@@ -212,6 +235,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirms.
 
 ### Fixed
+
+- **A Bedrock embedding model is found behind every inference-profile prefix.**
+  Only `us.`, `eu.`, `apac.` and `us-gov.` were known, so `embed()` refused
+  a model under a newer one (`global.cohere.embed-v4:0`) as unsupported.
 
 - **A streamed Ollama reply reports its tool calls.** The server sends them on a
   line of their own before the last one, and only the last was read, so

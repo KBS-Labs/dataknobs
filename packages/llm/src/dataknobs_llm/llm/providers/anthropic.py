@@ -93,6 +93,7 @@ from ..model_profile import (
     ModelProfile,
 )
 from ..profile_detection import ProfileDetectionMixin
+from ..server_info import ServerInfo
 from dataknobs_llm.prompts import AsyncPromptBuilder
 
 logger = logging.getLogger(__name__)
@@ -879,6 +880,16 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # call self._live_source.refresh_if_stale() before the clamp), so the
         # first completion already clamps against fresh data without initialize()
         # incurring a swallowed Models-API round-trip.
+
+    def _detect_server_info(self) -> ServerInfo | None:
+        """The address the SDK client was built with; ``None`` before :meth:`initialize`.
+
+        The client's rather than ``api_base``, since the SDK reads
+        ``ANTHROPIC_BASE_URL`` when the configuration names no address.
+        """
+        if self._client is None:
+            return None
+        return ServerInfo(kind="anthropic", endpoint=str(self._client.base_url))
 
     async def _list_models(self) -> list[Any]:
         """Collect every model from the Models API (auto-paged).

@@ -24,6 +24,7 @@ from ..base import (
     reasoning_metadata,
     positive_whole_option,
 )
+from ..server_info import LOCAL_HOP, ServerInfo
 from dataknobs_llm.exceptions import ContextLengthExceededError
 from dataknobs_llm.prompts import AsyncPromptBuilder
 
@@ -687,6 +688,14 @@ class EchoProvider(AsyncLLMProvider):
 
     async def _close_client(self) -> None:
         """Close echo provider (no-op — no HTTP client)."""
+
+    def _detect_server_info(self) -> ServerInfo:
+        """No server: the answer is made in process."""
+        return ServerInfo(kind="echo")
+
+    def _detect_route(self, config: LLMConfig) -> tuple[str, ...]:
+        """In process, whichever the model."""
+        return (LOCAL_HOP,)
 
     async def validate_model(self) -> bool:
         """Validate model (always true for echo)."""

@@ -74,6 +74,7 @@ from ..model_profile import (
     ModelProfile,
 )
 from ..profile_detection import ProfileDetectionMixin
+from ..server_info import ServerInfo
 from dataknobs_llm.prompts import AsyncPromptBuilder
 
 if TYPE_CHECKING:
@@ -560,6 +561,16 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         """Close the OpenAI client."""
         if self._client:
             await self._client.close()
+
+    def _detect_server_info(self) -> ServerInfo | None:
+        """The address the SDK client was built with; ``None`` before :meth:`initialize`.
+
+        The client's rather than ``api_base``, since the SDK reads
+        ``OPENAI_BASE_URL`` when the configuration names no address.
+        """
+        if self._client is None:
+            return None
+        return ServerInfo(kind="openai", endpoint=str(self._client.base_url))
 
     async def _probe_model_available(self) -> bool:
         """Authoritative liveness probe — membership in the Models API list.
