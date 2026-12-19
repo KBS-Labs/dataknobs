@@ -250,6 +250,21 @@ EndpointConfig.from_dict({"base_url": "http://db"})
 `_KEY_HINTS` is merged across the MRO, and a hint naming a key the class does
 not accept is not offered.
 
+A constructor that takes its settings as open keyword arguments has the same
+typo to catch and no config class to catch it. `unknown_keys_error` builds the
+same refusal for it:
+
+```python
+from dataknobs_common.structured_config import unknown_keys_error
+
+class Resource:
+    KEYS = frozenset({"dimensions", "timeout"})
+
+    def __init__(self, **settings: Any) -> None:
+        if unknown := settings.keys() - self.KEYS:
+            raise unknown_keys_error(type(self).__name__, unknown, self.KEYS)
+```
+
 The object-graph layer's own vocabulary — `backend`, `class`, `factory`,
 `name`, `type` — is tolerated under `"raise"` without being declared, since
 `ObjectBuilder` and the database factories strip those before construction
@@ -327,8 +342,8 @@ a `StructuredConfigConsumer` class registered as itself.
 
 `PluginConfigError` is both a `ConfigFieldError` and an `OperationError`, so an
 `except OperationError` around `create` still catches it. The registry
-recognises a refusal by a mark that only `StructuredConfig` sets, not by its
-type, so a `ConfigFieldError` a factory raises with its own words is bounded
+recognises a refusal by a mark that only `StructuredConfig` and
+`unknown_keys_error` set, not by its type, so a `ConfigFieldError` a factory raises with its own words is bounded
 like any other error.
 
 A required field written as `None` is **supplied**, not missing: some required

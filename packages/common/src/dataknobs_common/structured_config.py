@@ -322,7 +322,43 @@ def _missing_fields_error(cls: type, missing: list[str], *, preamble: str = "") 
     )
 
 
-def _unknown_keys_message(cls: type, unknown: list[str], accepted: frozenset[str]) -> str:
+def unknown_keys_error(
+    owner: str,
+    unknown: Iterable[str],
+    accepted: Iterable[str],
+    *,
+    hints: Mapping[str, str] | None = None,
+) -> ConfigFieldError:
+    """The refusal for keys a config does not read, with a likely spelling for each.
+
+    What :meth:`StructuredConfig.from_dict` raises under
+    ``_UNKNOWN_KEYS = "raise"``. Public for a constructor that takes its
+    settings as open keyword arguments, which has the same typo to catch and
+    no config class to catch it.
+
+    The message names ``owner`` and the keys, never a value, so it is safe to
+    show the config's author.
+
+    Args:
+        owner: What refused the keys, usually a class name.
+        unknown: The keys refused.
+        accepted: Every key that would have been read.
+        hints: Refused spellings mapped to the accepted key each one means,
+            as ``_KEY_HINTS``.
+
+    Returns:
+        The error, for the caller to raise.
+    """
+    refused, reads = sorted(unknown), frozenset(accepted)
+    return _config_field_error(
+        _unknown_keys_message(owner, refused, reads, hints or {}),
+        {"config_class": owner, "unknown": refused, "accepted": sorted(reads)},
+    )
+
+
+def _unknown_keys_message(
+    owner: str, unknown: list[str], accepted: frozenset[str], hints: Mapping[str, str]
+) -> str:
     """Explain rejected keys by naming a likely intended spelling for each.
 
     The accepted list alone is not enough on the path this guards. The
@@ -334,7 +370,6 @@ def _unknown_keys_message(cls: type, unknown: list[str], accepted: frozenset[str
     and only while it names a key the class accepts.
     """
     candidates = sorted(accepted)
-    hints = _key_hints(cls)
     parts: list[str] = []
     for key in unknown:
         hinted = hints.get(key)
@@ -357,7 +392,7 @@ def _unknown_keys_message(cls: type, unknown: list[str], accepted: frozenset[str
             close = [c for c in candidates if c.startswith(key) or key.startswith(c)][:1]
         parts.append(repr(key) + (f" (did you mean {close[0]!r}?)" if close else ""))
     rendered = ", ".join(candidates) if candidates else "(none)"
-    return f"{cls.__name__} does not accept {', '.join(parts)}. Accepted keys: {rendered}."
+    return f"{owner} does not accept {', '.join(parts)}. Accepted keys: {rendered}."
 
 
 #: The class-level attributes that configure a subclass's *behaviour* rather
@@ -1484,13 +1519,11 @@ class StructuredConfig:
                 key for key in normalized if key not in accepted and key not in _ROUTING_KEYS
             )
             if unknown:
-                raise _config_field_error(
-                    _unknown_keys_message(cls, unknown, accepted),
-                    {
-                        "config_class": cls.__name__,
-                        "unknown": unknown,
-                        "accepted": sorted(accepted),
-                    },
+                raise unknown_keys_error(
+                    cls.__name__,
+                    unknown,
+                    accepted,
+                    hints=_key_hints(cls),  # type: ignore[arg-type]  # see _redacted_repr
                 )
         # Before the constructor, which would name only the first and in its
         # own words: a ``TypeError`` for what is an authoring error.
@@ -2774,4 +2807,5 @@ __all__ = [
     "config_registries",
     "fingerprint_value",
     "register_sensitive_interior_key",
+    "unknown_keys_error",
 ]

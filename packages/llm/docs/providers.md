@@ -53,6 +53,10 @@ they select a config and are not read. A setting only one vendor has goes in
 `options`. The same rule holds for a nested `embedding` section and for
 `SchemaExtractor.from_config`, which takes `extraction_prompt` as well.
 
+`LLMResource` and `AsyncLLMResource` refuse a setting they do not read in the
+same way. Their name for the address is `endpoint`. A subclass that reads more
+settings adds them to `CONFIG_KEYS`.
+
 ### Which of the two entry points to use
 
 `create_llm_provider()` and `LLMProviderFactory(is_async=...).create()` build

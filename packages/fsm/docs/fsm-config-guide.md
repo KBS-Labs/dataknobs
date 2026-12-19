@@ -723,7 +723,10 @@ Resources are external dependencies that states can use.
 > was never implemented. The builder raises
 > `ValueError: Unsupported resource type` for both. Use a `custom` resource
 > pointing at the provider class instead — the `llm` entry in the example
-> below is written in that migrated form.
+> below is written in that migrated form. It takes `provider`, `model`,
+> `api_key`, `endpoint`, `dimensions` and `allowed_destinations`, and
+> `AsyncLLMResource` also takes `requests_per_minute`; any other key is refused.
+> `temperature` and `max_tokens` are given with each call.
 
 A `custom` resource's `class` accepts either separator — `my_pkg.resources:MyResource`
 or `my_pkg.resources.MyResource` — and must resolve to an `IResourceProvider`.
@@ -765,8 +768,7 @@ unrelated class's `__init__`.
             "config": {
                 "class": "dataknobs_llm.fsm_integration:LLMResource",
                 "provider": "ollama",
-                "model": "llama3.2",
-                "temperature": 0.7
+                "model": "llama3.2"
             }
         },
         {

@@ -42,13 +42,9 @@ bot:
     vector_store:
       $resource: knowledge
       type: vector_stores
-    embedding_provider:
+    embedding:
       $resource: default
       type: embedding_providers
-    # Retrieval settings (portable)
-    retrieval:
-      top_k: 5
-      score_threshold: 0.6
     # Chunking settings (portable)
     chunking:
       max_chunk_size: 500

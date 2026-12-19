@@ -618,6 +618,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`unknown_keys_error`: the unknown-key refusal for open keyword arguments.**
+  A constructor that takes `**config` can raise the `ConfigFieldError` that
+  `_UNKNOWN_KEYS = "raise"` gives a config class, near misses and hints
+  included.
 - **`StructuredConfig._KEY_HINTS`: what a refused spelling meant.** A class with
   `_UNKNOWN_KEYS = "raise"` maps another library's name for a setting to its
   own (`{"base_url": "api_base"}`), and the refusal suggests it where no near

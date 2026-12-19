@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The example bots' embedder settings work.** `assistant.yaml`,
+  `research-agent.yaml` and the migration guide gave `embedding_provider` a
+  whole resource, which failed when the bot was built; they now use `embedding`.
+
 - **A greeting is made as a turn is.** `DynaBot.greet()` took none of
   `chat()`'s settings, sent none of the bot's defaults (`default_temperature`
   / `default_max_tokens`), and offered no tools: a wizard's start stage that
@@ -426,6 +430,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package that lives in.
 
 ### Changed
+
+- **Breaking: a `memory` or `knowledge_base` section with a key its config does
+  not have is refused.** This covers the four built-in memory types, each child
+  of a `composite`, and the `rag` knowledge base. Such a key used to be dropped,
+  so a misspelt `allowed_destinations` was no limit on where the embedder sends
+  text. To migrate, delete the key the error names; it had no effect. Common
+  ones are `retrieval`, `file_types` and `metadata_fields` under
+  `knowledge_base`, and `max_messages`, `metric` and `vector_store` under vector
+  memory, whose store settings go in `store_params`. **An application that keeps
+  its own settings in either section must remove them before it builds the bot.**
 
 - **Breaking: an LLM section with a key `LLMConfig` does not have is refused.**
   This covers `llm`, a summary memory's `llm`, `summary_llm`,
