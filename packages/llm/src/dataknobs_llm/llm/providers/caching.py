@@ -36,6 +36,7 @@ from ..base import (
     ModelConstraints,
 )
 from ..model_profile import ModelBuild, ModelPricing, ModelThinking
+from ..server_info import ServerInfo
 
 logger = logging.getLogger(__name__)
 
@@ -433,7 +434,7 @@ class CachingEmbedProvider(AsyncLLMProvider):
 
     # -- Profile accessors: every one answers what the inner provider answers ---------
     #
-    # ``profile_detection.PROFILE_ACCESSORS`` lists them, and the wrappers'
+    # ``profile_detection.FORWARDED_ACCESSORS`` lists them, and the wrappers'
     # guard test checks each against the wrapped provider. Answering from
     # this class instead would return the base defaults for a model the
     # wrapped provider knows.
@@ -453,6 +454,14 @@ class CachingEmbedProvider(AsyncLLMProvider):
     def get_thinking(self, model: str | None = None) -> ModelThinking | None:
         """The wrapped provider's, which serves every request this does."""
         return self._inner.get_thinking(model)
+
+    def get_server_info(self) -> ServerInfo | None:
+        """The wrapped provider's, which sends every request this does not answer from its cache."""
+        return self._inner.get_server_info()
+
+    def get_route(self, model: str | None = None) -> tuple[str, ...] | None:
+        """The wrapped provider's, for a request this does not answer from its cache."""
+        return self._inner.get_route(model)
 
     async def refresh_model_metadata(self) -> None:
         """Refresh the wrapped provider's model metadata, which the accessors read."""

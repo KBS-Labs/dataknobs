@@ -19,6 +19,7 @@ from ..base import (
     ModelConstraints,
 )
 from ..model_profile import ModelBuild, ModelPricing, ModelThinking
+from ..server_info import ServerInfo
 
 _T = TypeVar("_T")
 
@@ -255,7 +256,7 @@ class SyncProviderAdapter(SyncBridgeAdapter):
         """Get capabilities synchronously."""
         return self.async_provider.get_capabilities()
 
-    # The other profile accessors (``profile_detection.PROFILE_ACCESSORS``)
+    # The other profile accessors (``profile_detection.FORWARDED_ACCESSORS``)
     # await nothing either, so like ``get_capabilities`` they are read
     # directly rather than across the bridge. Only the refresh does I/O.
 
@@ -274,6 +275,14 @@ class SyncProviderAdapter(SyncBridgeAdapter):
     def get_thinking(self, model: str | None = None) -> ModelThinking | None:
         """The async provider's thinking controls for *model* (default: the configured one)."""
         return self.async_provider.get_thinking(model)
+
+    def get_server_info(self) -> ServerInfo | None:
+        """The async provider's server."""
+        return self.async_provider.get_server_info()
+
+    def get_route(self, model: str | None = None) -> tuple[str, ...] | None:
+        """The async provider's route for *model* (default: the configured one)."""
+        return self.async_provider.get_route(model)
 
     def refresh_model_metadata(self) -> None:
         """Refresh the async provider's model metadata, on the adapter's bridge.

@@ -38,14 +38,10 @@ from .model_profile import (
     ModelThinking,
 )
 
-__all__ = ["PROFILE_ACCESSORS", "ProfileDetectionMixin"]
+__all__ = ["FORWARDED_ACCESSORS", "PROFILE_ACCESSORS", "ProfileDetectionMixin"]
 
 #: The public accessors that answer from a provider's resolved model profile,
-#: each callable with no argument. A provider that wraps another (a cache, a
-#: recorder, the sync adapter) forwards every one of them, together with
-#: ``refresh_model_metadata``; answering from its own class would return the
-#: base defaults for a model the wrapped provider knows. The wrappers' guard
-#: test reads this list, so an accessor added here is checked on every wrapper.
+#: each callable with no argument.
 PROFILE_ACCESSORS: tuple[str, ...] = (
     "get_capabilities",
     "get_constraints",
@@ -53,6 +49,14 @@ PROFILE_ACCESSORS: tuple[str, ...] = (
     "get_model_build",
     "get_thinking",
 )
+
+#: Every accessor a provider that wraps another (a cache, a recorder, the sync
+#: adapter) forwards, together with ``refresh_model_metadata``: the profile's,
+#: and the two that read the transport. Answering from its own class would
+#: return the base defaults for what the wrapped provider knows. The wrappers'
+#: guard test reads this list, so an accessor added here is checked on every
+#: wrapper.
+FORWARDED_ACCESSORS: tuple[str, ...] = (*PROFILE_ACCESSORS, "get_server_info", "get_route")
 
 
 class ProfileDetectionMixin(LLMProvider):

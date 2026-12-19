@@ -119,6 +119,11 @@ class ModelBuild(StructuredConfig):
         quantization: The quantization level (``"Q4_K_M"``, ``"F16"``).
         format: The file format (``"gguf"``).
         size_bytes: The artifact's size on disk, in bytes.
+        remote_host: The server a request for the model is forwarded to, as
+            reported (``"https://ollama.com:443"`` for an Ollama cloud model)
+            but without any user name, password, query or fragment. ``None``
+            when the source reports none that can be read.
+        remote_model: The model's name on that server.
     """
 
     digest: str | None = None
@@ -127,6 +132,8 @@ class ModelBuild(StructuredConfig):
     quantization: str | None = None
     format: str | None = None
     size_bytes: int | None = None
+    remote_host: str | None = None
+    remote_model: str | None = None
 
 
 def is_thinking_value(value: object) -> bool:

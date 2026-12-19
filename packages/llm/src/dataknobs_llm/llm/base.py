@@ -91,6 +91,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from .model_profile import ModelBuild, ModelPricing, ModelThinking
+    from .server_info import ServerInfo
 
 from dataknobs_common.clock import utc_now
 from dataknobs_common.exceptions import (
@@ -2122,6 +2123,80 @@ class LLMProvider(ABC):
         resolved profile.
         """
         return None
+
+    def get_server_info(self) -> "ServerInfo | None":
+        """Which server this provider sends its requests to, or ``None`` if unknown.
+
+        Read from the transport the provider built rather than its
+        configuration: the OpenAI and Anthropic SDKs, and AWS's, take an
+        address from the environment when the configuration gives none. The
+        record leaves out a URL's user name, password, query and fragment, so it
+        can be stored::
+
+            await provider.refresh_model_metadata()   # for Ollama's version
+            server = provider.get_server_info()
+
+        - **Ollama**: its address, and its ``version`` as of the last refresh.
+        - **HuggingFace**: its address.
+        - **OpenAI, Anthropic, Bedrock**: the client's address, with Bedrock's
+          ``region``. ``None`` before :meth:`initialize`, which builds the
+          client.
+        - **Echo**: ``kind`` alone, since it answers in process.
+
+        A network proxy between the two is not reported.
+
+        Returns:
+            The :class:`~dataknobs_llm.llm.server_info.ServerInfo`, or ``None``
+            when the provider cannot say (see :meth:`_detect_server_info`).
+        """
+        return self._detect_server_info()
+
+    def _detect_server_info(self) -> "ServerInfo | None":
+        """Read which server the provider's transport addresses (hook).
+
+        Default: ``None``, a provider that does not say.
+        """
+        return None
+
+    def get_route(self, model: str | None = None) -> tuple[str, ...] | None:
+        """The hosts a request for the model reaches, in order, or ``None`` if unknown.
+
+        The first is the server in :meth:`get_server_info`; another follows
+        when that server passes the request on. ``None`` means the route is
+        not known, and never that it stops at the first host::
+
+            await provider.refresh_model_metadata()   # reads Ollama's listing
+            route = provider.get_route()
+
+        - **Ollama**: the server, then the host a cloud model is forwarded to.
+          ``None`` until the model is in the server's listing, which is as
+          fresh as the last refresh, and after a refresh that failed.
+        - **Bedrock**: the endpoint, then ``"bedrock-runtime.*.amazonaws.com"``
+          for a model another AWS region may serve: a cross-region inference
+          profile, or an id that does not say what it stands for.
+        - **OpenAI, Anthropic, HuggingFace**: the endpoint. A gateway that
+          forwards a request without saying so cannot be seen from here.
+        - **Echo**: ``("local",)``, since it answers in process.
+
+        Args:
+            model: The model id to look up; defaults to the configured model.
+
+        Returns:
+            Host names, lower-cased. One containing ``*`` is a pattern: some
+            host matching it, which one is not known.
+        """
+        cfg = self.config if model is None else self.config.clone(model=model)
+        return self._detect_route(cfg)
+
+    def _detect_route(self, config: LLMConfig) -> tuple[str, ...] | None:
+        """Find the hosts a request for *config*'s model reaches (hook).
+
+        Default: the host in :meth:`get_server_info`. A provider whose server
+        may pass a request on adds the onward host, and answers ``None`` when
+        it cannot tell.
+        """
+        server = self.get_server_info()
+        return (server.host,) if server is not None and server.host else None
 
     def estimate_cost(self, response: "LLMResponse", model: str | None = None) -> float | None:
         """Estimate the USD cost of *response* from this provider's pricing.

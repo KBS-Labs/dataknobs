@@ -128,6 +128,7 @@ from ..model_profile import (
     is_thinking_value,
 )
 from ..profile_detection import ProfileDetectionMixin
+from ..server_info import ServerInfo, split_endpoint
 from dataknobs_llm.exceptions import ContextLengthExceededError, ToolsNotSupportedError
 from ._aiohttp_shared import raise_for_status_with_body
 from dataknobs_llm.prompts import AsyncPromptBuilder
@@ -394,8 +395,9 @@ def _ollama_live_extractor(entry: dict[str, Any]) -> ModelProfile:
     dict ``{name, capabilities, context_length, build, thinking}`` assembled by
     :meth:`OllamaProvider._list_ollama_models`. Sets:
 
-    - ``available=True`` — the entry exists because the model is installed
-      locally (from ``/api/tags``), which for Ollama *is* availability.
+    - ``available=True`` — the entry exists because the server lists the model
+      (``/api/tags``), so it serves it. Not that it runs there: a cloud model is
+      listed too, and forwarded (``build.remote_host``).
     - ``capabilities`` — the complete set from the server-reported array
       (:func:`_ollama_caps_from_server`), or ``None`` when the server did not
       report one (older Ollama) **or reported one that maps to nothing** (an
@@ -460,8 +462,59 @@ def _ollama_thinking(
     return ModelThinking(values=(False,), default=False)
 
 
+#: The fields naming where a forwarded request goes: the server, and the
+#: model's name on it (Ollama's ``ListModelResponse`` and ``ChatResponse``).
+_OLLAMA_REMOTE_KEYS = ("remote_host", "remote_model")
+
+
+def _text(value: Any) -> str | None:
+    """*value* when it is a string with something in it, else ``None``."""
+    return value if isinstance(value, str) and value else None
+
+
+def _ollama_remote(sent: dict[str, Any]) -> dict[str, str]:
+    """The server a model is forwarded to, and its name there, as *sent* says.
+
+    *sent* is a ``/api/tags`` entry or a ``/api/chat`` reply. The server leaves
+    both fields out for a model it runs itself. The address is kept without any
+    credentials in it, since a build and a reply are recorded.
+    """
+    said = {key: value for key in _OLLAMA_REMOTE_KEYS if (value := _text(sent.get(key)))}
+    if "remote_host" in said:
+        address = split_endpoint(said.pop("remote_host"))
+        if address is not None:
+            said["remote_host"] = address[0]
+    return said
+
+
+def _ollama_cloud_name(model: str) -> bool:
+    """Whether the server forwards *model* for its name alone.
+
+    Ollama reads a ``cloud`` tag, or one ending ``-cloud``, as an instruction
+    to forward the request, and does not look at its own listing first.
+    """
+    tag = _split_tag(model.strip().lower())[1]
+    return tag is not None and (tag == "cloud" or tag.endswith("-cloud"))
+
+
+def _ollama_onward(tag: dict[str, Any]) -> tuple[str, ...] | None:
+    """The hosts after this server for a model listed as *tag*; ``None`` if unreadable.
+
+    Empty for a model the server runs itself. An entry that says the model is
+    forwarded, or whose name does, without naming a host that can be read
+    leaves the route unknown.
+    """
+    if not any(tag.get(key) for key in _OLLAMA_REMOTE_KEYS):
+        return None if _ollama_cloud_name(str(tag.get("name"))) else ()
+    remote = split_endpoint(_text(tag.get("remote_host")) or "")
+    return None if remote is None else (remote[1],)
+
+
 def _ollama_build(tag: dict[str, Any]) -> ModelBuild:
     """Read one ``/api/tags`` entry's build: its digest, size and ``details``.
+
+    A cloud model's entry also names the server it is forwarded to
+    (``remote_host``) and its name there (``remote_model``).
 
     ``details.parent_model`` is left out on purpose: for a model created from
     a local file it is that file's path on the serving machine, which is not
@@ -471,19 +524,19 @@ def _ollama_build(tag: dict[str, Any]) -> ModelBuild:
     if not isinstance(details, dict):
         details = {}
 
-    def text(value: Any) -> str | None:
-        return value if isinstance(value, str) else None
-
     size = tag.get("size")
+    remote = _ollama_remote(tag)
     return ModelBuild(
-        digest=text(tag.get("digest")),
-        family=text(details.get("family")),
-        parameter_size=text(details.get("parameter_size")),
-        quantization=text(details.get("quantization_level")),
-        format=text(details.get("format")),
+        digest=_text(tag.get("digest")),
+        family=_text(details.get("family")),
+        parameter_size=_text(details.get("parameter_size")),
+        quantization=_text(details.get("quantization_level")),
+        format=_text(details.get("format")),
         size_bytes=(
             int(size) if isinstance(size, (int, float)) and not isinstance(size, bool) else None
         ),
+        remote_host=remote.get("remote_host"),
+        remote_model=remote.get("remote_model"),
     )
 
 
@@ -674,6 +727,10 @@ _DEFAULT_MODEL_METADATA_TTL: float = 3600.0
 #: cache empty → capabilities always heuristic). Bounded so a large install set
 #: does not open an unbounded fan-out at the local server.
 _MODEL_SHOW_CONCURRENCY: int = 8
+
+#: Seconds the poll waits for ``/api/version``. Short of the poll's own limit,
+#: so a server that never answers it still gets its models read.
+_VERSION_TIMEOUT: float = 2.0
 _DEFAULT_MODEL_METADATA_REFRESH_TIMEOUT: float = 10.0
 
 
@@ -748,6 +805,8 @@ class OllamaAdapter(LLMAdapter):
             them). A field the server did not send is ``None``.
             ``metadata["thinking"]`` is the message's ``thinking``, the
             reasoning the server took out of the answer, when there is any.
+            ``metadata["remote_host"]`` and ``["remote_model"]`` say where the
+            reply was made, when the server says it forwarded the request.
 
         Raises:
             ValidationError: If a tool call carries arguments that are not,
@@ -800,6 +859,7 @@ class OllamaAdapter(LLMAdapter):
             metadata={
                 **{key: data.get(key) for key in _OLLAMA_TIMING_KEYS},
                 "model_info": data.get("model", ""),
+                **_ollama_remote(data),
                 **reasoning_metadata(message.get("thinking") or ""),
             },
         )
@@ -1080,6 +1140,11 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # Allow environment variable override
         self.base_url = llm_config.api_base or os.environ.get("OLLAMA_BASE_URL", default_url)
 
+        # From the last metadata poll: the server's release, and the hosts each
+        # listed model is forwarded to, by canonical id.
+        self._server_version: str | None = None
+        self._onward_hosts: dict[str, tuple[str, ...] | None] = {}
+
         # Live-first model-metadata source: capabilities + context window +
         # availability from GET /api/tags (installed set) enriched per-model by
         # POST /api/show (the server's authoritative `capabilities` array +
@@ -1223,6 +1288,13 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         thinking}`` per installed model (the extractor's input); ``build`` is read from the ``/api/tags`` entry
         itself (:func:`_ollama_build`), so it costs no request.
 
+        The same poll keeps the server's release (:meth:`get_server_info`) and
+        where each listed model is forwarded (:meth:`get_route`). Both are
+        replaced whole, so a model no longer listed has no route. A poll that
+        cannot read the listing forgets both: the models' other facts are kept
+        through an outage, but an old route could say a request stays on a
+        server that now forwards it.
+
         The source drives this out-of-band (TTL-gated, per-loop-locked,
         ``refresh_timeout``-bounded), so the N+1 shape (one
         tags call + N show calls, N = installed-model count) is off the request
@@ -1233,16 +1305,27 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         still contributes ``available=True`` (from ``/api/tags``) with unknown
         capabilities / context (the heuristic then supplies capabilities).
         """
-        async with self._session.get(f"{self.base_url}/api/tags") as response:
-            if response.status != 200:
-                return []
-            data = await response.json()
-        listed = {
-            name: model
-            for model in data.get("models", [])
-            if isinstance(model, dict) and (name := model.get("name"))
-        }
+        listed: dict[str, dict[str, Any]] | None = None
+        try:
+            async with self._session.get(f"{self.base_url}/api/tags") as response:
+                if response.status == 200:
+                    data = await response.json()
+                    listed = {
+                        name: model
+                        for model in data.get("models", [])
+                        if isinstance(model, dict) and (name := model.get("name"))
+                    }
+        finally:  # also when the source's timeout cancels the read
+            self._onward_hosts = {
+                ollama_canonical_id(name): _ollama_onward(tag)
+                for name, tag in (listed or {}).items()
+            }
+            if listed is None:
+                self._server_version = None
+        if listed is None:
+            return []
         if not listed:
+            self._server_version = await self._read_server_version()
             return []
         sem = asyncio.Semaphore(_MODEL_SHOW_CONCURRENCY)
 
@@ -1270,8 +1353,44 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                     logger.debug("Ollama /api/show failed for %s: %s", name, exc)
             return entry
 
-        entries: list[dict[str, Any]] = await asyncio.gather(*(_enrich(name) for name in listed))
+        entries: list[dict[str, Any]]
+        self._server_version, entries = await asyncio.gather(
+            self._read_server_version(), asyncio.gather(*(_enrich(name) for name in listed))
+        )
         return entries
+
+    async def _read_server_version(self) -> str | None:
+        """The release ``/api/version`` reports, or ``None`` when it gives none."""
+        import aiohttp
+
+        try:
+            async with self._session.get(
+                f"{self.base_url}/api/version",
+                timeout=aiohttp.ClientTimeout(total=_VERSION_TIMEOUT),
+            ) as response:
+                if response.status != 200:
+                    return None
+                answer = await response.json()
+        except Exception as exc:  # best-effort, as the rest of the poll is
+            logger.debug("Ollama /api/version failed: %s", exc)
+            return None
+        return _text(answer.get("version")) if isinstance(answer, dict) else None
+
+    def _detect_server_info(self) -> ServerInfo:
+        """The address every request is sent to, and the release last reported."""
+        return ServerInfo(kind="ollama", endpoint=self.base_url, version=self._server_version)
+
+    def _detect_route(self, config: LLMConfig) -> tuple[str, ...] | None:
+        """This server, and where it forwards the model, as its listing says.
+
+        Read from the listing itself and not from the ``build`` facet: a
+        configuration may pin a build, and a pin cannot say where the server
+        sends a request. A model the listing does not name has no known route,
+        since the server may forward one it has not listed.
+        """
+        here = super()._detect_route(config)
+        onward = self._onward_hosts.get(ollama_canonical_id(config.model))
+        return None if here is None or onward is None else here + onward
 
     def _profile_resolver(self, config: LLMConfig) -> LayeredModelProfileResolver:
         """Compose the Ollama model-profile resolver for *config*.
