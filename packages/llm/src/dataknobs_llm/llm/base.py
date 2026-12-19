@@ -90,7 +90,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from .model_profile import ModelBuild, ModelPricing
+    from .model_profile import ModelBuild, ModelPricing, ModelThinking
 
 from dataknobs_common.clock import utc_now
 from dataknobs_common.exceptions import (
@@ -178,6 +178,13 @@ class ModelCapability(Enum):
         CODE: Code generation and analysis
         JSON_MODE: Structured JSON output
         STREAMING: Incremental response streaming
+        THINKING: The model can reason before it answers, and the provider
+            returns that text apart from the answer, in
+            ``metadata["thinking"]``. Whether it does so unasked, and how a
+            caller turns it on or off, is
+            :meth:`LLMProvider.get_thinking`'s to say. Reported by Ollama's
+            server; a hosted provider does not declare it yet, so its absence
+            there means "not stated".
 
     Example:
         ```python
@@ -210,6 +217,7 @@ class ModelCapability(Enum):
     CODE = "code"
     JSON_MODE = "json_mode"
     STREAMING = "streaming"
+    THINKING = "thinking"
 
 
 # String-to-enum mapping for config-driven capability references.
@@ -573,7 +581,10 @@ class LLMResponse:
             set this consistently so a consumer can honor it without knowing
             each provider's stop-reason vocabulary.
         usage: Token usage stats (prompt_tokens, completion_tokens, total_tokens)
-        metadata: Provider-specific metadata
+        metadata: Provider-specific metadata. A reasoning model's reasoning is
+            at ``metadata["thinking"]``, as text, on every provider that
+            receives it (:func:`reasoning_metadata`); ``content`` is the
+            answer alone.
         created_at: Response timestamp
         cost_usd: Estimated cost in USD for this request
         cumulative_cost_usd: Running total cost for conversation
@@ -622,6 +633,32 @@ class LLMResponse:
     cumulative_cost_usd: float | None = None  # Running total for conversation
 
 
+def reasoning_metadata(text: str, *, redacted: bool = False) -> Dict[str, Any]:
+    """What a response keeps of a model's reasoning, as ``metadata`` entries.
+
+    The one spelling every provider writes, on a whole response and on each
+    streamed piece, so a caller reads reasoning one way whichever vendor sent
+    it.
+
+    Args:
+        text: The reasoning received: all of it, or one streamed piece.
+        redacted: Whether any of it arrived encrypted. An encrypted block is
+            for the vendor to read back, not for the caller, so it is reported
+            and its content is not kept.
+
+    Returns:
+        ``"thinking"`` with the text as received, when there is any, and
+        ``"thinking_redacted": True`` when some was encrypted. Empty when the
+        model sent no reasoning.
+    """
+    kept: Dict[str, Any] = {}
+    if text:
+        kept["thinking"] = text
+    if redacted:
+        kept["thinking_redacted"] = True
+    return kept
+
+
 @dataclass
 class LLMStreamResponse:
     r"""Streaming response from LLM.
@@ -645,7 +682,10 @@ class LLMStreamResponse:
             the streaming path previously carried no cost at all, so populating
             it is a strict, additive improvement (parity with
             :attr:`LLMResponse.cost_usd` on the buffered path).
-        metadata: Additional chunk metadata
+        metadata: Additional chunk metadata. While a model reasons, each chunk
+            carries a piece of it at ``metadata["thinking"]`` and an empty
+            ``delta``; the final chunk's ``metadata`` is the whole response's,
+            with the reasoning joined.
 
     Example:
         ```python
@@ -2043,6 +2083,46 @@ class LLMProvider(ABC):
         """
         return None
 
+    def get_thinking(self, model: str | None = None) -> "ModelThinking | None":
+        """How the model's reasoning is controlled, or ``None`` if unknown.
+
+        The ``thinking`` facet of the resolved model profile: the values its
+        thinking control takes, and what the model does when none is sent. A
+        caller running one configuration across models reads it to know whether
+        a model reasons unasked, which costs output tokens, before deciding
+        what to send::
+
+            await provider.refresh_model_metadata()
+            thinking = provider.get_thinking()
+
+        - **Ollama** reports it, from ``/api/show``, for the installed model
+          named exactly. The control is ``options["think"]``.
+        - **Hosted vendors** (OpenAI, Anthropic, Bedrock, HuggingFace) answer
+          ``None``: none of them reports it.
+
+        A ``model_profile_overrides`` ``thinking`` entry pins it for any
+        provider.
+
+        Args:
+            model: The model id to look up; defaults to the configured model.
+
+        Returns:
+            The resolved
+            :class:`~dataknobs_llm.llm.model_profile.ModelThinking`, or
+            ``None`` when no source knows it (see :meth:`_detect_thinking`).
+        """
+        cfg = self.config if model is None else self.config.clone(model=model)
+        return self._detect_thinking(cfg)
+
+    def _detect_thinking(self, config: LLMConfig) -> "ModelThinking | None":
+        """Detect how *config*'s model's reasoning is controlled (hook).
+
+        Default: ``None`` (the base provider reads no model metadata). A provider
+        bound to the model-metadata substrate reads the ``thinking`` facet off its
+        resolved profile.
+        """
+        return None
+
     def estimate_cost(self, response: "LLMResponse", model: str | None = None) -> float | None:
         """Estimate the USD cost of *response* from this provider's pricing.
 
@@ -2701,8 +2781,12 @@ class LLMProvider(ABC):
         """Post-process a response after provider builds it.
 
         Detects thinking-only responses (reasoning models that consume tokens
-        on ``<think>`` blocks but return empty visible content) and annotates
-        them with ``metadata["thinking_only"] = True``.
+        reasoning but return empty visible content) and annotates them with
+        ``metadata["thinking_only"] = True``.
+
+        Run on the whole answer of a stream as well as on a buffered one: a
+        stream's final chunk is built from what this returns, so ``content``
+        must hold the text the stream delivered.
 
         Subclasses may override to add provider-specific analysis but should
         call ``super()._analyze_response(response)`` to preserve base checks.

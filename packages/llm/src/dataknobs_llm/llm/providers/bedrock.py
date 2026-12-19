@@ -86,6 +86,7 @@ from ..base import (
     check_caller_payload,
     normalize_claude_stop_reason,
     normalize_llm_config,
+    reasoning_metadata,
 )
 from ..model_profile import (
     BundledResourceSource,
@@ -452,7 +453,9 @@ class BedrockConverseAdapter(LLMAdapter):
 
         Returns:
             Standard ``LLMResponse`` with content, tool_calls, usage, and
-            finish_reason. ``cost_usd`` is left ``None`` here — this adapter is
+            finish_reason. The text of ``reasoningContent`` blocks is in
+            ``metadata["thinking"]``, and ``metadata["thinking_redacted"]`` is
+            ``True`` when one was redacted. ``cost_usd`` is left ``None`` here — this adapter is
             pure/I-O-free and cannot resolve a model profile, so the provider
             stamps cost post-adapt from the resolved per-Mtok
             :class:`~..model_profile.ModelPricing` (see
@@ -460,6 +463,8 @@ class BedrockConverseAdapter(LLMAdapter):
         """
         message = response.get("output", {}).get("message", {})
         content = ""
+        thinking = ""
+        redacted = False
         raw_calls: list[tuple[str, Any, str | None]] = []
         for block in message.get("content", []):
             if "text" in block:
@@ -469,6 +474,10 @@ class BedrockConverseAdapter(LLMAdapter):
                 raw_calls.append(
                     (tool_use.get("name", ""), tool_use.get("input"), tool_use.get("toolUseId"))
                 )
+            elif "reasoningContent" in block:
+                reasoning = block["reasoningContent"]
+                thinking += reasoning.get("reasoningText", {}).get("text", "")
+                redacted = redacted or "redactedContent" in reasoning
 
         tool_calls = self.build_tool_calls(raw_calls)
 
@@ -490,6 +499,7 @@ class BedrockConverseAdapter(LLMAdapter):
         finish_reason, truncated, metadata = normalize_claude_stop_reason(
             response.get("stopReason")
         )
+        metadata.update(reasoning_metadata(thinking, redacted=redacted))
 
         return LLMResponse(
             content=content,
@@ -1206,6 +1216,9 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
             tool_accumulators: dict[int, dict[str, Any]] = {}
             stop_reason: str | None = None
             usage: dict[str, int] | None = None
+            content: list[str] = []
+            thinking: list[str] = []
+            redacted = False
 
             # Iterate through the translating wrapper so a vendor error
             # surfacing mid-stream (throttle, connection drop) is translated
@@ -1226,9 +1239,18 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
                     idx = block.get("contentBlockIndex", 0)
                     delta = block.get("delta", {})
                     if "text" in delta:
+                        content.append(delta["text"])
                         yield LLMStreamResponse(delta=delta["text"], is_final=False)
                     elif "toolUse" in delta and idx in tool_accumulators:
                         tool_accumulators[idx]["input"] += delta["toolUse"].get("input", "")
+                    elif "reasoningContent" in delta:
+                        # One of a piece of text, a redacted blob, or the
+                        # block's signature, which is for the vendor.
+                        reasoning = delta["reasoningContent"]
+                        redacted = redacted or "redactedContent" in reasoning
+                        if piece := reasoning.get("text"):
+                            thinking.append(piece)
+                            yield LLMStreamResponse(delta="", metadata=reasoning_metadata(piece))
                 elif "messageStop" in event:
                     stop_reason = event["messageStop"].get("stopReason")
                 elif "metadata" in event:
@@ -1254,23 +1276,26 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
             )
             # The events assembled into the response complete() would have
             # returned: the stop reason normalized through the same shared
-            # Claude helper as adapt_response (raw value kept in metadata), and
-            # the cost stamped from the same per-Mtok profile pricing. The
-            # content was delivered in deltas.
+            # Claude helper as adapt_response (raw value kept in metadata), the
+            # reasoning joined, and the cost stamped from the same per-Mtok
+            # profile pricing. The content was delivered in deltas, and is
+            # here for the analysis to judge.
             finish_reason, truncated, metadata = normalize_claude_stop_reason(stop_reason)
+            metadata.update(reasoning_metadata("".join(thinking), redacted=redacted))
             final_chunk = LLMStreamResponse.final_from(
-                LLMResponse(
-                    content="",
-                    model=runtime_config.model,
-                    finish_reason=finish_reason,
-                    truncated=truncated,
-                    usage=usage,
-                    tool_calls=tool_calls,
-                    metadata=metadata,
-                    cost_usd=self._cost_for(runtime_config.model, usage),
+                self._analyze_response(
+                    LLMResponse(
+                        content="".join(content),
+                        model=runtime_config.model,
+                        finish_reason=finish_reason,
+                        truncated=truncated,
+                        usage=usage,
+                        tool_calls=tool_calls,
+                        metadata=metadata,
+                        cost_usd=self._cost_for(runtime_config.model, usage),
+                    )
                 )
             )
-            self._warn_if_truncated(final_chunk)
             yield final_chunk
 
     async def embed(

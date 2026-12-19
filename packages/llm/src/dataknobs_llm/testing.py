@@ -57,7 +57,7 @@ from .llm.base import (
     ModelConstraints,
     ToolCall,
 )
-from .llm.model_profile import ModelBuild, ModelPricing
+from .llm.model_profile import ModelBuild, ModelPricing, ModelThinking
 from .extraction.schema_extractor import SimpleExtractionResult
 from .llm.providers.echo import ErrorResponse
 
@@ -986,6 +986,10 @@ class CapturingProvider(AsyncLLMProvider):
     def get_model_build(self, model: str | None = None) -> ModelBuild | None:
         """The wrapped provider's, which serves every request this does."""
         return self._delegate.get_model_build(model)
+
+    def get_thinking(self, model: str | None = None) -> ModelThinking | None:
+        """The wrapped provider's, which serves every request this does."""
+        return self._delegate.get_thinking(model)
 
     async def refresh_model_metadata(self) -> None:
         """Refresh the wrapped provider's model metadata, which the accessors read."""

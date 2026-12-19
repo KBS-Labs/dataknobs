@@ -69,6 +69,7 @@ from ..base import (
     check_caller_payload,
     normalize_claude_stop_reason,
     normalize_llm_config,
+    reasoning_metadata,
     sdk_parameters,
 )
 from ._claude_shared import (
@@ -582,9 +583,14 @@ class AnthropicAdapter(LLMAdapter):
             response: Anthropic ``Message`` object from the SDK.
 
         Returns:
-            Standard ``LLMResponse`` with content, tool_calls, and usage.
+            Standard ``LLMResponse`` with content, tool_calls, and usage. The
+            text of ``thinking`` blocks is in ``metadata["thinking"]``, and
+            ``metadata["thinking_redacted"]`` is ``True`` when a
+            ``redacted_thinking`` block was present.
         """
         content = ""
+        thinking = ""
+        redacted = False
         raw_calls: list[tuple[str, Any, str | None]] = []
 
         for block in response.content:
@@ -592,6 +598,10 @@ class AnthropicAdapter(LLMAdapter):
                 content += block.text
             elif block.type == "tool_use":
                 raw_calls.append((block.name, block.input, block.id))
+            elif block.type == "thinking":
+                thinking += block.thinking
+            elif block.type == "redacted_thinking":
+                redacted = True
 
         tool_calls = self.build_tool_calls(raw_calls)
 
@@ -604,6 +614,7 @@ class AnthropicAdapter(LLMAdapter):
             }
 
         finish_reason, truncated, metadata = normalize_claude_stop_reason(response.stop_reason)
+        metadata.update(reasoning_metadata(thinking, redacted=redacted))
 
         return LLMResponse(
             content=content,
@@ -1337,12 +1348,18 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
                             if hasattr(chunk.delta, "text"):
                                 yielded = True
                                 yield LLMStreamResponse(delta=chunk.delta.text, is_final=False)
+                            elif getattr(chunk.delta, "type", None) == "thinking_delta":
+                                yielded = True
+                                yield LLMStreamResponse(
+                                    delta="", metadata=reasoning_metadata(chunk.delta.thinking)
+                                )
 
                     # The SDK assembles the whole message; the final chunk
                     # reports what complete() would have returned for it.
                     message = await stream.get_final_message()
-                    final_chunk = LLMStreamResponse.final_from(self.adapter.adapt_response(message))
-                    self._warn_if_truncated(final_chunk)
+                    final_chunk = LLMStreamResponse.final_from(
+                        self._analyze_response(self.adapter.adapt_response(message))
+                    )
                     yielded = True
                     yield final_chunk
                 return

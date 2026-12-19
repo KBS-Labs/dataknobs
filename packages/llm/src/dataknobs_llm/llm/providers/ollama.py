@@ -113,6 +113,7 @@ from ..base import (
     ModelConstraints,
     normalize_llm_config,
     positive_whole_option,
+    reasoning_metadata,
 )
 
 from ..model_profile import (
@@ -122,7 +123,9 @@ from ..model_profile import (
     LiveApiSource,
     ModelBuild,
     ModelProfile,
+    ModelThinking,
     is_embedding_model_name,
+    is_thinking_value,
 )
 from ..profile_detection import ProfileDetectionMixin
 from dataknobs_llm.exceptions import ContextLengthExceededError, ToolsNotSupportedError
@@ -217,7 +220,8 @@ def ollama_match_key(model_lower: str, keys: Iterable[str]) -> str | None:
     return matches[0] if matches else None
 
 
-# Regex for <think>...</think> blocks emitted by reasoning models.
+# Regex for <think>...</think> blocks a server leaves in the answer, when it
+# does not know the model's template well enough to take them out itself.
 # DOTALL so '.' matches newlines inside the tag.
 _THINK_TAG_RE = re.compile(r"^<think>(.*?)</think>\s*(.*)", re.DOTALL)
 
@@ -248,6 +252,7 @@ _OLLAMA_CAPABILITY_MAP: dict[str, frozenset[ModelCapability]] = {
     "tools": frozenset({ModelCapability.FUNCTION_CALLING}),
     "vision": frozenset({ModelCapability.VISION}),
     "embedding": frozenset({ModelCapability.EMBEDDINGS}),
+    "thinking": frozenset({ModelCapability.THINKING}),
 }
 
 #: Ollama model-name substrings carrying function calling — the demoted family
@@ -335,7 +340,8 @@ def _ollama_heuristic(model: str) -> ModelProfile:
     EMBEDDINGS-only disjoint set; every other model resolves the base chat set
     plus JSON_MODE (universal ``format: json``), plus FUNCTION_CALLING / VISION /
     CODE by family --- and not EMBEDDINGS, for the reason
-    :func:`_ollama_caps_from_server` gives. Contributes only the
+    :func:`_ollama_caps_from_server` gives. Nor THINKING: a family name does
+    not say (``qwen3`` reasons and ``qwen3-coder`` does not). Contributes only the
     ``capabilities`` facet.
     """
     model_lower = model.lower()
@@ -385,7 +391,7 @@ def _ollama_live_extractor(entry: dict[str, Any]) -> ModelProfile:
     """Project one enriched `/api/tags`+`/api/show` entry into a partial profile.
 
     The ``extractor`` half of the Ollama live source. Each *entry* is a plain
-    dict ``{name, capabilities, context_length}`` assembled by
+    dict ``{name, capabilities, context_length, build, thinking}`` assembled by
     :meth:`OllamaProvider._list_ollama_models`. Sets:
 
     - ``available=True`` — the entry exists because the model is installed
@@ -397,6 +403,7 @@ def _ollama_live_extractor(entry: dict[str, Any]) -> ModelProfile:
       set per facet rather than an authoritative-empty set shadowing it away.
     - ``context_window`` — the server-reported input window, or ``None``.
     - ``build`` — the artifact ``/api/tags`` lists (:func:`_ollama_build`).
+    - ``thinking`` — how its reasoning is controlled (:func:`_ollama_thinking`).
     """
     reported = entry.get("capabilities")
     capabilities: frozenset[ModelCapability] | None = None
@@ -415,7 +422,42 @@ def _ollama_live_extractor(entry: dict[str, Any]) -> ModelProfile:
         context_window=entry.get("context_length"),
         available=True,
         build=entry.get("build"),
+        thinking=_ollama_thinking(entry.get("thinking"), capabilities),
     )
+
+
+def _ollama_thinking(
+    described: Any, capabilities: frozenset[ModelCapability] | None
+) -> ModelThinking | None:
+    """Read how a model's reasoning is controlled from its ``/api/show`` answer.
+
+    *described* is the answer's ``thinking`` entry, ``{"values": [...],
+    "default": ...}`` (Ollama 0.40.11). The server omits it for some models,
+    and an older one for all, so the capabilities answer then: without
+    ``thinking`` the model takes ``false`` and nothing else, which is how the
+    server describes such a model where it does; with it, the model reasons
+    and its controls are unknown. A malformed entry reads as an omitted one.
+
+    Args:
+        described: The ``thinking`` entry, or ``None``.
+        capabilities: The set mapped from the same answer, or ``None`` when it
+            reported none.
+
+    Returns:
+        The controls, or ``None`` when the server said nothing either way.
+    """
+    if isinstance(described, dict):
+        values = described.get("values")
+        if isinstance(values, list) and values and all(map(is_thinking_value, values)):
+            default = described.get("default")
+            return ModelThinking(
+                values=tuple(values), default=default if is_thinking_value(default) else None
+            )
+    if capabilities is None:
+        return None
+    if ModelCapability.THINKING in capabilities:
+        return ModelThinking()
+    return ModelThinking(values=(False,), default=False)
 
 
 def _ollama_build(tag: dict[str, Any]) -> ModelBuild:
@@ -506,6 +548,30 @@ def _num_ctx(options: Dict[str, Any]) -> int | None:
         ValidationError: The value is set but is not a positive whole number.
     """
     return positive_whole_option(options, "num_ctx", "tokens")
+
+
+def _think(options: Dict[str, Any]) -> bool | str | None:
+    """Read ``options["think"]``: ``True``, ``False``, or a level's name.
+
+    A quoted boolean is refused rather than read as one. Config substitution
+    yields strings, and a server takes ``"false"`` for a level it does not
+    know, which can leave the model reasoning.
+
+    Raises:
+        ValidationError: The value is set but is none of those.
+    """
+    value = options.get("think")
+    if value is None:
+        return None
+    if not is_thinking_value(value) or (
+        isinstance(value, str) and value.strip().lower() in ("true", "false")
+    ):
+        raise ValidationError(
+            f"options['think'] must be True, False or the name of a level such as "
+            f"'low'; got {type(value).__name__} {repr(value)[:20]}"
+        )
+    chosen: bool | str = value
+    return chosen
 
 
 #: Every option name Ollama 0.40.11's ``/api/chat`` accepts. Measured, not
@@ -680,6 +746,8 @@ class OllamaAdapter(LLMAdapter):
             ``prompt_eval_cached_count``, the prompt tokens served from the
             server's cache (``prompt_eval_count``, in ``usage``, includes
             them). A field the server did not send is ``None``.
+            ``metadata["thinking"]`` is the message's ``thinking``, the
+            reasoning the server took out of the answer, when there is any.
 
         Raises:
             ValidationError: If a tool call carries arguments that are not,
@@ -732,6 +800,7 @@ class OllamaAdapter(LLMAdapter):
             metadata={
                 **{key: data.get(key) for key in _OLLAMA_TIMING_KEYS},
                 "model_info": data.get("model", ""),
+                **reasoning_metadata(message.get("thinking") or ""),
             },
         )
 
@@ -996,9 +1065,10 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         self.adapter = OllamaAdapter()
         # Keys another provider reads, already logged once by this instance.
         self._tolerated_option_keys: set[str] = set()
-        # A bad ``num_ctx``, or an options key nothing reads, fails where it
-        # was written, not on the first call.
+        # A bad ``num_ctx`` or ``think``, or an options key nothing reads, fails
+        # where it was written, not on the first call.
         _num_ctx(llm_config.options)
+        _think(llm_config.options)
         self._check_options(llm_config.options)
 
         # Check for Docker environment and adjust URL accordingly
@@ -1047,10 +1117,11 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
     def _analyze_response(self, response: LLMResponse) -> LLMResponse:
         """Parse ``<think>`` tags and run base-class thinking-only detection.
 
-        Reasoning models (DeepSeek-R1, Qwen3) wrap their chain-of-thought in
-        ``<think>...</think>`` tags.  This method extracts the thinking text
-        into ``metadata["thinking"]`` and leaves only the visible answer in
-        ``content``.  After extraction, the base-class heuristic
+        Ollama returns a model's reasoning in the message's ``thinking``, which
+        the adapter has already read. A model whose template it does not know
+        leaves the reasoning in the answer, in ``<think>...</think>`` tags.
+        This method takes the tags out of ``content``, and keeps their text in
+        ``metadata["thinking"]`` unless the server sent the field.  After extraction, the base-class heuristic
         (empty content + high token usage) fires if the model produced *only*
         thinking and no visible answer.
         """
@@ -1060,7 +1131,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 thinking_text = match.group(1).strip()
                 visible_text = match.group(2).strip()
                 if thinking_text:
-                    response.metadata["thinking"] = thinking_text
+                    response.metadata.setdefault("thinking", thinking_text)
                 # replace() copies every field (including ``truncated`` and any
                 # field added to LLMResponse later), so extracting the visible
                 # answer can never silently drop one — only ``content`` changes,
@@ -1147,9 +1218,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         :class:`~..model_profile.LiveApiSource`. Queries ``GET /api/tags`` for
         the installed set, then ``POST /api/show`` per model to read the
         server's authoritative ``capabilities`` array and
-        ``model_info.<arch>.context_length``. Returns one plain dict
-        ``{name, capabilities, context_length, build}`` per installed model (the
-        extractor's input); ``build`` is read from the ``/api/tags`` entry
+        ``model_info.<arch>.context_length``, and its ``thinking`` entry.
+        Returns one plain dict ``{name, capabilities, context_length, build,
+        thinking}`` per installed model (the extractor's input); ``build`` is read from the ``/api/tags`` entry
         itself (:func:`_ollama_build`), so it costs no request.
 
         The source drives this out-of-band (TTL-gated, per-loop-locked,
@@ -1181,6 +1252,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 "capabilities": None,
                 "context_length": None,
                 "build": _ollama_build(listed[name]),
+                "thinking": None,
             }
             async with sem:
                 try:
@@ -1193,6 +1265,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                             entry["context_length"] = _extract_context_length(
                                 show.get("model_info")
                             )
+                            entry["thinking"] = show.get("thinking")
                 except Exception as exc:  # per-model best-effort — keep availability
                     logger.debug("Ollama /api/show failed for %s: %s", name, exc)
             return entry
@@ -1350,14 +1423,47 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                     len(tools),
                 )
 
-        # Forward 'think' parameter for reasoning models (e.g. qwen3, deepseek-r1).
-        # When True, the model emits <think>...</think> blocks before the answer.
-        think = config.options.get("think")
+        think = _think(config.options)
         if think is not None:
-            payload["think"] = bool(think)
+            self._check_think(config, think)
+            payload["think"] = think
 
         payload.update(self._check_wire_kwargs(config, extra))
         return payload
+
+    def _check_think(self, config: LLMConfig, think: bool | str) -> None:
+        """Refuse a ``think`` value the model is known not to take.
+
+        Known is what the server reported for this exact model, or what an
+        override pins (:meth:`~..base.LLMProvider.get_thinking`). Otherwise
+        the value is sent, and the server decides.
+
+        - ``False`` is never refused: the server accepts it for every model,
+          though one that cannot stop reasoning reasons at its lowest level.
+        - ``True`` is refused for a model that does not reason. The server
+          takes it for one that reasons by level, though it lists only levels.
+        - A level is refused unless the model has it. The server would not
+          refuse it for a model that reasons: it runs the default level
+          without saying so.
+
+        Raises:
+            ValidationError: As above, naming the model, the value and what
+                the model takes.
+        """
+        controls = self.get_thinking(config.model)
+        if think is False or controls is None or controls.values is None:
+            return
+        if not any(value is not False for value in controls.values):
+            raise ValidationError(
+                f"options['think'] is {think!r}, and {config.model} does not think: "
+                f"leave it unset, or set it to False"
+            )
+        if think is not True and think not in controls.values:
+            takes = ", ".join(map(repr, controls.values))
+            raise ValidationError(
+                f"options['think'] is {think!r}, which {config.model} does not take: "
+                f"it takes {takes}"
+            )
 
     #: The generation settings its requests carry: what ``OllamaAdapter.adapt_config`` puts in the request's ``options``.
     sent_config_fields = frozenset(
@@ -1695,12 +1801,12 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         ) as opened:
             data = await opened.response.json()
 
-        return self._analyze_response(self._parse_reply(data, runtime_config, opened))
+        return self._parse_reply(data, runtime_config, opened)
 
     def _parse_reply(
         self, data: Dict[str, Any], runtime_config: LLMConfig, opened: _OpenedChat
     ) -> LLMResponse:
-        """A reply's last line as the response, for ``complete`` and a stream's end alike.
+        """A whole reply as the analyzed response, for ``complete`` and a stream alike.
 
         The model is the one this call asked for, which ``initialize`` bound
         to an installed tag; a prompt the server cut is recorded as
@@ -1710,7 +1816,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         parsed.model = runtime_config.model
         if opened.prompt_truncated is not None:
             parsed.metadata["prompt_truncated"] = opened.prompt_truncated
-        return parsed
+        return self._analyze_response(parsed)
 
     async def stream_complete(
         self,
@@ -1755,21 +1861,34 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         async with self._open_chat(
             runtime_config, messages, tools, stream=True, extra=wire_extra
         ) as opened:
+            # Each line holds the part of the message it adds: some reasoning,
+            # some answer, or the tool calls, which come before the last line.
+            # The last line has the counts, so the whole message is assembled
+            # and parsed with it, as the buffered reply is.
+            content: list[str] = []
+            thinking: list[str] = []
+            tool_calls: list[Dict[str, Any]] = []
             async for line in opened.response.content:
                 if not line:
                     continue
                 data = json.loads(line.decode("utf-8"))
                 msg = data.get("message", {})
+                delta = msg.get("content") or ""
+                piece = msg.get("thinking") or ""
+                content.append(delta)
+                thinking.append(piece)
+                tool_calls += msg.get("tool_calls") or []
                 if data.get("done", False):
-                    parsed = self._parse_reply(data, runtime_config, opened)
-                    final_chunk = LLMStreamResponse.final_from(parsed, delta=parsed.content)
-                    self._warn_if_truncated(final_chunk)
-                    yield final_chunk
+                    whole = {
+                        **msg,
+                        "content": "".join(content),
+                        "thinking": "".join(thinking),
+                        "tool_calls": tool_calls,
+                    }
+                    parsed = self._parse_reply({**data, "message": whole}, runtime_config, opened)
+                    yield LLMStreamResponse.final_from(parsed, delta=delta)
                 else:
-                    yield LLMStreamResponse(
-                        delta=msg.get("content", ""),
-                        is_final=False,
-                    )
+                    yield LLMStreamResponse(delta=delta, metadata=reasoning_metadata(piece))
 
     def embedding_variant(self) -> str | None:
         """``"api-embed"``, joined by the base variant (``"+truncate"`` under the opt-in).

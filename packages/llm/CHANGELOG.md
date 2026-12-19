@@ -47,6 +47,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `await provider.refresh_model_metadata()` followed by
   `provider.get_model_build()`.
 
+- **A reply's reasoning is kept, in `metadata["thinking"]`.** Ollama,
+  Anthropic, Bedrock and OpenAI-compatible servers return it apart from the
+  answer, and every provider dropped it, so a model that reasons by default
+  (Ollama's `qwen3`) spent its tokens on text no caller could read. A stream
+  carries it in pieces, in `chunk.metadata["thinking"]` with an empty `delta`,
+  and its final chunk has the whole. `metadata["thinking_redacted"]` is `True`
+  when Anthropic or Bedrock sent some of it encrypted. `EchoProvider` streams a
+  scripted `metadata["thinking"]` the same way. A provider writes the keys with
+  `reasoning_metadata()` (`dataknobs_llm.llm.base`).
+
+- **`get_thinking(model=None)`: how a model's reasoning is controlled.** A
+  `ModelThinking` (`values`, what the control takes; `default`, what the model
+  does when nothing is sent), read from the new `thinking` facet of
+  `ModelProfile`. Ollama reports it from `/api/show`; the other providers answer
+  `None` unless `model_profile_overrides` pins it. Resolved by exact model id
+  only, and forwarded by every wrapper. Exported from `dataknobs_llm` and
+  `dataknobs_llm.llm`.
+
+- **`ModelCapability.THINKING`**, for a model whose Ollama server reports it.
+  The hosted providers do not declare it yet.
+
 - **`LLMProvider.option_keys` and `option_key_readers()`: which provider
   reads which `options` key.** Each provider declares the `LLMConfig.options`
   keys it reads; `option_key_readers()` (`dataknobs_llm.llm.providers`) maps
@@ -192,12 +213,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A streamed Ollama reply reports its tool calls.** The server sends them on a
+  line of their own before the last one, and only the last was read, so
+  `stream_complete(tools=[...])` returned no `tool_calls` and a finish reason of
+  `"stop"` where `complete` returned the call.
+
+- **Ollama's `options["think"]` is sent as given, or refused by name.** It was
+  coerced to a boolean, so `"low"` was sent as `true`, and so was `"false"`. Now a
+  level is sent as that level. A value that is neither a boolean nor a level's
+  name, a quoted boolean included, raises `ValidationError` when the provider is
+  built, and one the model is known not to take raises it before the request,
+  naming what the model takes. `False` is never refused, and nothing is refused
+  for a model the server has not described.
+
+- **A stream's final chunk carries `thinking_only`**, as the buffered response
+  does, when the model spent its tokens reasoning and answered nothing. OpenAI,
+  Anthropic, Bedrock and Ollama streams never set it. `_analyze_response` now
+  runs on their whole streamed answer, so a subclass that overrides it is called
+  for a stream too.
+
 - **A wrapping provider answers what the provider it wraps answers.**
   `CachingEmbedProvider` and `CapturingProvider` forwarded `get_capabilities`
   but answered `get_constraints` and `get_pricing` from the base class (no
   ceiling, no window, no rejected params, no pricing), so a caller holding the
   wrapper read none of what the wrapped provider knew, and `estimate_cost`
-  returned `None`. The synchronous adapter had neither method. All four profile
+  returned `None`. The synchronous adapter had neither method. All five profile
   accessors and `refresh_model_metadata()` now forward on all three;
   `profile_detection.PROFILE_ACCESSORS` lists them.
 
