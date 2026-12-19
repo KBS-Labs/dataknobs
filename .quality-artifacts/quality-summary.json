@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-19T22:26:25Z",
+  "timestamp": "2026-12-19T23:16:45Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
@@ -8,15 +8,15 @@
     "bots",
     "llm"
   ],
-  "coverage_percent": 93.0,
+  "coverage_percent": 93.2,
   "package_hashes": {
-    "bots": "ce46d2d32b54b09c4534a828b6a9910ab6b15e31c7d822f6c31b9587b9f7d76d",
+    "bots": "0783ab517f0f180d437415ecb9fc0e363ec0ee23cd87d3f09583528802eec167",
     "common": "cc5b6690b6dae0ba5d288ccb72b982486135136b65b2af459061f3cd1caeda9d",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
     "data": "50f1028c0b0ae53b0d20caf290289eb42457a511fc9749193c63c1900412c2c7",
     "fsm": "b24633a649f00b23eaf6ab126cf48801288a27d34f25b4e10a19c989c5ca94f3",
     "legacy": "62c8bb7efa5e96033069ccb6f7e6a9d76c48a96d617983f2c15282d1ad89d32b",
-    "llm": "dde44a734de571a4b35fabe8ca7b0d5f72c9ab3f6f1a81f02bf99735a0fe7016",
+    "llm": "fa91ad5e31c77687770d29e9b46efde27cb878cdbc2d17954abddc4ee16482b3",
     "structures": "545ea57390dc2b94d696140966730e6841716893d67c1a3b87622b0709ed26ee",
     "utils": "717e2421eec51c7db8dcd2d0bf9d1c0848fa099dd10f45a6753c6baf349997b8",
     "xization": "cc1b1380f17894997a87f0c6525a0163ca13235d4de8f621a47208be19be1099",
@@ -26,10 +26,10 @@
     "toolchain": "0619489adaa7b3c8859233a174665c8f8c78b6000b3b78f36248932eb3f9a52a",
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
-    "workspace_tests": "fc0f8fedd998eb1d09e72b8de0ce5af59fc4b84edfbe34142a0a98597c40d812",
-    "docs": "2e5855276d12e01af9e702bd5d26a3ddb93a3400bae8f1e5c9a953bbce3062b2"
+    "workspace_tests": "f986358324d872b37c335567d03a4796406ced773a496b48ff8749f54ab9f6fd",
+    "docs": "e6644e143ef8db505927b8332a696af2a9a9cd197d4b0fb97948b3d0bf69fcda"
   },
-  "total_seconds": 73,
+  "total_seconds": 71,
   "checks": {
     "workflow_lint": {
       "status": "pass",
@@ -47,7 +47,7 @@
       "status": "pass",
       "exit_code": 0,
       "tool": "quality-contract.py",
-      "duration_seconds": 5
+      "duration_seconds": 1
     },
     "validation": {
       "status": "pass",
@@ -67,11 +67,11 @@
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 37,
+      "duration_seconds": 39,
       "workspace_guards_seconds": 31,
       "suite_seconds": {
-        "bots": 29,
-        "llm": 37
+        "bots": 24,
+        "llm": 39
       }
     },
     "integration_tests": {
@@ -89,7 +89,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "mkdocs",
-      "duration_seconds": 35
+      "duration_seconds": 34
     },
     "documentation_versions": {
       "status": "pass",
