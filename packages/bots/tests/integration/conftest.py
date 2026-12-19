@@ -132,7 +132,8 @@ def ollama_config(ensure_ollama_ready, ollama_connection_params) -> dict:
         "model": OLLAMA_TEST_MODEL,
         "temperature": 0.7,
         "max_tokens": 500,
-        **ollama_connection_params,
+        # The server the readiness check probed, which need not be the default.
+        "api_base": f"http://{ollama_connection_params['host']}:{ollama_connection_params['port']}",
     }
 
 
