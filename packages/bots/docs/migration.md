@@ -37,7 +37,7 @@ Look for environment-specific values in your bot configs:
 llm:
   provider: ollama
   model: qwen3:8b
-  base_url: http://localhost:11434  # Environment-specific!
+  api_base: http://localhost:11434  # Environment-specific!
 
 conversation_storage:
   backend: sqlite
@@ -81,7 +81,7 @@ resources:
     default:
       provider: ollama
       model: qwen3:8b
-      base_url: http://localhost:11434
+      api_base: http://localhost:11434
 
   databases:
     conversations:
@@ -105,7 +105,7 @@ resources:
     default:
       provider: ollama
       model: nomic-embed-text
-      base_url: http://localhost:11434
+      api_base: http://localhost:11434
 ```
 
 **Production environment (`config/environments/production.yaml`):**

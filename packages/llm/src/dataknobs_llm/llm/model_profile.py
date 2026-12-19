@@ -922,7 +922,7 @@ class LiveApiSource:
         """
         if not self._enabled or not self.is_stale():
             return
-        await self._locked_refresh(force=False)
+        await self._locked_refresh(self.is_stale)
 
     async def force_refresh(self) -> None:
         """Poll now, bypassing the TTL gate (honors the disabled switch).
@@ -932,12 +932,24 @@ class LiveApiSource:
         """
         if not self._enabled:
             return
-        await self._locked_refresh(force=True)
+        await self._locked_refresh(lambda: True)
 
-    async def _locked_refresh(self, *, force: bool) -> None:
+    async def refresh_while(self, needed: Callable[[], bool]) -> None:
+        """Poll now if *needed* still says so once any poll under way has finished.
+
+        For a caller that can tell from its own state whether a poll is worth
+        making: several waiting on one poll are then answered by it, rather than
+        each making another. Ignores the TTL, honors the disabled switch, and
+        never raises for a failed poll.
+        """
+        if not self._enabled or not needed():
+            return
+        await self._locked_refresh(needed)
+
+    async def _locked_refresh(self, needed: Callable[[], bool]) -> None:
         """Serialize the poll per loop; re-arm the timer before the call.
 
-        The double-check after acquiring the lock returns the losers of a
+        Asking *needed* again after acquiring the lock returns the losers of a
         cold-cache race early (one shared poll). The timer is re-armed *before*
         the API call — success or failure — so an outage is bounded to one
         attempt per TTL and never busy-retries; on any error the cache is left
@@ -945,7 +957,7 @@ class LiveApiSource:
         value.
         """
         async with self._lock():
-            if not force and not self.is_stale():
+            if not needed():
                 return
             self._last_fetch[asyncio.get_running_loop()] = time.monotonic()
             try:

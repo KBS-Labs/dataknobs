@@ -406,7 +406,13 @@ def create_llm_provider(
 #:
 #: Dead on the nested branch, where the same values are read from inside the
 #: section instead.
-FLAT_EMBEDDING_PASSTHROUGHS = ("api_base", "api_key", "dimensions", "embedding_overflow")
+FLAT_EMBEDDING_PASSTHROUGHS = (
+    "api_base",
+    "api_key",
+    "dimensions",
+    "embedding_overflow",
+    "allowed_destinations",
+)
 
 
 def reads_nested_embedding(section: Any) -> TypeGuard[dict[str, Any]]:
@@ -466,9 +472,9 @@ async def create_embedding_provider(
       forwarded to the provider.
     - **Legacy prefix dict:** ``{"embedding_provider": "ollama",
       "embedding_model": "..."}`` -- ``embedding_`` prefixed keys at the
-      top level.  ``api_base``, ``api_key``, ``dimensions`` and
-      ``embedding_overflow`` are also forwarded when present at the top
-      level (:data:`FLAT_EMBEDDING_PASSTHROUGHS`).
+      top level.  ``api_base``, ``api_key``, ``dimensions``,
+      ``embedding_overflow`` and ``allowed_destinations`` are also forwarded
+      when present at the top level (:data:`FLAT_EMBEDDING_PASSTHROUGHS`).
 
     When neither dict format is present, *default_provider* / *default_model*
     are used (``ollama`` / ``nomic-embed-text``).

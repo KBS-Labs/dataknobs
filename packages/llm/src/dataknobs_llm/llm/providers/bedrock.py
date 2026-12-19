@@ -847,6 +847,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # Reads the service model from disk; cached for every later call.
         await asyncio.to_thread(_converse_placeable)
         self._server_info = await self._read_server_info()
+        await self._check_start()
         self._is_initialized = True
 
     async def _read_server_info(self) -> ServerInfo | None:
@@ -957,6 +958,9 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
     #: The generation settings its requests carry: what the Converse ``inferenceConfig`` carries.
     sent_config_fields = frozenset({"temperature", "max_tokens", "top_p", "stop_sequences"})
+
+    #: Every request is held to ``LLMConfig.allowed_destinations``.
+    enforces_allowed_destinations = True
 
     option_keys = _AWS_SESSION_OPTION_KEYS | frozenset(
         {
@@ -1248,6 +1252,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
         runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
         request = self._build_converse_request(messages, runtime_config, tools, extra=wire_extra)
+        await self._check_route(runtime_config.model)
 
         start = time.perf_counter()
         async with self._session.client(
@@ -1299,6 +1304,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
         runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
         request = self._build_converse_request(messages, runtime_config, tools, extra=wire_extra)
+        await self._check_route(runtime_config.model)
 
         logger.debug("Bedrock converse_stream start (model=%s)", runtime_config.model)
         stream_start = time.perf_counter()
@@ -1450,6 +1456,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # Titan V2 takes a width; V1 and Cohere do not. Forward only what the
         # model can be asked for -- the rest is caught on the way back out.
         forwardable = self._forwardable_embedding_dimensions(kwargs)
+        await self._check_route(model)
         start = time.perf_counter()
         async with self._session.client(
             "bedrock-runtime",

@@ -21,6 +21,7 @@ LLMError = DataknobsError
 
 __all__ = [
     "ContextLengthExceededError",
+    "DestinationNotAllowedError",
     "LLMError",
     "RateLimitError",
     "ResponseQueueExhaustedError",
@@ -64,6 +65,33 @@ class ContextLengthExceededError(ValidationError):
         super().__init__(message, context=context, details=details)
         self.prompt_tokens = prompt_tokens
         self.context_window = context_window
+
+
+class DestinationNotAllowedError(OperationError):
+    """A request would leave the hosts ``LLMConfig.allowed_destinations`` names.
+
+    Raised before anything is sent, with one exception, which :attr:`sent`
+    marks: a server whose reply says it passed the request on to a host outside
+    the list.
+
+    Not a ``ValidationError``: what is refused is where this deployment sends
+    text, not what its caller asked. The message names hosts, so it is for an
+    operator.
+
+    Attributes:
+        model: The model the request was for.
+        destination: The host that is not allowed; ``None`` when where the
+            request goes is not known, which is refused too.
+        sent: Whether the text had already left.
+    """
+
+    def __init__(
+        self, message: str, *, model: str, destination: str | None = None, sent: bool = False
+    ) -> None:
+        super().__init__(message)
+        self.model = model
+        self.destination = destination
+        self.sent = sent
 
 
 class VersioningError(OperationError):

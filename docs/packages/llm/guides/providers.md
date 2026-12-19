@@ -246,7 +246,8 @@ provider = await create_embedding_provider({
 })
 ```
 
-Only `api_base`, `api_key`, `dimensions` and `embedding_overflow` are forwarded from the top level.
+Only `api_base`, `api_key`, `dimensions`, `embedding_overflow` and `allowed_destinations` are forwarded
+from the top level.
 Other top-level keys (e.g., `backend`, `type`) are ignored.
 
 When the nested format is present, it takes precedence over legacy keys.
@@ -1212,6 +1213,91 @@ that forwards a request without saying so.
 A custom provider implements `_detect_server_info()`, and `_detect_route(config)`
 if its server passes requests on. The base `_detect_route` answers the server's
 host, and a provider that implements neither answers `None` to both.
+
+#### Keeping text within a boundary (`allowed_destinations`)
+
+`allowed_destinations` names the only hosts a provider may send text to. Every
+host on a request's route (`get_route()`) must be covered, or the request is
+refused with `DestinationNotAllowedError` before anything is sent:
+
+```python
+from dataknobs_llm import DestinationNotAllowedError, create_llm_provider
+
+llm = create_llm_provider({
+    "provider": "ollama",
+    "model": "qwen3:8b",
+    "allowed_destinations": ["local"],
+})
+
+try:
+    reply = await llm.complete("Summarize this record.")
+except DestinationNotAllowedError as exc:
+    exc.model, exc.destination, exc.sent    # destination is None if it is not known
+```
+
+| Entry | Covers |
+|-------|--------|
+| `"local"` | this machine: an answer made in process, `localhost`, `127.0.0.0/8`, `::1` |
+| `"ollama.internal.example.com"`, `"10.2.3.4"` | that host or address |
+| `"*.internal.example.com"` | any host under it, but not `internal.example.com` itself |
+| `"bedrock-runtime.*.amazonaws.com"` | a `*` further in stands for one label |
+| `"10.0.0.0/8"` | a host written as an address in the range |
+
+An Ollama server in a private network, and one Bedrock region:
+
+```python
+{"provider": "ollama", "model": "qwen3:8b",
+ "api_base": "http://10.2.3.4:11434",
+ "allowed_destinations": ["10.0.0.0/8"]}
+
+{"provider": "bedrock", "model": "amazon.nova-lite-v1:0",
+ "options": {"region_name": "us-east-1"},
+ "allowed_destinations": ["bedrock-runtime.us-east-1.amazonaws.com"]}
+```
+
+- **Unset is no limit.** An empty list, a bare string, a URL, a host with a port
+  and `"*"` are refused when the config is built. A misspelt *key* is not: like
+  any unknown key in an `LLMConfig` mapping it is ignored, so check
+  `provider.config.allowed_destinations`.
+- **A name is compared as written and never looked up.** `"10.0.0.0/8"` does not
+  cover a host name that resolves into it, and `"local"` does not cover
+  `host.docker.internal`.
+- **A route that is not known is refused.** For Ollama that is a model the server
+  does not list, or a listing that could not be read. The provider reads the
+  listing again first, at most every 30 seconds while it can be read, so a model
+  just pulled may be refused for that long; `refresh_model_metadata()` reads it
+  now. With `options["model_metadata_live"]` set to `False`, every Ollama request
+  is refused.
+- **A Bedrock model that another region may serve** needs an entry covering every
+  region, `"bedrock-runtime.*.amazonaws.com"` or `"*.amazonaws.com"`.
+- **`initialize()` refuses a server that is not allowed,** so a hosted provider
+  outside the limit does not start.
+- **Redirects are not followed** while a limit is set, since the client would send
+  the text again to a host nothing checked. Ollama and HuggingFace raise
+  `DestinationNotAllowedError`; OpenAI and Anthropic report the redirect as an
+  `OperationError`.
+- **No call can widen it.** `allowed_destinations` is refused in `config_overrides`
+  and as a keyword, and a preset that carries it changes nothing.
+- **The limit is one provider's.** Give each its own: the chat model, the embedder,
+  an extractor, a workflow step.
+
+A reply is checked too: if an Ollama server says it passed the request to a host
+outside the list, the provider logs an `ERROR` and raises with `exc.sent` set to
+`True` instead of returning the reply. The text has left by then.
+
+`DestinationNotAllowedError` is an `OperationError`, not a `ValidationError`: its
+message names hosts, so it is for the operator rather than the end user.
+
+**This is a check on what the provider knows, not a firewall.** It does not see a
+network proxy, a gateway that forwards a request without saying so, or what a
+vendor does with the text once it arrives, such as a Bedrock guardrail with its
+own cross-region profile. Where the limit must hold regardless, enforce it on the
+network as well.
+
+A custom provider is refused at construction when a limit is set, unless it
+declares that it checks. To support one, set `enforces_allowed_destinations = True`,
+`await self._check_start()` in `initialize()`, and `await self._check_route(model)`
+just before each request it sends.
 
 #### A model's reasoning
 

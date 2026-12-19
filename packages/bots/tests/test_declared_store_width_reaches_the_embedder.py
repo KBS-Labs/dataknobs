@@ -223,6 +223,26 @@ async def test_an_overflow_policy_reaches_the_provider_through_the_flat_form() -
     assert provider.config.embedding_overflow == "truncate"
 
 
+@pytest.mark.asyncio
+async def test_a_limit_on_destinations_reaches_each_subsystem_s_embedder() -> None:
+    """Dropped on the way, it would be no limit, and nothing would say so."""
+    flat = {
+        "embedding_provider": "echo",
+        "embedding_model": "test",
+        "allowed_destinations": ["local"],
+    }
+    kb = await RAGKnowledgeBase.from_config(
+        {"vector_store": {"backend": "memory", "dimensions": WIDTH}, **flat}
+    )
+    memory = await VectorMemory.from_config({"backend": "memory", "dimension": WIDTH, **flat})
+    try:
+        assert kb.embedding_provider.config.allowed_destinations == ["local"]
+        assert memory.embedding_provider.config.allowed_destinations == ["local"]
+    finally:
+        await kb.close()
+        await memory.close()
+
+
 def test_the_helper_types_the_policy_as_the_provider_does() -> None:
     """``str`` would let a checker pass a policy the provider refuses at runtime."""
     import typing

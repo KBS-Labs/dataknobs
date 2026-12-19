@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A knowledge base's and a vector memory's flat embedding keys take
+  `allowed_destinations`**, the hosts the embedder may send text to, as
+  `build_embedding_config()` does. Every other section of a bot's config that
+  configures a provider hands its mapping to the provider whole, so it carries
+  the key already.
+
 - **`BotTestHarness.create(main_llm_config=...)`**: config fields for the
   harness's main `EchoProvider`, laid over its defaults. The harness replaces
   the provider `bot_config`'s `llm` section built, so settings there never
@@ -376,6 +382,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old default was the thing nobody had asked for.
 
 ### Documentation
+
+- **The guides and the example environment set a provider's address with
+  `api_base`.** They said `base_url`, which an `llm` section ignores, so a bot
+  configured from them called the provider's default address.
 
 - **The embedding-model table said `nomic-embed-text` was 384-wide.** It is
   768, as `dataknobs-llm`'s own provider guide states and as two other

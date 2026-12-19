@@ -139,6 +139,7 @@ class VectorMemory(StructuredConfigConsumer[VectorMemoryConfig], Memory):
                 api_base=self.config.api_base,
                 api_key=self.config.api_key,
                 embedding_overflow=self.config.embedding_overflow,
+                allowed_destinations=self.config.allowed_destinations,
             )
         )
         self._owns_embedding_provider = True

@@ -156,7 +156,8 @@ discards the dry-run objects — the sections stay raw mappings. It covers:
   embedding `provider`, or a bad nested field is caught from the same
   `cfg.validate()`). Only the nested `embedding` dict is validated; the legacy
   flat keys (`embedding_provider` / `embedding_model` / `dimensions` /
-  `api_base` / `api_key`) are left unvalidated.
+  `api_base` / `api_key` / `embedding_overflow` / `allowed_destinations`)
+  are left unvalidated.
 - **`reasoning`** — an unknown `strategy` raises `ConfigurationError`; a field
   error in the resolved strategy config raises. Because the `grounded` and
   `hybrid` strategy configs carry nested sub-config trees (`intent`,
@@ -359,7 +360,7 @@ Without environment-aware configuration, bot configs contain environment-specifi
 llm:
   provider: ollama
   model: qwen3:8b
-  base_url: http://localhost:11434  # Local only!
+  api_base: http://localhost:11434  # Local only!
 
 conversation_storage:
   backend: sqlite
@@ -401,7 +402,7 @@ resources:
     default:
       provider: ollama
       model: qwen3:8b
-      base_url: http://localhost:11434
+      api_base: http://localhost:11434
 
   databases:
     conversations:
@@ -590,7 +591,8 @@ llm:
   temperature: float    # Optional: Randomness (0.0-1.0); unset, none is sent
   max_tokens: int       # Optional: Max response tokens; unset, none is sent
   api_key: string       # Optional: API key (use env var reference)
-  base_url: string      # Optional: Custom API endpoint
+  api_base: string      # Optional: Custom API endpoint
+  allowed_destinations: list  # Optional: the only hosts text may be sent to
 ```
 
 A bot sends the `temperature` and `max_tokens` its configuration sets and no
@@ -623,6 +625,35 @@ await bot.chat("Summarize this.", context, llm_config_overrides={"max_tokens": 2
 await bot.chat("Summarize this.", context, seed=7)
 ```
 
+### Limiting where text is sent
+
+`allowed_destinations` names the only hosts a provider may send text to. A
+request that would reach any other is refused with `DestinationNotAllowedError`
+before it is sent:
+
+```yaml
+llm:
+  provider: ollama
+  model: qwen3:8b
+  allowed_destinations: [local]          # this machine
+
+knowledge_base:
+  embedding:
+    provider: ollama
+    model: nomic-embed-text
+    allowed_destinations: [local]
+```
+
+**The limit belongs to one provider, not to the bot.** Set it in every section
+that configures one, such as `llm`, each `embedding` section, a `summary`
+memory's own `llm`, and a strategy's `extraction_config` or `summary_llm`. A
+section without it has no limit.
+It covers what is sent to models, not what a tool, a vector store or
+conversation storage sends.
+
+See [Keeping text within a boundary](https://kbs-labs.github.io/dataknobs/packages/llm/guides/providers/#keeping-text-within-a-boundary-allowed_destinations)
+for the entry forms, and for what the check cannot see.
+
 ### Provider-Specific Configurations
 
 #### Ollama (Local)
@@ -631,7 +662,7 @@ await bot.chat("Summarize this.", context, seed=7)
 llm:
   provider: ollama
   model: qwen3:8b
-  base_url: http://localhost:11434  # Optional, default
+  api_base: http://localhost:11434  # Optional, default
   temperature: 0.7
   max_tokens: 1000
 ```
@@ -1600,8 +1631,9 @@ knowledge_base:
 `embedding_base_url` is accepted as a legacy alias for a top-level
 `api_base`, and a top-level `api_base` wins when both are present.
 Prefer the nested form regardless: when an `embedding` section is
-configured, the embedder reads its endpoint, key and dimensions from
-inside it and the top-level passthroughs are not consulted at all.
+configured, the embedder reads its endpoint, key, dimensions and
+`allowed_destinations` from inside it and the top-level passthroughs are not
+consulted at all.
 
 ### Context Injection Control
 

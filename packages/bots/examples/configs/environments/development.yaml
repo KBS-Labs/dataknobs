@@ -22,14 +22,14 @@ resources:
     default:
       provider: ollama
       model: qwen3:8b
-      base_url: http://localhost:11434
+      api_base: http://localhost:11434
       temperature: 0.7
       max_tokens: 2000
 
     fast:
       provider: ollama
       model: gemma3:1b
-      base_url: http://localhost:11434
+      api_base: http://localhost:11434
       temperature: 0.5
       max_tokens: 1000
 
@@ -65,4 +65,4 @@ resources:
     default:
       provider: ollama
       model: nomic-embed-text
-      base_url: http://localhost:11434
+      api_base: http://localhost:11434

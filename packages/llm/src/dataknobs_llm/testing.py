@@ -789,6 +789,9 @@ class CapturingProvider(AsyncLLMProvider):
         ```
     """
 
+    #: The wrapped provider's own check, since it sends every request this serves.
+    enforces_allowed_destinations = True
+
     def __init__(self, delegate: AsyncLLMProvider, role: str = "main") -> None:
         # Initialize with the delegate's config (satisfies LLMProvider.__init__)
         super().__init__(delegate.config)

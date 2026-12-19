@@ -523,6 +523,9 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
     # ``response_schema_strict`` is off.
     _response_schema_supported = True
 
+    #: Every request is held to ``LLMConfig.allowed_destinations``.
+    enforces_allowed_destinations = True
+
     def __init__(
         self,
         config: Union[LLMConfig, "Config", Dict[str, Any]],
@@ -549,8 +552,17 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 raise ValueError("OpenAI API key not provided")
 
             self._client = openai.AsyncOpenAI(
-                api_key=api_key, base_url=self.config.api_base, timeout=self.config.timeout
+                api_key=api_key,
+                base_url=self.config.api_base,
+                timeout=self.config.timeout,
+                # A redirect sends the text again, to a host the check never saw.
+                http_client=(
+                    None
+                    if self.config.allowed_destinations is None
+                    else openai.DefaultAsyncHttpxClient(follow_redirects=False)
+                ),
             )
+            await self._check_start()
             self._is_initialized = True
         except ImportError as e:
             raise ImportError(
@@ -735,6 +747,7 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
             params["tools"] = self.adapter.adapt_tools(tools)
 
         # Make API call
+        await self._check_route(runtime_config.model)
         response = await self._call_api(
             lambda: self._client.chat.completions.create(messages=adapted_messages, **params)
         )
@@ -789,6 +802,7 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
             params["tools"] = self.adapter.adapt_tools(tools)
 
         # Stream API call
+        await self._check_route(runtime_config.model)
         stream = await self._call_api(
             lambda: self._client.chat.completions.create(messages=adapted_messages, **params)
         )
@@ -919,6 +933,7 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if forwardable is not None:
             params["dimensions"] = forwardable
 
+        await self._check_route(model)
         response = await self._call_api(lambda: self._client.embeddings.create(**params))
 
         embeddings = [e.embedding for e in response.data]

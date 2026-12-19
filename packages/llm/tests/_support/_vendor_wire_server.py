@@ -61,6 +61,11 @@ class VendorWireServer:
     #: How ``GET /api/tags`` fails: ``"refused"`` (a 500), ``"timeout"`` (an
     #: answer after a second) or ``"malformed"`` (not the object it should be).
     ollama_tags_failure: str | None = None
+    #: How many times ``GET /api/tags`` was asked for.
+    ollama_tags_asked: int = 0
+    #: Where to redirect every request that carries a prompt, with a 307: the
+    #: kind a client follows by sending the body again.
+    redirect_to: str | None = None
     #: What Ollama's ``POST /api/show`` answers for a model, by name. A model
     #: not named here gets a plain completion model's answer.
     ollama_show: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -90,6 +95,12 @@ class VendorWireServer:
     @property
     def base_url(self) -> str:
         return str(self.server.make_url("")).rstrip("/")
+
+    @property
+    def prompts_sent_to(self) -> list[str]:
+        """The path of each request that carried a caller's text, in order."""
+        metadata = ("/api/show", "/api/version", "/models")
+        return [r.path for r in self.requests if not r.path.endswith(metadata)]
 
     @property
     def last(self) -> RecordedRequest:
@@ -358,6 +369,7 @@ async def start_vendor_wire_server() -> VendorWireServer:
     async def handle(request: web.Request) -> web.StreamResponse:
         path = request.path
         if path == "/api/tags":
+            holder[0].ollama_tags_asked += 1
             failure = holder[0].ollama_tags_failure
             if failure == "refused":
                 return web.json_response({"error": "unavailable"}, status=500)
@@ -370,10 +382,12 @@ async def start_vendor_wire_server() -> VendorWireServer:
             return web.json_response({"version": holder[0].ollama_version})
         body = await request.json() if request.can_read_body else {}
         holder[0].requests.append(RecordedRequest(path, body))
+        if holder[0].redirect_to is not None and path in holder[0].prompts_sent_to:
+            return web.Response(status=307, headers={"Location": holder[0].redirect_to + path})
         if holder[0].refusals:
             status, error = holder[0].refusals.pop(0)
             return web.json_response(error, status=status)
-        answer: tuple[bytes, str] | dict[str, Any] | list[dict[str, Any]]
+        answer: tuple[bytes, str] | dict[str, Any] | list[Any]
         model = holder[0].answered_model or body.get("model", "m")
         if path.endswith("/chat/completions"):
             answer = _openai(body, model, holder[0])
@@ -397,6 +411,12 @@ async def start_vendor_wire_server() -> VendorWireServer:
                 "first_id": None,
                 "last_id": None,
             }
+        elif path == "/api/embed":
+            answer = {"embeddings": [[1.0, 0.0]]}
+        elif path.endswith("/embeddings"):
+            answer = {"data": [{"embedding": [1.0, 0.0], "index": 0}], "model": model}
+        elif path.startswith("/hf/") and isinstance(body.get("inputs"), list):
+            answer = [[1.0, 0.0]]
         elif path.startswith("/hf/"):
             answer = [{"generated_text": "ok"}]
         else:

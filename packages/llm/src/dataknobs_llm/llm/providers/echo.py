@@ -131,6 +131,9 @@ class EchoProvider(AsyncLLMProvider):
     # constrains nothing: a scripted response is returned as scripted.
     _response_schema_supported = True
 
+    #: Every request is held to ``LLMConfig.allowed_destinations``.
+    enforces_allowed_destinations = True
+
     option_keys = frozenset(
         {
             "echo_prefix",
@@ -669,6 +672,7 @@ class EchoProvider(AsyncLLMProvider):
         also increments ``init_count``.
         """
         self._init_count += 1
+        await self._check_start()
         self._is_initialized = True
 
     # Same finding as ``AsyncLLMProvider.close`` one level up, and the
@@ -753,6 +757,7 @@ class EchoProvider(AsyncLLMProvider):
         # config-field keywords applied as overrides, any other refused, so a
         # test on Echo refuses what production refuses.
         runtime_config, _ = self._resolve_call(config_overrides, kwargs)
+        await self._check_route(runtime_config.model)
         truncate = self.prompt_overflow_policy(runtime_config) == "truncate"
 
         # Convert to message list
@@ -994,6 +999,7 @@ class EchoProvider(AsyncLLMProvider):
         if not self._is_initialized:
             await self.initialize()
 
+        await self._check_route()
         self._embed_history.append({"texts": texts, "kwargs": kwargs})
 
         requested = self._requested_embedding_dimensions(kwargs)

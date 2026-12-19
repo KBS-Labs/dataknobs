@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`LLMConfig.allowed_destinations`: the only hosts a provider may send text
+  to.** Entries are `"local"`, a host name or address, `"*.example.com"`, or an
+  IP range. Every host on a request's route must be covered, including the one
+  an Ollama server forwards a cloud model to and the regions a Bedrock inference
+  profile may use; a route that is not known is refused. The refusal is
+  `DestinationNotAllowedError` (an `OperationError`, exported from
+  `dataknobs_llm`), raised by `initialize()` for a server outside the list and
+  otherwise before the request. With a limit set, redirects are not followed,
+  and an Ollama reply that says it was made outside the list is withheld. No
+  per-call setting can widen it. `create_embedding_provider`'s flat form,
+  `SchemaExtractor.from_config` and the FSM LLM resources carry it. A custom
+  provider declares `enforces_allowed_destinations` to accept one, and is
+  refused at construction otherwise. Unset, nothing changes.
+
 - **`LLMStreamResponse.final_from(response, *, delta="")`: a stream's final
   chunk built from the whole answer.** It copies `model`, `usage`,
   `finish_reason`, `truncated`, `tool_calls`, `cost_usd` and a copy of
@@ -237,6 +251,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirms.
 
 ### Fixed
+
+- **An `LLMWorkflow` step is run under its own `model_config`.** Providers were
+  reused by provider and model name alone, so a second step naming the same
+  model got the first step's address, key, temperature and every other setting.
+  A provider is now reused only for an equal config.
 
 - **A Bedrock embedding model is found behind every inference-profile prefix.**
   Only `us.`, `eu.`, `apac.` and `us-gov.` were known, so `embed()` refused
