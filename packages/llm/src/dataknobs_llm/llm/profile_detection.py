@@ -4,12 +4,13 @@
 """Shared model-metadata ``_detect_*`` methods for substrate-bound providers.
 
 A provider bound to the model-metadata substrate
-(:mod:`dataknobs_llm.llm.model_profile`) ends its binding with the same four
+(:mod:`dataknobs_llm.llm.model_profile`) ends its binding with the same five
 "read a facet off the resolved :class:`~.model_profile.ModelProfile`" methods:
 :meth:`~.base.LLMProvider._detect_capabilities`,
 :meth:`~.base.LLMProvider._detect_constraints`,
-:meth:`~.base.LLMProvider._detect_pricing` and
-:meth:`~.base.LLMProvider._detect_model_build`. :class:`ProfileDetectionMixin`
+:meth:`~.base.LLMProvider._detect_pricing`,
+:meth:`~.base.LLMProvider._detect_model_build` and
+:meth:`~.base.LLMProvider._detect_thinking`. :class:`ProfileDetectionMixin`
 implements them once, in terms of two per-provider hooks — the existing
 :meth:`_profile_resolver` and the new :meth:`_profile_lookup_key` — so a bound
 provider inherits them instead of hand-copying it.
@@ -34,6 +35,7 @@ from .model_profile import (
     ModelBuild,
     ModelPricing,
     ModelProfile,
+    ModelThinking,
 )
 
 __all__ = ["PROFILE_ACCESSORS", "ProfileDetectionMixin"]
@@ -49,6 +51,7 @@ PROFILE_ACCESSORS: tuple[str, ...] = (
     "get_constraints",
     "get_pricing",
     "get_model_build",
+    "get_thinking",
 )
 
 
@@ -59,8 +62,8 @@ class ProfileDetectionMixin(LLMProvider):
     (``class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider)``) and
     supplies :meth:`_profile_resolver`; it then inherits
     :meth:`_detect_capabilities`, :meth:`_detect_constraints`,
-    :meth:`_detect_pricing` and :meth:`_detect_model_build` with no
-    per-provider copy.
+    :meth:`_detect_pricing`, :meth:`_detect_model_build` and
+    :meth:`_detect_thinking` with no per-provider copy.
 
     Two extension points cover the only real per-provider variance:
 
@@ -143,6 +146,13 @@ class ProfileDetectionMixin(LLMProvider):
         matcher the other facets use (``model_profile.EXACT_MATCH_FACETS``).
         """
         return self._resolve_profile(config).build
+
+    def _detect_thinking(self, config: LLMConfig) -> ModelThinking | None:
+        """Read the ``thinking`` facet off the resolved profile (else ``None``).
+
+        Resolved by exact model id in every source, as ``build`` is.
+        """
+        return self._resolve_profile(config).thinking
 
     async def validate_model(self) -> bool:
         """Honor a consumer ``available`` pin, else run the live probe.

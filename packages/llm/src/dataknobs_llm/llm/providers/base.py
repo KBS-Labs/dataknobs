@@ -18,7 +18,7 @@ from ..base import (
     ModelCapability,
     ModelConstraints,
 )
-from ..model_profile import ModelBuild, ModelPricing
+from ..model_profile import ModelBuild, ModelPricing, ModelThinking
 
 _T = TypeVar("_T")
 
@@ -270,6 +270,10 @@ class SyncProviderAdapter(SyncBridgeAdapter):
     def get_model_build(self, model: str | None = None) -> ModelBuild | None:
         """The async provider's build of *model* (default: the configured one)."""
         return self.async_provider.get_model_build(model)
+
+    def get_thinking(self, model: str | None = None) -> ModelThinking | None:
+        """The async provider's thinking controls for *model* (default: the configured one)."""
+        return self.async_provider.get_thinking(model)
 
     def refresh_model_metadata(self) -> None:
         """Refresh the async provider's model metadata, on the adapter's bridge.

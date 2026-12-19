@@ -57,6 +57,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, fields, replace
 from typing import Any, Protocol, runtime_checkable
 
+from dataknobs_common.exceptions import ValidationError
 from dataknobs_common.registry import PluginRegistry
 from dataknobs_common.structured_config import StructuredConfig
 
@@ -128,6 +129,53 @@ class ModelBuild(StructuredConfig):
     size_bytes: int | None = None
 
 
+def is_thinking_value(value: object) -> bool:
+    """Whether *value* can be a thinking control: a ``bool``, or a level's name."""
+    return isinstance(value, bool) or (isinstance(value, str) and bool(value.strip()))
+
+
+@dataclass(frozen=True)
+class ModelThinking(StructuredConfig):
+    """How a model's reasoning is controlled: what it takes, and what it does unasked.
+
+    A value is ``True`` or ``False`` (reasoning on or off) or the name of a
+    level (``"low"``). Level names are the model's own. Both fields ``None`` is
+    a model known to reason whose controls nobody has described.
+
+    Ollama reports this in ``/api/show``, and a configuration may pin it for
+    any provider (``model_profile_overrides``). ``StructuredConfig`` gives
+    ``from_dict`` / ``to_dict``.
+
+    Attributes:
+        values: The values the model distinguishes, or ``None`` when unknown.
+            ``(False,)`` is a model that does not reason; a tuple without
+            ``False`` is one whose reasoning cannot be turned off.
+        default: What the model does when nothing is sent, or ``None`` when
+            unknown.
+
+    Raises:
+        ValidationError: ``values`` is empty, is not a list or tuple, or holds
+            anything but booleans and level names.
+    """
+
+    values: tuple[bool | str, ...] | None = None
+    default: bool | str | None = None
+
+    def __post_init__(self) -> None:
+        if self.values is None:
+            return
+        if (
+            not isinstance(self.values, (list, tuple))
+            or not self.values
+            or not all(is_thinking_value(value) for value in self.values)
+        ):
+            raise ValidationError(
+                f"ModelThinking.values must list booleans and level names; got {self.values!r}"
+            )
+        # A config or a JSON body yields a list; the record is frozen and hashable.
+        object.__setattr__(self, "values", tuple(self.values))
+
+
 @dataclass(frozen=True)
 class ModelProfile(StructuredConfig):
     """Every model-keyed facet in one home. ``None`` per facet means "unknown".
@@ -162,6 +210,9 @@ class ModelProfile(StructuredConfig):
         build: Which build of the model is served, or ``None``. Resolved by
             exact id only (:data:`EXACT_MATCH_FACETS`): a build is a claim about
             one artifact, and a sibling tag's build would be a false one.
+        thinking: How the model's reasoning is controlled, or ``None``. Also
+            resolved by exact id only: one tag of a family may reason where
+            another does not, and a request is refused on this facet.
     """
 
     context_window: int | None = None
@@ -173,6 +224,7 @@ class ModelProfile(StructuredConfig):
     available: bool | None = None
     aliases: tuple[str, ...] | None = None
     build: ModelBuild | None = None
+    thinking: ModelThinking | None = None
 
 
 #: A *partial* profile is just a :class:`ModelProfile` a single source produces
@@ -191,10 +243,11 @@ _PROFILE_FACETS: tuple[str, ...] = tuple(f.name for f in fields(ModelProfile))
 #: ``llama3.1:405b`` takes ``llama3.1:8b``'s capabilities, a bare alias takes a
 #: dated snapshot's window): a guess that is usually right and harmless when
 #: wrong. A build is provenance, and a sibling's build is a false statement of
-#: which artifact answered. "Exact" is after the source's ``canonical_id``,
+#: which artifact answered. The thinking controls refuse a request, and a
+#: sibling's would refuse one the model takes. "Exact" is after the source's ``canonical_id``,
 #: which puts a vendor's equivalent spellings into one form (Ollama's
 #: ``gemma3`` and ``gemma3:latest``).
-EXACT_MATCH_FACETS: frozenset[str] = frozenset({"build"})
+EXACT_MATCH_FACETS: frozenset[str] = frozenset({"build", "thinking"})
 
 
 def _exact_key(model: str, keys: Iterable[str], canonical_id: Callable[[str], str]) -> str | None:
@@ -242,6 +295,7 @@ CAPABILITY_ORDER: tuple[ModelCapability, ...] = (
     ModelCapability.VISION,
     ModelCapability.FUNCTION_CALLING,
     ModelCapability.JSON_MODE,
+    ModelCapability.THINKING,
 )
 
 
@@ -306,6 +360,8 @@ def profile_from_loose(data: Mapping[str, Any]) -> ModelProfile:
       ``from_dict``); an existing ``ModelBuild`` passes through. A pinned build
       is a declaration, and it outranks a live one (see
       :class:`ConfigOverrideSource`).
+    - ``thinking`` — a nested mapping → :class:`ModelThinking` (via its
+      ``from_dict``); an existing ``ModelThinking`` passes through.
     - ``context_window`` / ``max_output_tokens`` — ``int`` (``None``-tolerant).
     - ``available`` — ``bool``.
     """
@@ -344,6 +400,14 @@ def profile_from_loose(data: Mapping[str, Any]) -> ModelProfile:
     if build is not None:
         parsed["build"] = (
             build if isinstance(build, ModelBuild) else ModelBuild.from_dict(dict(build))
+        )
+
+    thinking = data.get("thinking")
+    if thinking is not None:
+        parsed["thinking"] = (
+            thinking
+            if isinstance(thinking, ModelThinking)
+            else ModelThinking.from_dict(dict(thinking))
         )
 
     for facet in ("context_window", "max_output_tokens"):
@@ -978,11 +1042,13 @@ __all__ = [
     "LayeredModelProfileResolver",
     "LiveApiSource",
     "ModelBuild",
+    "ModelThinking",
     "ModelMetadataSource",
     "ModelPricing",
     "ModelProfile",
     "PartialModelProfile",
     "is_embedding_model_name",
+    "is_thinking_value",
     "match_family_key",
     "merge_partials",
     "model_metadata_sources",

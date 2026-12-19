@@ -21,6 +21,7 @@ from ..base import (
     AsyncLLMProvider,
     ModelCapability,
     normalize_llm_config,
+    reasoning_metadata,
     positive_whole_option,
 )
 from dataknobs_llm.exceptions import ContextLengthExceededError
@@ -876,7 +877,9 @@ class EchoProvider(AsyncLLMProvider):
             One chunk per character. The final chunk reports what
             :meth:`complete` returns (model, usage, finish reason, tool calls,
             cost and ``metadata``, including ``prompt_truncated`` when the
-            prompt was cut).
+            prompt was cut). Scripted reasoning (``metadata["thinking"]``)
+            comes first, in a chunk of its own with no ``delta``, as a
+            reasoning model streams it.
         """
         if not self._is_initialized:
             await self.initialize()
@@ -885,6 +888,9 @@ class EchoProvider(AsyncLLMProvider):
         response = await self.complete(
             messages, config_overrides=config_overrides, tools=tools, **kwargs
         )
+
+        if thinking := response.metadata.get("thinking"):
+            yield LLMStreamResponse(delta="", metadata=reasoning_metadata(thinking))
 
         # Character by character; the last one (none, for an empty answer
         # such as a bare tool call) rides on the final chunk, which reports

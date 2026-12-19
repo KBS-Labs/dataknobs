@@ -1431,7 +1431,7 @@ inheritance.
 
 ### `_analyze_response()`
 
-Every response built by a provider passes through `_analyze_response()` before being returned. The base implementation detects **thinking-only responses** — a pattern where reasoning models (e.g., o1, o3) consume significant completion tokens on internal `<think>` blocks but return empty visible content.
+Every response built by a provider passes through `_analyze_response()` before being returned. The base implementation detects **thinking-only responses** — a pattern where reasoning models (e.g., o1, o3) consume significant completion tokens on internal reasoning but return empty visible content. A stream's final chunk is analyzed the same way, over the whole streamed answer.
 
 **Detection criteria** (all must be true):
 - `response.content` is empty
@@ -1450,6 +1450,7 @@ if response.metadata.get("thinking_only"):
     # Common causes: reasoning model spent all tokens on internal
     # deliberation, or the prompt triggered a think-only path.
     logger.warning("Thinking-only response — consider adjusting prompt")
+    reasoning = response.metadata.get("thinking")  # what it spent them on, if sent
 ```
 
 ### Extending in Subclasses

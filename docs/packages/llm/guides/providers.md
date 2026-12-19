@@ -793,6 +793,7 @@ ordered list of sources **facet-by-facet, highest precedence first**.
 | `capabilities` | `get_capabilities()` |
 | `rejected_params` | `ModelConstraints.rejected_params` (family rule) |
 | `build` | `get_model_build()` (resolved by exact id only; see [Which build answered](#which-build-answered-get_model_build)) |
+| `thinking` | `get_thinking()` (resolved by exact id only; see [A model's reasoning](#a-models-reasoning)) |
 | `param_remaps`, `pricing`, `available`, `aliases` | (per-provider bindings) |
 
 The merge is **override, not union**: for each facet the first source with a
@@ -1147,9 +1148,83 @@ other facets to `gpt-4o-2024-08-06`, but not its build.
 
 A wrapping provider (`CachingEmbedProvider`, `CapturingProvider`, and the
 synchronous adapter `create_llm_provider(..., is_async=False)` returns) answers
-`get_capabilities`, `get_constraints`, `get_pricing` and `get_model_build` with
-what the provider it wraps answers, and `refresh_model_metadata()` refreshes that
+`get_capabilities`, `get_constraints`, `get_pricing`, `get_model_build` and
+`get_thinking` with what the provider it wraps answers, and `refresh_model_metadata()` refreshes that
 provider.
+
+#### A model's reasoning
+
+A reasoning model returns two texts: what it worked through, and its answer.
+`content` is the answer alone, and the reasoning is at `metadata["thinking"]`:
+
+| Provider | Reads the reasoning from | Turned on by |
+|----------|--------------------------|--------------|
+| Ollama | the message's `thinking`, or a `<think>` block left in the answer | the model's default, or `options["think"]` |
+| Anthropic | `thinking` blocks | a `thinking={...}` keyword on the call |
+| Bedrock | `reasoningContent` blocks | an `additionalModelRequestFields={...}` keyword on the call |
+| OpenAI-compatible servers | the message's `reasoning` or `reasoning_content` | the server |
+
+OpenAI's own Chat Completions API returns no reasoning text. Anthropic and
+Bedrock may send some of it encrypted: `metadata["thinking_redacted"]` is then
+`True`, and the encrypted content is not kept. Neither key is present when the
+model sent no reasoning.
+
+A stream carries the reasoning in pieces, each in `chunk.metadata["thinking"]`
+with an empty `delta`, and its final chunk has the whole:
+
+```python
+async for chunk in provider.stream_complete(messages):
+    if chunk.is_final:
+        reasoning = chunk.metadata.get("thinking")       # all of it
+    elif "thinking" in chunk.metadata:
+        show_reasoning(chunk.metadata["thinking"])       # one piece
+    else:
+        show_answer(chunk.delta)
+```
+
+A reply that spent its tokens reasoning and answered nothing is flagged
+`metadata["thinking_only"]`, buffered or streamed. A `<think>` block left in a
+streamed answer is delivered in the deltas as it arrives, since it is recognised
+only once the answer is whole; the final chunk still reports its text.
+`EchoProvider` streams a scripted response's `metadata["thinking"]` the same way,
+so a caller that shows reasoning can be tested without a model.
+
+**Whether a model reasons, and how to control it.** Many models reason unless
+told not to, which costs output tokens. `get_thinking()` returns the profile's
+`thinking` facet, a `ModelThinking` (`from dataknobs_llm.llm import
+ModelThinking`):
+
+```python
+await provider.refresh_model_metadata()
+thinking = provider.get_thinking()     # ModelThinking | None; pass a model id for another model
+thinking.values                        # (False, True): what the control takes
+thinking.default                       # True: it reasons when nothing is sent
+```
+
+`values` of `(False,)` is a model that does not reason, and one without `False`
+is a model whose reasoning cannot be turned off. Ollama reports both fields from
+`/api/show`; where the server describes a model only by its capabilities, one
+without `thinking` is `ModelThinking(values=(False,), default=False)` and one with
+it has both fields `None`. Every other provider answers `None` unless
+`model_profile_overrides` pins a `thinking` entry. Like a build, it is resolved by
+exact id only. `ModelCapability.THINKING` is in `get_capabilities()` for a model
+whose Ollama server reports it. The hosted providers do not declare it yet, and
+the name-based fallback never does: `qwen3` reasons and `qwen3-coder` does not.
+
+**Ollama's `options["think"]`** is `True`, `False` or the name of a level
+(`"low"`), and is sent as given. Anything else, a quoted `"false"` included,
+raises `ValidationError` when the provider is built. A value the model is known
+not to take raises `ValidationError` before the request, naming what it takes:
+
+| `think` | Refused when |
+|---------|--------------|
+| `False` | never. A model that cannot stop reasoning reasons at its lowest level |
+| `True` | the model does not reason. One that reasons by level takes it too |
+| a level | the model does not have it. The server would run the default level without saying so |
+
+A model whose controls are unknown (its metadata was not read, or
+`options["model_metadata_live"]` is `False`) is not refused: the value is sent, and
+the server decides.
 
 ### Vendor-error translation (all providers)
 

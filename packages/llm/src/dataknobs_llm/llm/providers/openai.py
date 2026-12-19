@@ -63,6 +63,7 @@ from ..base import (
     LLMAdapter,
     check_caller_payload,
     normalize_llm_config,
+    reasoning_metadata,
     sdk_parameters,
 )
 from ..model_profile import (
@@ -238,7 +239,9 @@ class OpenAIAdapter(LLMAdapter):
         Returns:
             Standard ``LLMResponse`` with content, tool_calls, and usage.
             ``metadata["system_fingerprint"]`` names the backend configuration
-            that answered, when the response carries one.
+            that answered, when the response carries one, and
+            ``metadata["thinking"]`` is the reasoning an OpenAI-compatible
+            server sent (:meth:`reasoning_text`).
 
         Raises:
             ValidationError: If a tool call carries arguments that are not a
@@ -261,8 +264,26 @@ class OpenAIAdapter(LLMAdapter):
             # 'max_tokens' (see LLMResponse.truncated).
             truncated=choice.finish_reason == "length",
             usage=self.adapt_usage(response.usage),
-            metadata=self.response_metadata(getattr(response, "system_fingerprint", None)),
+            metadata=self.response_metadata(
+                getattr(response, "system_fingerprint", None),
+                thinking=self.reasoning_text(message),
+            ),
         )
+
+    @staticmethod
+    def reasoning_text(message: Any) -> str:
+        """The reasoning on a message or a stream's delta, or ``""``.
+
+        OpenAI's own Chat Completions API returns none, only a count of the
+        tokens. Servers that speak its protocol do return it, in a field the
+        SDK does not declare: ``reasoning`` (Ollama's ``/v1``, vLLM,
+        OpenRouter) or ``reasoning_content`` (DeepSeek, earlier vLLM).
+        """
+        for name in ("reasoning", "reasoning_content"):
+            value = getattr(message, name, None)
+            if isinstance(value, str) and value:
+                return value
+        return ""
 
     @staticmethod
     def adapt_usage(usage: Any) -> Dict[str, int] | None:
@@ -276,14 +297,17 @@ class OpenAIAdapter(LLMAdapter):
         }
 
     @staticmethod
-    def response_metadata(system_fingerprint: str | None) -> Dict[str, Any]:
+    def response_metadata(system_fingerprint: str | None, *, thinking: str = "") -> Dict[str, Any]:
         """What a response keeps in ``metadata``, buffered or streamed.
 
         ``system_fingerprint`` identifies the backend configuration that
         served the request; with the response's ``model`` it says which build
-        answered. Absent when the server sends none.
+        answered. Absent when the server sends none, as *thinking* is.
         """
-        return {"system_fingerprint": system_fingerprint} if system_fingerprint else {}
+        metadata = reasoning_metadata(thinking)
+        if system_fingerprint:
+            metadata["system_fingerprint"] = system_fingerprint
+        return metadata
 
     def adapt_config(self, config: LLMConfig) -> Dict[str, Any]:
         """Convert config to OpenAI parameters."""
@@ -768,6 +792,8 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         usage: Dict[str, int] | None = None
         answered_model: str | None = None
         system_fingerprint: str | None = None
+        content: list[str] = []
+        thinking: list[str] = []
 
         # Iterate through the translating wrapper so a vendor error surfacing
         # mid-stream (rate limit, connection drop) is translated too — not
@@ -803,7 +829,11 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
                         if tc_delta.function.arguments:
                             acc["arguments"] += tc_delta.function.arguments
 
+            if piece := self.adapter.reasoning_text(delta):
+                thinking.append(piece)
+                yield LLMStreamResponse(delta="", metadata=reasoning_metadata(piece))
             if delta.content:
+                content.append(delta.content)
                 yield LLMStreamResponse(delta=delta.content, is_final=False)
 
         if finish_reason is None:
@@ -816,21 +846,25 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 answered_model or runtime_config.model,
             )
             return
+        # The content was delivered in deltas, and is here for the analysis.
         final_chunk = LLMStreamResponse.final_from(
-            LLMResponse(
-                content="",
-                model=answered_model or runtime_config.model,
-                finish_reason=finish_reason,
-                truncated=finish_reason == "length",
-                usage=usage,
-                tool_calls=self.adapter.build_tool_calls(
-                    (acc["name"], acc["arguments"], acc["id"])
-                    for _, acc in sorted(tool_call_accumulators.items())
-                ),
-                metadata=self.adapter.response_metadata(system_fingerprint),
+            self._analyze_response(
+                LLMResponse(
+                    content="".join(content),
+                    model=answered_model or runtime_config.model,
+                    finish_reason=finish_reason,
+                    truncated=finish_reason == "length",
+                    usage=usage,
+                    tool_calls=self.adapter.build_tool_calls(
+                        (acc["name"], acc["arguments"], acc["id"])
+                        for _, acc in sorted(tool_call_accumulators.items())
+                    ),
+                    metadata=self.adapter.response_metadata(
+                        system_fingerprint, thinking="".join(thinking)
+                    ),
+                )
             )
         )
-        self._warn_if_truncated(final_chunk)
         yield final_chunk
 
     async def embed(

@@ -385,6 +385,7 @@ _PINNED: dict[str, Any] = {
     "context_window": 777,
     "pricing": {"input_per_mtok": 1.5, "output_per_mtok": 2.5},
     "build": {"digest": "pinned"},
+    "thinking": {"values": ["low"], "default": "low"},
 }
 
 
@@ -403,6 +404,7 @@ def test_the_accessor_list_names_every_profile_accessor() -> None:
         "get_constraints",
         "get_pricing",
         "get_model_build",
+        "get_thinking",
     }
 
 

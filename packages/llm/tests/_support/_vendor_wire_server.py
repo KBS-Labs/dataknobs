@@ -57,8 +57,26 @@ class VendorWireServer:
     #: sends them (``name``, ``digest``, ``size``, ``details``). Mutable, so
     #: a test can re-pull a model between two reads.
     ollama_tags: list[dict[str, Any]] = field(default_factory=list)
+    #: What Ollama's ``POST /api/show`` answers for a model, by name. A model
+    #: not named here gets a plain completion model's answer.
+    ollama_show: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: What a Models API (``GET .../models``) lists, one object per model.
     listed_models: list[dict[str, Any]] = field(default_factory=list)
+    #: The visible answer. Empty with :attr:`output_tokens` raised is a model
+    #: that spent its budget reasoning.
+    answer: str = "ok"
+    #: The completion tokens reported, when not the vendor's ordinary count.
+    output_tokens: int | None = None
+    #: The reasoning sent before the answer, in the pieces a stream carries it
+    #: in; a buffered reply has them joined. Empty sends none.
+    reasoning: list[str] = field(default_factory=list)
+    #: Whether a Claude vendor also sends a redacted reasoning block.
+    redacted_reasoning: bool = False
+    #: The field an OpenAI-compatible server puts its reasoning in.
+    openai_reasoning_key: str = "reasoning"
+    #: The tool calls an Ollama reply makes. Streamed, the server sends them
+    #: on a line of their own, before the last one (Ollama 0.40.11).
+    ollama_tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def base_url(self) -> str:
@@ -92,8 +110,12 @@ _OPENAI_FINGERPRINT = "fp_wire"
 
 
 def _openai(
-    body: dict[str, Any], model: str, *, unfinished: bool = False
+    body: dict[str, Any], model: str, wire: VendorWireServer
 ) -> tuple[bytes, str] | dict[str, Any]:
+    usage = dict(_OPENAI_USAGE)
+    if wire.output_tokens is not None:
+        usage["completion_tokens"] = wire.output_tokens
+    key = wire.openai_reasoning_key
     if body.get("stream"):
 
         def chunk(choices: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
@@ -108,16 +130,17 @@ def _openai(
             }
 
         events: list[tuple[str | None, dict[str, Any] | str]] = [
-            (None, chunk([{"index": 0, "delta": {"content": "o"}, "finish_reason": None}])),
+            (None, chunk([{"index": 0, "delta": {"content": "", key: piece}}]))
+            for piece in wire.reasoning
         ]
-        if not unfinished:
+        events.append((None, chunk([{"index": 0, "delta": {"content": wire.answer[:1]}}])))
+        if not wire.openai_stream_unfinished:
             # OpenAI may put the last of the content on the finish chunk.
-            events.append(
-                (None, chunk([{"index": 0, "delta": {"content": "k"}, "finish_reason": "stop"}]))
-            )
+            last = {"index": 0, "delta": {"content": wire.answer[1:]}, "finish_reason": "stop"}
+            events.append((None, chunk([last])))
         # Usage is sent only when asked for, in a chunk of its own with no choices.
         if (body.get("stream_options") or {}).get("include_usage"):
-            events.append((None, chunk([], usage=_OPENAI_USAGE)))
+            events.append((None, chunk([], usage=usage)))
         events.append((None, "[DONE]"))
         return _sse(events), "text/event-stream"
     return {
@@ -129,75 +152,83 @@ def _openai(
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": "ok"},
+                "message": {
+                    "role": "assistant",
+                    "content": wire.answer,
+                    **({key: "".join(wire.reasoning)} if wire.reasoning else {}),
+                },
                 "finish_reason": "stop",
             }
         ],
-        "usage": _OPENAI_USAGE,
+        "usage": usage,
     }
 
 
-def _anthropic(body: dict[str, Any], model: str) -> tuple[bytes, str] | dict[str, Any]:
-    if body.get("stream"):
-        return (
-            _sse(
-                [
-                    (
-                        "message_start",
-                        {
-                            "type": "message_start",
-                            "message": {
-                                "id": "m",
-                                "type": "message",
-                                "role": "assistant",
-                                "model": model,
-                                "content": [],
-                                "stop_reason": None,
-                                "stop_sequence": None,
-                                "usage": {"input_tokens": 1, "output_tokens": 0},
-                            },
-                        },
-                    ),
-                    (
-                        "content_block_start",
-                        {
-                            "type": "content_block_start",
-                            "index": 0,
-                            "content_block": {"type": "text", "text": ""},
-                        },
-                    ),
-                    (
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": 0,
-                            "delta": {"type": "text_delta", "text": "ok"},
-                        },
-                    ),
-                    ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-                    (
-                        "message_delta",
-                        {
-                            "type": "message_delta",
-                            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                            "usage": {"output_tokens": 1},
-                        },
-                    ),
-                    ("message_stop", {"type": "message_stop"}),
-                ]
-            ),
-            "text/event-stream",
-        )
-    return {
+def _anthropic(
+    body: dict[str, Any], model: str, wire: VendorWireServer
+) -> tuple[bytes, str] | dict[str, Any]:
+    output_tokens = 1 if wire.output_tokens is None else wire.output_tokens
+    message: dict[str, Any] = {
         "id": "m",
         "type": "message",
         "role": "assistant",
         "model": model,
-        "content": [{"type": "text", "text": "ok"}],
-        "stop_reason": "end_turn",
         "stop_sequence": None,
-        "usage": {"input_tokens": 1, "output_tokens": 1},
     }
+    # Each block as the stream opens it, the deltas that fill it, and the
+    # whole block a buffered reply carries.
+    blocks: list[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]] = []
+    if wire.reasoning:
+        blocks.append(
+            (
+                {"type": "thinking", "thinking": "", "signature": ""},
+                [
+                    *({"type": "thinking_delta", "thinking": piece} for piece in wire.reasoning),
+                    {"type": "signature_delta", "signature": "sig"},
+                ],
+                {"type": "thinking", "thinking": "".join(wire.reasoning), "signature": "sig"},
+            )
+        )
+    if wire.redacted_reasoning:
+        redacted = {"type": "redacted_thinking", "data": "opaque"}
+        blocks.append((redacted, [], redacted))
+    if wire.answer:
+        blocks.append(
+            (
+                {"type": "text", "text": ""},
+                [{"type": "text_delta", "text": wire.answer}],
+                {"type": "text", "text": wire.answer},
+            )
+        )
+    if not body.get("stream"):
+        return {
+            **message,
+            "content": [whole for _, _, whole in blocks],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": output_tokens},
+        }
+    start = {
+        **message,
+        "content": [],
+        "stop_reason": None,
+        "usage": {"input_tokens": 1, "output_tokens": 0},
+    }
+    payloads: list[dict[str, Any]] = [{"type": "message_start", "message": start}]
+    for index, (opened, deltas, _) in enumerate(blocks):
+        payloads.append({"type": "content_block_start", "index": index, "content_block": opened})
+        payloads += [
+            {"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas
+        ]
+        payloads.append({"type": "content_block_stop", "index": index})
+    payloads.append(
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": output_tokens},
+        }
+    )
+    payloads.append({"type": "message_stop"})
+    return _sse([(payload["type"], payload) for payload in payloads]), "text/event-stream"
 
 
 #: What Ollama reports on a reply's last line: nanoseconds and tokens.
@@ -212,29 +243,53 @@ OLLAMA_TIMINGS = {
 }
 
 
-def _ollama(body: dict[str, Any], model: str) -> tuple[bytes, str] | dict[str, Any]:
-    final = {
-        "model": model,
-        "message": {"role": "assistant", "content": "" if body.get("stream") else "ok"},
-        "done": True,
-        "done_reason": "stop",
-        **OLLAMA_TIMINGS,
-    }
-    if body.get("stream"):
-        first = {"message": {"role": "assistant", "content": "ok"}, "done": False}
-        lines = "\n".join(json.dumps(line) for line in (first, final)) + "\n"
-        return lines.encode(), "application/x-ndjson"
-    return final
+def _ollama(
+    body: dict[str, Any], model: str, wire: VendorWireServer
+) -> tuple[bytes, str] | dict[str, Any]:
+    final = {"model": model, "done": True, "done_reason": "stop", **OLLAMA_TIMINGS}
+    if wire.output_tokens is not None:
+        final["eval_count"] = wire.output_tokens
+
+    def message(content: str, **extra: Any) -> dict[str, Any]:
+        return {"role": "assistant", "content": content, **extra}
+
+    calls = {"tool_calls": wire.ollama_tool_calls} if wire.ollama_tool_calls else {}
+    if not body.get("stream"):
+        thought = {"thinking": "".join(wire.reasoning)} if wire.reasoning else {}
+        return {"message": message(wire.answer, **thought, **calls), **final}
+    messages = [message("", thinking=piece) for piece in wire.reasoning]
+    if wire.answer:
+        messages.append(message(wire.answer))
+    if calls:
+        messages.append(message("", **calls))
+    lines: list[dict[str, Any]] = [{"message": part, "done": False} for part in messages]
+    lines.append({"message": message(""), **final})
+    return "".join(json.dumps(line) + "\n" for line in lines).encode(), "application/x-ndjson"
 
 
 _BEDROCK_USAGE = {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}
 
 
-def _bedrock(_body: dict[str, Any]) -> dict[str, Any]:
+def _bedrock_usage(wire: VendorWireServer) -> dict[str, int]:
+    if wire.output_tokens is None:
+        return _BEDROCK_USAGE
+    return {**_BEDROCK_USAGE, "outputTokens": wire.output_tokens}
+
+
+def _bedrock(_body: dict[str, Any], wire: VendorWireServer) -> dict[str, Any]:
+    content: list[dict[str, Any]] = []
+    if wire.reasoning:
+        text = {"text": "".join(wire.reasoning), "signature": "sig"}
+        content.append({"reasoningContent": {"reasoningText": text}})
+    if wire.redacted_reasoning:
+        # A blob, which the JSON wire carries base64-encoded.
+        content.append({"reasoningContent": {"redactedContent": "b3BhcXVl"}})
+    if wire.answer:
+        content.append({"text": wire.answer})
     return {
-        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+        "output": {"message": {"role": "assistant", "content": content}},
         "stopReason": "end_turn",
-        "usage": _BEDROCK_USAGE,
+        "usage": _bedrock_usage(wire),
         "metrics": {"latencyMs": 1},
     }
 
@@ -263,14 +318,23 @@ def _aws_event(event_type: str, payload: dict[str, Any]) -> bytes:
     return message + struct.pack(">I", binascii.crc32(message))
 
 
-def _bedrock_stream(_body: dict[str, Any]) -> tuple[bytes, str]:
-    events = [
-        ("messageStart", {"role": "assistant"}),
-        ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "ok"}}),
-        ("contentBlockStop", {"contentBlockIndex": 0}),
-        ("messageStop", {"stopReason": "end_turn"}),
-        ("metadata", {"usage": _BEDROCK_USAGE, "metrics": {"latencyMs": 1}}),
-    ]
+def _bedrock_stream(_body: dict[str, Any], wire: VendorWireServer) -> tuple[bytes, str]:
+    blocks: list[list[dict[str, Any]]] = []
+    if wire.reasoning:
+        pieces: list[dict[str, Any]] = [{"text": piece} for piece in wire.reasoning]
+        blocks.append([{"reasoningContent": part} for part in [*pieces, {"signature": "sig"}]])
+    if wire.redacted_reasoning:
+        blocks.append([{"reasoningContent": {"redactedContent": "b3BhcXVl"}}])
+    if wire.answer:
+        blocks.append([{"text": wire.answer}])
+    events: list[tuple[str, dict[str, Any]]] = [("messageStart", {"role": "assistant"})]
+    for index, deltas in enumerate(blocks):
+        events += [
+            ("contentBlockDelta", {"contentBlockIndex": index, "delta": delta}) for delta in deltas
+        ]
+        events.append(("contentBlockStop", {"contentBlockIndex": index}))
+    events.append(("messageStop", {"stopReason": "end_turn"}))
+    events.append(("metadata", {"usage": _bedrock_usage(wire), "metrics": {"latencyMs": 1}}))
     return (
         b"".join(_aws_event(name, payload) for name, payload in events),
         "application/vnd.amazon.eventstream",
@@ -293,17 +357,18 @@ async def start_vendor_wire_server() -> VendorWireServer:
         answer: tuple[bytes, str] | dict[str, Any] | list[dict[str, Any]]
         model = holder[0].answered_model or body.get("model", "m")
         if path.endswith("/chat/completions"):
-            answer = _openai(body, model, unfinished=holder[0].openai_stream_unfinished)
+            answer = _openai(body, model, holder[0])
         elif path.endswith("/messages"):
-            answer = _anthropic(body, model)
+            answer = _anthropic(body, model, holder[0])
         elif path == "/api/chat":
-            answer = _ollama(body, model)
+            answer = _ollama(body, model, holder[0])
         elif path.endswith("/converse"):
-            answer = _bedrock(body)
+            answer = _bedrock(body, holder[0])
         elif path.endswith("/converse-stream"):
-            answer = _bedrock_stream(body)
+            answer = _bedrock_stream(body, holder[0])
         elif path == "/api/show":
-            answer = {"capabilities": ["completion"], "model_info": {"llama.context_length": 4096}}
+            plain = {"capabilities": ["completion"], "model_info": {"llama.context_length": 4096}}
+            answer = holder[0].ollama_show.get(model, plain)
         elif path.endswith("/models"):
             answer = {
                 "data": holder[0].listed_models,
