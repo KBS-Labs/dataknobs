@@ -111,6 +111,10 @@ class VectorMemoryConfig(StructuredConfig):
             forwarded to the embedding provider as a legacy flat passthrough.
             The provider validates it, and refuses by name a policy it cannot
             honour.
+        allowed_destinations: The hosts the embedder may send text to,
+            forwarded to the embedding provider as a legacy flat passthrough
+            (see ``LLMConfig.allowed_destinations``). It limits the embedder
+            only, not the vector store.
         max_results: Maximum number of similar messages returned.
         similarity_threshold: Minimum similarity score (0-1) for results.
         default_metadata: Metadata merged into every ``add_message``.
@@ -135,7 +139,8 @@ class VectorMemoryConfig(StructuredConfig):
     #
     # Only the nested ``embedding`` dict is validated. The legacy flat
     # passthroughs (``embedding_provider`` / ``embedding_model`` / ``dimensions``
-    # / ``api_base`` / ``api_key`` / ``embedding_overflow``) are intentionally left unvalidated: legacy,
+    # / ``api_base`` / ``api_key`` / ``embedding_overflow`` / ``allowed_destinations``) are
+    # intentionally left unvalidated: legacy,
     # slated for removal, and without a ``provider`` discriminator to resolve on.
     _polymorphic_fields: ClassVar[Mapping[str, str]] = {"embedding": "embedding"}
 
@@ -170,6 +175,7 @@ class VectorMemoryConfig(StructuredConfig):
     api_base: str | None = None
     api_key: str | None = None
     embedding_overflow: EmbeddingOverflow | None = None
+    allowed_destinations: list[str] | None = None
     max_results: int = 5
     similarity_threshold: float = 0.7
     default_metadata: dict[str, Any] | None = None

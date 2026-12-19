@@ -98,7 +98,7 @@ from ..model_profile import (
     ModelProfile,
 )
 from ..profile_detection import ProfileDetectionMixin
-from ..server_info import ServerInfo
+from ..server_info import ServerInfo, split_endpoint
 from ._claude_shared import (
     CLAUDE_ONLY_HEURISTIC_PROFILE_SOURCE,
     CLAUDE_RESOURCE_PROFILE_SOURCE,
@@ -357,6 +357,66 @@ _BEDROCK_RESOURCE_SOURCE = BundledResourceSource.from_resource(
     name="bedrock_resource",
 )
 _BEDROCK_HEURISTIC_SOURCE = CallableModelMetadataSource("bedrock_heuristic", _bedrock_heuristic)
+
+
+class _NoRedirects:
+    """An ``aiohttp`` session whose requests do not follow a redirect."""
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+
+    async def request(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._session.request(*args, **{**kwargs, "allow_redirects": False})
+
+
+def _config_without_redirects(config: Any, check_url: Callable[[str], None] | None = None) -> Any:
+    """*config* for a client that reports a redirect instead of following it.
+
+    ``aiobotocore`` leaves ``aiohttp``'s default on, which sends the request
+    again, body included, to whichever host the server named. It has no setting
+    for that, so the client is given an HTTP session class that turns it off.
+
+    Args:
+        config: The client's own config, which is not changed.
+        check_url: Called with the URL of each request before it is sent. What it
+            raises reaches the caller as it is, and is not retried.
+
+    Raises:
+        ConfigurationError: The installed ``aiobotocore`` takes no HTTP session
+            class, or one this cannot adapt. Nothing would stop the redirect.
+    """
+    from aiobotocore.config import AioConfig
+    from botocore.config import Config
+
+    merged = AioConfig(getattr(config, "connector_args", None)).merge(config or Config())
+    # ``merge`` does not carry the class over, so it is read from *config*.
+    session_cls = getattr(config, "http_session_cls", getattr(merged, "http_session_cls", None))
+    if not isinstance(session_cls, type) or not hasattr(session_cls, "_get_session"):
+        raise ConfigurationError(
+            "allowed_destinations needs a Bedrock client that does not follow redirects, "
+            f"and this one cannot be told not to (HTTP session class: {session_cls!r}). "
+            "Upgrade aiobotocore, and leave http_session_cls at its default."
+        )
+
+    # ``aiobotocore`` is optional and names no type for what the class must have.
+    base: Any = session_cls
+
+    async def _get_session(self: Any, proxy_url: Any) -> _NoRedirects:
+        return _NoRedirects(await base._get_session(self, proxy_url))
+
+    async def send(self: Any, request: Any) -> Any:
+        # Here and not in ``_NoRedirects``: the session's own ``send`` turns
+        # whatever is raised inside it into an error that botocore retries.
+        if check_url is not None:
+            check_url(request.url)
+        return await base.send(self, request)
+
+    merged.http_session_cls = type(
+        f"NoRedirects{session_cls.__name__}",
+        (session_cls,),
+        {"_get_session": _get_session, "send": send},
+    )
+    return merged
 
 
 class BedrockConverseAdapter(LLMAdapter):
@@ -847,6 +907,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # Reads the service model from disk; cached for every later call.
         await asyncio.to_thread(_converse_placeable)
         self._server_info = await self._read_server_info()
+        await self._check_start()
         self._is_initialized = True
 
     async def _read_server_info(self) -> ServerInfo | None:
@@ -875,6 +936,8 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
                     endpoint=client.meta.endpoint_url,
                     region=client.meta.region_name,
                 )
+        except ConfigurationError:
+            raise  # no request could be made either, and this says what to change
         except Exception as exc:
             logger.debug("Bedrock endpoint is not known: %s", exc)
             return None
@@ -899,7 +962,9 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         nothing to close here.
         """
 
-    def _client_kwargs(self, *, read_timeout: float | None = None) -> dict[str, Any]:
+    def _client_kwargs(
+        self, *, read_timeout: float | None = None, model: str | None = None
+    ) -> dict[str, Any]:
         """Per-client kwargs for a ``bedrock-runtime`` client from the session.
 
         Delegates to the shared
@@ -914,11 +979,29 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
             read_timeout: The per-request generation budget
                 (``LLMConfig.timeout``) applied as the socket read timeout
                 (security rule 2). ``None`` defers to boto's default.
+            model: The model the client sends text to. Each of its requests is
+                then held to ``allowed_destinations`` by the URL it goes to:
+                the client reads the endpoint and region again when it is made,
+                so they may not be the ones read at :meth:`initialize`. ``None``
+                for a client that sends none of the caller's text.
         """
-        return self._session_config.to_session_client_kwargs(
+        kwargs = self._session_config.to_session_client_kwargs(
             connect_timeout=_CONNECT_TIMEOUT_SECONDS,
             read_timeout=read_timeout,
         )
+        if self.config.allowed_destinations is not None:
+            kwargs["config"] = _config_without_redirects(
+                kwargs.get("config"),
+                None if model is None else functools.partial(self._check_url, model),
+            )
+        return kwargs
+
+    def _check_url(self, model: str, url: str) -> None:
+        """Refuse a request for *model* to a *url* whose host is not allowed."""
+        address = split_endpoint(url)
+        if address is None:
+            self._refuse_destination(model, None)
+        self._check_hops(model, (address[1],))
 
     def _stream_read_timeout(self) -> float | None:
         """Resolve the per-socket-read timeout for ``converse_stream``.
@@ -957,6 +1040,9 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
     #: The generation settings its requests carry: what the Converse ``inferenceConfig`` carries.
     sent_config_fields = frozenset({"temperature", "max_tokens", "top_p", "stop_sequences"})
+
+    #: Every request is held to ``LLMConfig.allowed_destinations``.
+    enforces_allowed_destinations = True
 
     option_keys = _AWS_SESSION_OPTION_KEYS | frozenset(
         {
@@ -1248,11 +1334,12 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
         runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
         request = self._build_converse_request(messages, runtime_config, tools, extra=wire_extra)
+        await self._check_route(runtime_config.model)
 
         start = time.perf_counter()
         async with self._session.client(
             "bedrock-runtime",
-            **self._client_kwargs(read_timeout=runtime_config.timeout),
+            **self._client_kwargs(read_timeout=runtime_config.timeout, model=runtime_config.model),
         ) as client:
             try:
                 response = await client.converse(**request)
@@ -1299,12 +1386,15 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
         runtime_config, wire_extra = self._resolve_call(config_overrides, kwargs)
         request = self._build_converse_request(messages, runtime_config, tools, extra=wire_extra)
+        await self._check_route(runtime_config.model)
 
         logger.debug("Bedrock converse_stream start (model=%s)", runtime_config.model)
         stream_start = time.perf_counter()
         async with self._session.client(
             "bedrock-runtime",
-            **self._client_kwargs(read_timeout=self._stream_read_timeout()),
+            **self._client_kwargs(
+                read_timeout=self._stream_read_timeout(), model=runtime_config.model
+            ),
         ) as client:
             try:
                 response = await client.converse_stream(**request)
@@ -1450,10 +1540,11 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         # Titan V2 takes a width; V1 and Cohere do not. Forward only what the
         # model can be asked for -- the rest is caught on the way back out.
         forwardable = self._forwardable_embedding_dimensions(kwargs)
+        await self._check_route(model)
         start = time.perf_counter()
         async with self._session.client(
             "bedrock-runtime",
-            **self._client_kwargs(read_timeout=self.config.timeout),
+            **self._client_kwargs(read_timeout=self.config.timeout, model=model),
         ) as client:
             vectors: list[list[float]]
             try:

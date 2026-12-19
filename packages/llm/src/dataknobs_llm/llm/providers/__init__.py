@@ -14,7 +14,7 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, overload
 
-from dataknobs_common.exceptions import _written_by_dataknobs
+from dataknobs_common.exceptions import ValidationError, _written_by_dataknobs
 from dataknobs_common.registry import PluginRegistry
 from dataknobs_common.structured_config import StructuredConfig, config_registries
 
@@ -405,8 +405,16 @@ def create_llm_provider(
 #: trusting that they still agree.
 #:
 #: Dead on the nested branch, where the same values are read from inside the
-#: section instead.
-FLAT_EMBEDDING_PASSTHROUGHS = ("api_base", "api_key", "dimensions", "embedding_overflow")
+#: section instead. ``allowed_destinations`` is the exception: a limit that was
+#: ignored would be no limit, so it applies there too
+#: (:func:`_nested_destinations`).
+FLAT_EMBEDDING_PASSTHROUGHS = (
+    "api_base",
+    "api_key",
+    "dimensions",
+    "embedding_overflow",
+    "allowed_destinations",
+)
 
 
 def reads_nested_embedding(section: Any) -> TypeGuard[dict[str, Any]]:
@@ -442,6 +450,24 @@ def reads_nested_embedding(section: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(section, dict) and bool(section)
 
 
+def _nested_destinations(config: dict[str, Any], section: dict[str, Any]) -> dict[str, Any]:
+    """The limit on a nested embedder, stated in its section or beside it.
+
+    Raises:
+        ValidationError: Both state one and they differ. Either could be the
+            stricter.
+    """
+    inside, beside = section.get("allowed_destinations"), config.get("allowed_destinations")
+    if beside is None:
+        return {}
+    if inside is not None and inside != beside:
+        raise ValidationError(
+            f"allowed_destinations is {inside!r} in the embedding section and {beside!r} "
+            f"beside it. State it once."
+        )
+    return {"allowed_destinations": beside}
+
+
 async def create_embedding_provider(
     config: LLMConfig | dict[str, Any],
     *,
@@ -463,12 +489,13 @@ async def create_embedding_provider(
     - **Nested dict:** ``{"embedding": {"provider": "ollama", "model": "..."}}``
       -- the ``"embedding"`` sub-dict is extracted and used.  All extra keys
       in the sub-dict (``api_base``, ``api_key``, ``dimensions``, etc.) are
-      forwarded to the provider.
+      forwarded to the provider.  Keys beside it are not read, except
+      ``allowed_destinations``, which limits this embedder as well.
     - **Legacy prefix dict:** ``{"embedding_provider": "ollama",
       "embedding_model": "..."}`` -- ``embedding_`` prefixed keys at the
-      top level.  ``api_base``, ``api_key``, ``dimensions`` and
-      ``embedding_overflow`` are also forwarded when present at the top
-      level (:data:`FLAT_EMBEDDING_PASSTHROUGHS`).
+      top level.  ``api_base``, ``api_key``, ``dimensions``,
+      ``embedding_overflow`` and ``allowed_destinations`` are also forwarded
+      when present at the top level (:data:`FLAT_EMBEDDING_PASSTHROUGHS`).
 
     When neither dict format is present, *default_provider* / *default_model*
     are used (``ollama`` / ``nomic-embed-text``).
@@ -480,6 +507,10 @@ async def create_embedding_provider(
 
     Returns:
         Initialized ``AsyncLLMProvider`` instance ready for ``embed()`` calls.
+
+    Raises:
+        ValidationError: ``allowed_destinations`` is stated both inside a nested
+            ``embedding`` section and beside it, and the two differ.
 
     Example:
         ```python
@@ -511,6 +542,7 @@ async def create_embedding_provider(
             model_name = embedding_config.get("model", default_model)
             # Forward all extra keys (api_base, api_key, dimensions, etc.)
             extra = {k: v for k, v in embedding_config.items() if k not in ("provider", "model")}
+            extra.update(_nested_destinations(config, embedding_config))
         else:
             # 2. Legacy prefix format (embedding_provider / embedding_model)
             provider_name = config.get("embedding_provider", default_provider)

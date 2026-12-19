@@ -284,7 +284,8 @@ class LLMWorkflow:
         """
         self.config = config
         self._fsm = self._build_fsm()
-        self._providers: Dict[str, AsyncLLMProvider] = {}
+        # Each with the config it was built from, which is what makes it reusable.
+        self._providers: List[tuple[LLMConfig, AsyncLLMProvider]] = []
         self._history: List[LLMMessage] = []
         self._context: Dict[str, Any] = {}
         self._retriever = None
@@ -386,12 +387,14 @@ class LLMWorkflow:
             step.model_config if step and step.model_config else self.config.default_model_config
         )
 
-        key = f"{config.provider}_{config.model}"
-        if key not in self._providers:
-            self._providers[key] = create_llm_provider(config, is_async=True)
-            await self._providers[key].initialize()
+        for built_from, provider in self._providers:
+            if built_from == config:
+                return provider
 
-        return self._providers[key]
+        provider = create_llm_provider(config, is_async=True)
+        self._providers.append((config, provider))
+        await provider.initialize()
+        return provider
 
     async def _execute_step(self, step: LLMStep, input_data: Dict[str, Any]) -> Any:
         """Execute a single workflow step.
@@ -640,7 +643,7 @@ Based on the reasoning above, provide the final solution:"""
 
     async def close(self) -> None:
         """Close all providers."""
-        for provider in self._providers.values():
+        for _, provider in self._providers:
             await provider.close()
 
 

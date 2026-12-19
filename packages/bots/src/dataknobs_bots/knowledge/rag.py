@@ -474,6 +474,7 @@ class RAGKnowledgeBase(
                 api_base=self.config.api_base,
                 api_key=self.config.api_key,
                 embedding_overflow=self.config.embedding_overflow,
+                allowed_destinations=self.config.allowed_destinations,
             )
         )
         self._owns_embedding_provider = True
@@ -1608,7 +1609,9 @@ class RAGKnowledgeBase(
             extract_meta=lambda r: r[2],
         )
 
-    async def query(
+    # The base takes ``**kwargs`` for parameters an implementation defines. These
+    # are named instead, so that a misspelt one is refused and not ignored.
+    async def query(  # type: ignore[override]
         self,
         query: str,
         k: int = 5,
@@ -2054,11 +2057,11 @@ class RAGKnowledgeBase(
             ```
         """
         effective = self._resolve_read_filter(filter)
-        total = await self.vector_store.count(effective)
+        total: int = await self.vector_store.count(effective)
         if include_stale:
             return total
         stale_filter = {**(effective or {}), "_stale": True}
-        stale = await self.vector_store.count(stale_filter)
+        stale: int = await self.vector_store.count(stale_filter)
         return total - stale
 
     async def clear(self, filter: dict[str, Any] | None = None) -> None:
@@ -2133,7 +2136,10 @@ class RAGKnowledgeBase(
         Returns:
             Number of chunks whose metadata was updated.
         """
-        return await self.vector_store.update_metadata_where(self._scope_for_write(filter), set_)
+        updated: int = await self.vector_store.update_metadata_where(
+            self._scope_for_write(filter), set_
+        )
+        return updated
 
     async def save(self) -> None:
         """Persist the vector store, when the store it holds can be persisted.

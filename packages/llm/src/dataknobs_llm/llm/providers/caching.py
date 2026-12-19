@@ -370,6 +370,9 @@ class CachingEmbedProvider(AsyncLLMProvider):
         await inner.close()           # caller closes inner
     """
 
+    #: The wrapped provider's own check, since it sends every request this serves.
+    enforces_allowed_destinations = True
+
     def __init__(self, inner: AsyncLLMProvider, cache: EmbeddingCache) -> None:
         super().__init__(inner.config)
         self._inner = inner

@@ -58,6 +58,10 @@ class RAGKnowledgeBaseConfig(StructuredConfig):
             forwarded to the embedding provider as a legacy flat passthrough.
             The provider validates it, and refuses by name a policy it cannot
             honour.
+        allowed_destinations: The hosts the embedder may send text to,
+            forwarded to the embedding provider as a legacy flat passthrough
+            (see ``LLMConfig.allowed_destinations``). It limits the embedder
+            only, not the vector store.
         chunking: Chunking config forwarded to ``create_chunker``.
         merger: Optional chunk-merger config (raw mapping projected onto
             ``MergerConfig``).
@@ -87,7 +91,8 @@ class RAGKnowledgeBaseConfig(StructuredConfig):
     #
     # Only the *nested* ``embedding`` dict is validated. The legacy flat
     # passthroughs (``embedding_provider`` / ``embedding_model`` / ``dimensions``
-    # / ``api_base`` / ``api_key`` / ``embedding_overflow``) are intentionally left unvalidated: they are
+    # / ``api_base`` / ``api_key`` / ``embedding_overflow`` / ``allowed_destinations``) are
+    # intentionally left unvalidated: they are
     # legacy and slated for removal, and lack a ``provider`` discriminator to
     # resolve on. A config using only flat keys has an empty nested ``embedding``
     # → ``validate()`` skips it (empty-section rule), so no false positive.
@@ -104,6 +109,7 @@ class RAGKnowledgeBaseConfig(StructuredConfig):
     api_base: str | None = None
     api_key: str | None = None
     embedding_overflow: EmbeddingOverflow | None = None
+    allowed_destinations: list[str] | None = None
     chunking: dict[str, Any] = field(default_factory=dict)
     merger: dict[str, Any] | None = None
     formatter: dict[str, Any] | None = None

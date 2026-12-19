@@ -127,7 +127,8 @@ class LLMResource(BaseResourceProvider):
             model: Model name/identifier.
             api_key: API key for commercial providers.
             endpoint: Custom endpoint URL.
-            **config: Additional configuration.
+            **config: Additional configuration. ``dimensions`` and
+                ``allowed_destinations`` reach the provider's ``LLMConfig``.
         """
         super().__init__(name, config)
 
@@ -389,6 +390,7 @@ class LLMResource(BaseResourceProvider):
             api_key=self.api_key,
             api_base=self.endpoint,
             dimensions=self.config.get("dimensions"),
+            allowed_destinations=self.config.get("allowed_destinations"),
         )
 
     def _sync_provider(self, model: str | None = None) -> SyncProviderAdapter:
@@ -729,6 +731,9 @@ class AsyncLLMResource(LLMResource):
                 used directly. Useful for testing (with ``EchoProvider``) or
                 when the caller manages provider lifecycle externally.
             **config: Additional configuration (``requests_per_minute``, etc).
+                ``dimensions`` and ``allowed_destinations`` reach the
+                ``LLMConfig`` of the provider this builds. An
+                ``async_provider`` keeps its own.
         """
         # Call BaseResourceProvider directly (skip LLMResource._initialize_client)
         BaseResourceProvider.__init__(self, name, config)

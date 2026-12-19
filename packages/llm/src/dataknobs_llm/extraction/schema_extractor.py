@@ -308,6 +308,8 @@ class SchemaExtractor:
                 - temperature: Sampling temperature (default: 0.0)
                 - api_key: API key (if required)
                 - api_base: Custom API endpoint (optional)
+                - allowed_destinations: Hosts the text may be sent to
+                  (optional; see ``LLMConfig.allowed_destinations``)
                 - extraction_prompt: Custom prompt template (optional)
 
         Returns:
@@ -341,6 +343,9 @@ class SchemaExtractor:
             llm_config["api_key"] = config["api_key"]
         if config.get("api_base"):
             llm_config["api_base"] = config["api_base"]
+        # Not ``config.get(...)`` truth: an empty list is refused, not dropped.
+        if config.get("allowed_destinations") is not None:
+            llm_config["allowed_destinations"] = config["allowed_destinations"]
 
         # Create provider
         provider = cls._create_provider(llm_config)
@@ -664,12 +669,13 @@ class SchemaExtractor:
 
     def _parse_assumptions(
         self,
-        raw_assumptions: list[dict[str, Any]],
+        raw_assumptions: list[Any],
     ) -> list[ExtractedAssumption]:
         """Parse raw assumption dicts into ExtractedAssumption objects.
 
         Args:
-            raw_assumptions: List of assumption dicts from LLM response
+            raw_assumptions: The list the model sent, which need not hold only
+                dicts; anything else in it is skipped
 
         Returns:
             List of ExtractedAssumption objects

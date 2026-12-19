@@ -100,6 +100,7 @@ from dataknobs_llm.execution.parallel import (
 # Exceptions
 from dataknobs_llm.exceptions import (
     ContextLengthExceededError,
+    DestinationNotAllowedError,
     ResponseQueueExhaustedError,
     ToolsNotSupportedError,
 )
@@ -211,6 +212,7 @@ __all__ = [
     "TaskResult",
     # Exceptions
     "ContextLengthExceededError",
+    "DestinationNotAllowedError",
     "ResponseQueueExhaustedError",
     "ToolsNotSupportedError",
     # Testing utilities

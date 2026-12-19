@@ -101,7 +101,9 @@ from dataknobs_common.exceptions import (
     ValidationError,
 )
 from dataknobs_common.structured_config import StructuredConfig
-from dataknobs_llm.exceptions import ContextLengthExceededError
+from dataknobs_llm.exceptions import ContextLengthExceededError, DestinationNotAllowedError
+from .destinations import check_allowed_destinations, destination_allowed
+from .server_info import LOCAL_HOP
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
@@ -986,6 +988,14 @@ class LLMConfig(StructuredConfig):
     api_key: str | None = None
     api_base: str | None = None  # Custom API endpoint
 
+    # The hosts this provider may send text to; ``None`` is no limit. Each entry
+    # is "local" (this machine), a host name or address, "*.example.com", or an
+    # IP range (``destinations.check_allowed_destinations``). Every host on a
+    # request's route (``LLMProvider.get_route``) must be covered, and a route
+    # that is not known is refused: ``DestinationNotAllowedError``, before
+    # anything is sent. Not a per-call override, so a call cannot widen it.
+    allowed_destinations: List[str] | None = None
+
     # Generation parameters — None means "not set, use provider default"
     temperature: float | None = None
     max_tokens: int | None = None
@@ -1098,7 +1108,8 @@ class LLMConfig(StructuredConfig):
     def __post_init__(self) -> None:
         """Refuse a setting here that no provider could act on.
 
-        An overflow policy, a ``response_format`` or a ``response_schema``.
+        An overflow policy, a ``response_format``, a ``response_schema`` or
+        ``allowed_destinations``.
 
         Checked here, when the config is built, so a typo fails where it was
         written rather than as a provider refusing an unknown policy on its
@@ -1110,9 +1121,13 @@ class LLMConfig(StructuredConfig):
             ValidationError: *embedding_overflow* is not one of
                 :data:`EMBEDDING_OVERFLOW_POLICIES`, *prompt_overflow* is not
                 one of :data:`PROMPT_OVERFLOW_POLICIES`, *response_format* is
-                not one of :data:`RESPONSE_FORMATS`, or *response_schema* is
-                not a non-empty mapping that serializes as JSON.
+                not one of :data:`RESPONSE_FORMATS`, *response_schema* is
+                not a non-empty mapping that serializes as JSON, or
+                *allowed_destinations* is empty or holds an entry that is not
+                in a form it takes.
         """
+        if self.allowed_destinations is not None:
+            check_allowed_destinations(self.allowed_destinations)
         if self.embedding_overflow not in EMBEDDING_OVERFLOW_POLICIES:
             raise ValidationError(
                 f"embedding_overflow must be one of "
@@ -1469,6 +1484,11 @@ def _is_config_field_kwarg(key: str, value: Any, fields: Iterable[str]) -> bool:
     return True
 
 
+#: The methods that send a caller's text, and the one that makes the client they
+#: send it with: what a provider's ``enforces_allowed_destinations`` speaks for.
+_SENDING_METHODS: frozenset[str] = frozenset({"initialize", "complete", "stream_complete", "embed"})
+
+
 class LLMProvider(ABC):
     """Base LLM provider interface."""
 
@@ -1518,6 +1538,17 @@ class LLMProvider(ABC):
     #: omission.
     _response_schema_supported: ClassVar[bool] = False
 
+    #: Whether this provider holds every request to
+    #: :attr:`LLMConfig.allowed_destinations`. ``False`` by default, so a
+    #: provider that does not say it does is refused at construction when a
+    #: limit is configured, rather than ignoring it. A provider that declares it
+    #: awaits :meth:`AsyncLLMProvider._check_start` in ``initialize`` and
+    #: :meth:`AsyncLLMProvider._check_route` in each method that sends.
+    #:
+    #: It speaks for the methods its class has. A subclass that overrides one in
+    #: :data:`_SENDING_METHODS` declares it again, or is refused the same way.
+    enforces_allowed_destinations: ClassVar[bool] = False
+
     #: The :data:`GENERATION_FIELDS` this provider's requests carry. All of
     #: them by default, so a provider that declares nothing is taken at its
     #: word; each built-in provider narrows it to what its request builder
@@ -1538,6 +1569,8 @@ class LLMProvider(ABC):
             prompt_builder: Optional prompt builder for integrated prompting
         """
         normalized = normalize_llm_config(config)
+        if normalized.allowed_destinations is not None:
+            self._require_destination_checks()
         self.config = normalized
         self.prompt_builder = prompt_builder
         # Read from the config given, not ``self.config``: a wrapper forwards
@@ -1559,6 +1592,34 @@ class LLMProvider(ABC):
         self._is_initialized = False
         self._is_closing = False
         self._in_flight: set[asyncio.Task[Any]] = set()
+
+    @classmethod
+    def _require_destination_checks(cls) -> None:
+        """Refuse a limit this class does not say it holds its requests to.
+
+        Raises:
+            ValidationError: :attr:`enforces_allowed_destinations` is false, or
+                was declared by a class whose sending methods are overridden
+                since.
+        """
+        if not cls.enforces_allowed_destinations:
+            raise ValidationError(
+                f"{cls.__name__} does not check where it sends text, so "
+                f"allowed_destinations would be ignored. Use a provider that does "
+                f"(enforces_allowed_destinations)."
+            )
+        for owner in cls.__mro__:
+            if "enforces_allowed_destinations" in vars(owner):
+                return
+            overridden = sorted(_SENDING_METHODS & vars(owner).keys())
+            if overridden:
+                raise ValidationError(
+                    f"{owner.__name__} overrides {', '.join(overridden)} and does not say "
+                    f"whether it still checks where it sends text, so allowed_destinations "
+                    f"might be ignored. If it calls the method it overrides, or awaits "
+                    f"_check_route() before it sends, set enforces_allowed_destinations = "
+                    f"True on {cls.__name__}."
+                )
 
     def unsent_config_fields(self, values: Mapping[str, Any]) -> list[str]:
         """The fields in *values* that are set and that this provider does not send.
@@ -2197,6 +2258,72 @@ class LLMProvider(ABC):
         """
         server = self.get_server_info()
         return (server.host,) if server is not None and server.host else None
+
+    # ---- Allowed destinations ---------------------------------------------
+
+    def _check_destinations(self, model: str | None = None) -> None:
+        """Refuse a request for *model* unless every host on its route is allowed.
+
+        Nothing is checked when ``allowed_destinations`` is not set. Read from
+        ``self.config``, never from a call's own config, so nothing given per
+        call can widen it.
+
+        Raises:
+            DestinationNotAllowedError: A host on the route is not allowed, or
+                the route is not known.
+        """
+        if self.config.allowed_destinations is None:
+            return
+        model = model or self.config.model
+        route = self.get_route(model)
+        if route is None:
+            raise DestinationNotAllowedError(
+                f"Not sent: where a request for {model!r} goes is not known, so it "
+                f"cannot be held to allowed_destinations. {self._unknown_route_reason(model)}",
+                model=model,
+            )
+        self._check_hops(model, route)
+
+    def _check_hops(self, model: str, hops: Iterable[str], *, sent: bool = False) -> None:
+        """Refuse the first of *hops* that ``allowed_destinations`` does not cover.
+
+        Args:
+            model: The model the request is for.
+            hops: The hosts, as :meth:`get_route` names them.
+            sent: Whether the text has already left: a reply naming the host
+                that made it. That is logged at ``ERROR``.
+        """
+        allowed = self.config.allowed_destinations
+        if allowed is None:
+            return
+        server = self.get_server_info()
+        in_process = server is None or server.host is None
+        for hop in hops:
+            # The hop of a provider with no server, not a machine named "local".
+            host = "localhost" if hop == LOCAL_HOP and in_process else hop
+            if not destination_allowed(host, allowed):
+                self._refuse_destination(model, hop, sent=sent)
+
+    def _refuse_destination(self, model: str, hop: str | None, *, sent: bool = False) -> NoReturn:
+        """Raise for one host outside ``allowed_destinations``, or one not named."""
+        allowed = self.config.allowed_destinations
+        where = "a server it does not name" if hop is None else repr(hop)
+        if sent:
+            message = (
+                f"A request for {model!r} was passed on to {where}, which is not in "
+                f"allowed_destinations {allowed}. The text has left; the reply is withheld."
+            )
+            logger.error("%s: %s", type(self).__name__, message)
+        else:
+            message = (
+                f"Not sent: a request for {model!r} would reach {where}, which is not in "
+                f"allowed_destinations {allowed}."
+            )
+        raise DestinationNotAllowedError(message, model=model, destination=hop, sent=sent)
+
+    def _unknown_route_reason(self, model: str) -> str:
+        """Why *model*'s route is not known, and what would settle it (hook)."""
+        return f"{type(self).__name__} does not say."
 
     def estimate_cost(self, response: "LLMResponse", model: str | None = None) -> float | None:
         """Estimate the USD cost of *response* from this provider's pricing.
@@ -3689,6 +3816,53 @@ class AsyncLLMProvider(LLMProvider, ConfigOverrideMixin):
     async def initialize(self) -> None:  # type: ignore[override]
         """Initialize the async LLM client."""
         self._is_initialized = True
+
+    async def _check_start(self) -> None:
+        """Refuse to start when the server itself is not allowed.
+
+        Called in ``initialize``, once the server's address is known, so that a
+        provider outside ``allowed_destinations`` fails there and not at its
+        first request. A route that is not known yet is left to the request: an
+        Ollama server's listing has not been read.
+
+        Raises:
+            DestinationNotAllowedError: After closing the client.
+        """
+        if self.config.allowed_destinations is None:
+            return
+        route = self.get_route()
+        if route is None:
+            server = self.get_server_info()
+            route = (server.host,) if server is not None and server.host else ()
+        try:
+            self._check_hops(self.config.model, route)
+        except DestinationNotAllowedError:
+            await self._close_client()
+            raise
+
+    async def _check_route(self, model: str | None = None) -> None:
+        """Refuse a request for *model* unless every host it reaches is allowed.
+
+        Each method that sends awaits this after its last other ``await`` and
+        before the request. A route that is not known is read again first, where
+        the provider can (:meth:`_reread_route`).
+
+        Raises:
+            DestinationNotAllowedError: As :meth:`_check_destinations`.
+        """
+        if self.config.allowed_destinations is None:
+            return
+        if self.get_route(model) is None:
+            await self._reread_route()
+        self._check_destinations(model)
+
+    async def _reread_route(self) -> None:
+        """Read again what :meth:`get_route` answers from (hook).
+
+        Called when a route is not known and a limit is set. A provider whose
+        answer comes from its server asks again, and bounds how often.
+        Default: nothing to ask.
+        """
 
     async def refresh_model_metadata(self) -> None:
         """Re-read every live source of model metadata now, ignoring its TTL.

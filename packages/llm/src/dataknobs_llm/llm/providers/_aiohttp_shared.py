@@ -17,7 +17,14 @@ transport-free (matching each provider's own lazy ``import aiohttp``).
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from dataknobs_llm.exceptions import DestinationNotAllowedError
+
+from ..server_info import split_endpoint
+
+if TYPE_CHECKING:
+    from ..base import LLMConfig
 
 logger = logging.getLogger(__name__)
 
@@ -74,4 +81,35 @@ async def raise_for_status_with_body(response: Any, *, body: str | None = None) 
         raise
 
 
-__all__ = ["raise_for_status_with_body"]
+def redirect_policy(config: LLMConfig) -> list[Any] | None:
+    """The ``trace_configs`` for a session that must stay where *config* allows.
+
+    ``aiohttp`` follows a redirect by sending the request again, body included,
+    to whichever host the server named. The provider checked the first host
+    only, so with ``allowed_destinations`` set a redirect is refused before it is
+    followed.
+
+    Returns:
+        ``None``, which is ``aiohttp``'s default, when no limit is set.
+    """
+    if config.allowed_destinations is None:
+        return None
+    import aiohttp
+
+    async def refuse(_session: Any, _context: Any, params: Any) -> None:
+        location = split_endpoint(params.response.headers.get("Location", ""))
+        host = location[1] if location is not None else None
+        raise DestinationNotAllowedError(
+            f"Not sent on: the server redirected a request to {host or 'another address'!r}, "
+            f"and a redirect is not followed when allowed_destinations is set. Point "
+            f"api_base at the address the server redirects to.",
+            model=config.model,
+            destination=host,
+        )
+
+    trace = aiohttp.TraceConfig()
+    trace.on_request_redirect.append(refuse)
+    return [trace]
+
+
+__all__ = ["raise_for_status_with_body", "redirect_policy"]

@@ -26,7 +26,7 @@ from ..model_profile import (
 )
 from ..profile_detection import ProfileDetectionMixin
 from ..server_info import ServerInfo
-from ._aiohttp_shared import raise_for_status_with_body
+from ._aiohttp_shared import raise_for_status_with_body, redirect_policy
 from dataknobs_llm.prompts import AsyncPromptBuilder
 
 if TYPE_CHECKING:
@@ -134,6 +134,9 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
     #: The generation settings its requests carry: what ``_build_hf_parameters`` reads.
     sent_config_fields = frozenset({"temperature", "max_tokens", "top_p"})
 
+    #: Every request is held to ``LLMConfig.allowed_destinations``.
+    enforces_allowed_destinations = True
+
     def __init__(
         self,
         config: Union[LLMConfig, "Config", Dict[str, Any]],
@@ -152,6 +155,7 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
     # here for that decision, not because this override is wrong.
     async def initialize(self) -> None:  # type: ignore[override]
         """Initialize HuggingFace client."""
+        await self._check_start()
         try:
             import aiohttp
 
@@ -162,6 +166,7 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
             self._session = aiohttp.ClientSession(
                 headers={"Authorization": f"Bearer {api_key}"},
                 timeout=aiohttp.ClientTimeout(total=self.config.timeout),
+                trace_configs=redirect_policy(self.config),
             )
             self._is_initialized = True
         except ImportError as e:
@@ -326,6 +331,7 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
             "parameters": self._build_hf_parameters(runtime_config),
         }
 
+        await self._check_route(runtime_config.model)
         try:
             async with self._session.post(url, json=payload) as response:
                 await raise_for_status_with_body(response)
@@ -404,6 +410,7 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
         url = f"{self.base_url}/{self.config.model}"
         payload = {"inputs": texts}
 
+        await self._check_route()
         embeddings: List[List[float]]
         try:
             async with self._session.post(url, json=payload) as response:

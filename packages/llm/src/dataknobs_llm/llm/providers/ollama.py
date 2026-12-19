@@ -95,6 +95,7 @@ import json
 import logging
 import os
 import re
+import time
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -130,7 +131,7 @@ from ..model_profile import (
 from ..profile_detection import ProfileDetectionMixin
 from ..server_info import ServerInfo, split_endpoint
 from dataknobs_llm.exceptions import ContextLengthExceededError, ToolsNotSupportedError
-from ._aiohttp_shared import raise_for_status_with_body
+from ._aiohttp_shared import raise_for_status_with_body, redirect_policy
 from dataknobs_llm.prompts import AsyncPromptBuilder
 
 if TYPE_CHECKING:
@@ -145,6 +146,11 @@ logger = logging.getLogger(__name__)
 # DynaBot.from_config()).  This is the standard workaround recommended by the
 # aiohttp documentation.
 _AIOHTTP_DRAIN_SECS = 0.25
+
+# With ``allowed_destinations`` set, how old the server's listing must be before
+# it is read again for a model it does not settle. A model pulled since is then
+# usable within this, and one that is simply absent does not cost a poll per call.
+_ROUTE_REREAD_SECS = 30.0
 
 
 def _split_tag(model: str) -> tuple[str, str | None]:
@@ -1141,9 +1147,13 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         self.base_url = llm_config.api_base or os.environ.get("OLLAMA_BASE_URL", default_url)
 
         # From the last metadata poll: the server's release, and the hosts each
-        # listed model is forwarded to, by canonical id.
+        # listed model is forwarded to, by canonical id. ``None`` is a listing
+        # not read, or not readable at the last attempt.
         self._server_version: str | None = None
-        self._onward_hosts: dict[str, tuple[str, ...] | None] = {}
+        self._onward_hosts: dict[str, tuple[str, ...] | None] | None = None
+        # When the listing was last asked for, and how many times.
+        self._listing_asked_at = 0.0
+        self._listing_asks = 0
 
         # Live-first model-metadata source: capabilities + context window +
         # availability from GET /api/tags (installed set) enriched per-model by
@@ -1219,6 +1229,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
     # here for that decision, not because this override is wrong.
     async def initialize(self) -> None:  # type: ignore[override]
         """Initialize Ollama client."""
+        await self._check_start()
         try:
             import aiohttp
 
@@ -1226,6 +1237,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             self._session = aiohttp.ClientSession(
                 connector=connector,
                 timeout=aiohttp.ClientTimeout(total=self.config.timeout or 30.0),
+                trace_configs=redirect_policy(self.config),
             )
 
             # Test connection and verify model availability
@@ -1316,12 +1328,19 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                         if isinstance(model, dict) and (name := model.get("name"))
                     }
         finally:  # also when the source's timeout cancels the read
-            self._onward_hosts = {
-                ollama_canonical_id(name): _ollama_onward(tag)
-                for name, tag in (listed or {}).items()
-            }
+            self._listing_asks += 1
+            self._listing_asked_at = time.monotonic()
             if listed is None:
-                self._server_version = None
+                self._onward_hosts = self._server_version = None
+            else:
+                onward_hosts: dict[str, tuple[str, ...] | None] = {}
+                for name, tag in listed.items():
+                    model_id, onward = ollama_canonical_id(name), _ollama_onward(tag)
+                    # Names that differ only in case share an id. Where they go
+                    # different ways, which one a request means is not known.
+                    if onward_hosts.setdefault(model_id, onward) != onward:
+                        onward_hosts[model_id] = None
+                self._onward_hosts = onward_hosts
         if listed is None:
             return []
         if not listed:
@@ -1389,8 +1408,48 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         since the server may forward one it has not listed.
         """
         here = super()._detect_route(config)
-        onward = self._onward_hosts.get(ollama_canonical_id(config.model))
+        onward = (self._onward_hosts or {}).get(ollama_canonical_id(config.model))
         return None if here is None or onward is None else here + onward
+
+    async def _reread_route(self) -> None:
+        """Ask for the server's listing again, unless it was read a moment ago.
+
+        At once after a failed read, which would otherwise leave every request
+        refused until the next poll is due. Callers waiting on one read share
+        its answer, whatever it is.
+        """
+        age = time.monotonic() - self._listing_asked_at
+        if self._onward_hosts is not None and age < _ROUTE_REREAD_SECS:
+            return
+        asks = self._listing_asks
+        await self._live_source.refresh_while(lambda: self._listing_asks == asks)
+
+    def _unknown_route_reason(self, model: str) -> str:
+        """Why the server's listing does not settle where *model* runs."""
+        if self._onward_hosts is None:
+            return (
+                "The server's model listing was not read: it could not be reached, or "
+                "options['model_metadata_live'] is off."
+            )
+        if ollama_canonical_id(model) in self._onward_hosts:
+            return (
+                "The server forwards this model without saying where, or lists two models "
+                "whose names differ only in case."
+            )
+        return "The server does not list this model."
+
+    def _check_reply_origin(self, data: Dict[str, Any], config: LLMConfig) -> None:
+        """Refuse a reply the server says was made somewhere not allowed.
+
+        The listing said otherwise, so the text has already left: the caller is
+        told, and is not handed the reply.
+        """
+        if self.config.allowed_destinations is None:
+            return
+        onward = _ollama_onward({key: data.get(key) for key in _OLLAMA_REMOTE_KEYS})
+        if onward is None:
+            self._refuse_destination(config.model, None, sent=True)
+        self._check_hops(config.model, onward, sent=True)
 
     def _profile_resolver(self, config: LLMConfig) -> LayeredModelProfileResolver:
         """Compose the Ollama model-profile resolver for *config*.
@@ -1675,6 +1734,9 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
     # A schema is sent as the chat request's ``format``.
     _response_schema_supported = True
 
+    #: Every request is held to ``LLMConfig.allowed_destinations``.
+    enforces_allowed_destinations = True
+
     # ``/api/chat`` takes a ``truncate`` flag too, so both policies are honoured.
     _prompt_overflow_policies = frozenset({"refuse", "truncate"})
 
@@ -1780,6 +1842,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         Yields:
             The accepted response, and the cut made to get it, if any.
         """
+        await self._check_route(config.model)
         truncating = self.prompt_overflow_policy(config) == "truncate"
         payload = self._build_chat_payload(
             config, messages, tools, stream=stream, truncate=False, extra=extra
@@ -1792,6 +1855,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                     return
                 refusal = await self._refused_chat(response, config, payload, truncating=truncating)
             payload = {**payload, "truncate": True}
+            await self._check_route(config.model)
             async with self._session.post(url, json=payload) as response:
                 if response.status >= 400:
                     # Nothing is left to cut to: a second overflow is raised as
@@ -1919,6 +1983,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             runtime_config, messages, tools, stream=False, extra=wire_extra
         ) as opened:
             data = await opened.response.json()
+            self._check_reply_origin(data, runtime_config)
 
         return self._parse_reply(data, runtime_config, opened)
 
@@ -1991,6 +2056,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 if not line:
                     continue
                 data = json.loads(line.decode("utf-8"))
+                self._check_reply_origin(data, runtime_config)
                 msg = data.get("message", {})
                 delta = msg.get("content") or ""
                 piece = msg.get("thinking") or ""
@@ -2103,6 +2169,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 data = await self._post_embed(text, truncate=True)
                 cut.append(position)
                 cut_to = max(cut_to, int(data.get("prompt_eval_count", 0)))
+            self._check_reply_origin(data, self.config)
             embeddings.append(data["embeddings"][0])
 
         self._warn_embedding_truncated(cut, cut_to)
@@ -2116,6 +2183,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         truncate. An overflow under ``truncate=False`` raises
         :class:`~dataknobs_llm.exceptions.ContextLengthExceededError`.
         """
+        await self._check_route()
         payload = {"model": self.config.model, "input": text, "truncate": truncate}
         try:
             async with self._session.post(f"{self.base_url}/api/embed", json=payload) as response:

@@ -28,6 +28,7 @@ def build_embedding_config(
     api_base: str | None = None,
     api_key: str | None = None,
     embedding_overflow: EmbeddingOverflow | None = None,
+    allowed_destinations: list[str] | None = None,
 ) -> dict[str, Any]:
     """Project typed embedding fields onto a ``create_embedding_provider`` dict.
 
@@ -35,18 +36,19 @@ def build_embedding_config(
     a nested ``embedding`` sub-dict (preferred) or the legacy flat
     ``embedding_provider`` / ``embedding_model`` keys. For the legacy flat
     form it also reads top-level ``api_base`` / ``api_key`` / ``dimensions`` /
-    ``embedding_overflow`` as passthroughs. Subsystem consumers that hold these values as typed
+    ``embedding_overflow`` / ``allowed_destinations`` as passthroughs. Subsystem consumers that hold these values as typed
     config fields call this to build the minimal dict — only set
     (non-``None``) keys are included, so the result matches the sparse raw
     dict the helper saw before structured-config adoption (forwarding
     ``dimensions=None`` etc. is avoided).
 
     The passthrough keys (``api_base`` / ``api_key`` / ``dimensions`` /
-    ``embedding_overflow``) are
+    ``embedding_overflow`` / ``allowed_destinations``) are
     only consumed by the helper's legacy-flat branch; when a nested
     ``embedding`` sub-dict is supplied the helper reads endpoint/key/dims
     from inside it, so any top-level values projected here are ignored —
-    matching the pre-adoption whole-dict behavior exactly.
+    matching the pre-adoption whole-dict behavior exactly. The exception is
+    ``allowed_destinations``, which the helper applies to a nested embedder too.
 
     ``store_dimensions`` closes the gap between a subsystem's two width
     knobs. A caller that builds **both** a vector store and an embedder —
@@ -80,6 +82,10 @@ def build_embedding_config(
             does with a text longer than its model's window, ``"refuse"`` or
             ``"truncate"``; see ``LLMConfig.embedding_overflow``. Validated
             where the provider's config is built, not here.
+        allowed_destinations: The hosts the embedder may send text to, in
+            either form; see
+            ``LLMConfig.allowed_destinations``. Validated where the
+            provider's config is built, not here.
 
     Returns:
         A dict containing only the keys whose values are not ``None``.
@@ -113,6 +119,8 @@ def build_embedding_config(
         config["api_key"] = api_key
     if embedding_overflow is not None:
         config["embedding_overflow"] = embedding_overflow
+    if allowed_destinations is not None:
+        config["allowed_destinations"] = allowed_destinations
     return config
 
 

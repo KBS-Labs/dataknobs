@@ -793,6 +793,9 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
     # A schema is sent as ``output_config.format`` (structured outputs).
     _response_schema_supported = True
 
+    #: Every request is held to ``LLMConfig.allowed_destinations``.
+    enforces_allowed_destinations = True
+
     def __init__(
         self,
         config: Union[LLMConfig, "Config", Dict[str, Any]],
@@ -867,8 +870,17 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 raise ValueError("Anthropic API key not provided")
 
             self._client = anthropic.AsyncAnthropic(
-                api_key=api_key, base_url=self.config.api_base, timeout=self.config.timeout
+                api_key=api_key,
+                base_url=self.config.api_base,
+                timeout=self.config.timeout,
+                # A redirect sends the text again, to a host the check never saw.
+                http_client=(
+                    None
+                    if self.config.allowed_destinations is None
+                    else anthropic.DefaultAsyncHttpxClient(follow_redirects=False)
+                ),
             )
+            await self._check_start()
             self._is_initialized = True
         except ImportError as e:
             raise ImportError(
@@ -1288,6 +1300,7 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if tools:
             api_kwargs["tools"] = self.adapter.adapt_tools(tools)
 
+        await self._check_route(runtime_config.model)
         # Make API call (400-retry recovery + vendor-error translation)
         response = await self._create_message(api_kwargs)
 
@@ -1344,6 +1357,7 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
         if tools:
             stream_kwargs["tools"] = self.adapter.adapt_tools(tools)
 
+        await self._check_route(runtime_config.model)
         # Stream API call. A rejected-param 400 fails on stream entry, before
         # any chunk is yielded, so the 400-retry safety net can recover it once
         # without risk of double-yielding; any other Anthropic error (on entry

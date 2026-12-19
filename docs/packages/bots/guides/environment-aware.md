@@ -13,7 +13,7 @@ Traditional bot configurations contain environment-specific details:
 llm:
   provider: ollama
   model: qwen3:8b
-  base_url: http://localhost:11434  # Only works locally
+  api_base: http://localhost:11434  # Only works locally
 
 conversation_storage:
   backend: sqlite
@@ -57,7 +57,7 @@ resources:
     default:
       provider: ollama
       model: qwen3:8b
-      base_url: http://localhost:11434
+      api_base: http://localhost:11434
   databases:
     conversations:
       backend: memory

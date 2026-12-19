@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A knowledge base's and a vector memory's flat embedding keys take
+  `allowed_destinations`**, the hosts the embedder may send text to, as
+  `build_embedding_config()` does. Every other section of a bot's config that
+  configures a provider hands its mapping to the provider whole, so it carries
+  the key already.
+
 - **`BotTestHarness.create(main_llm_config=...)`**: config fields for the
   harness's main `EchoProvider`, laid over its defaults. The harness replaces
   the provider `bot_config`'s `llm` section built, so settings there never
@@ -376,6 +382,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old default was the thing nobody had asked for.
 
 ### Documentation
+
+- **The guides and the example environment set a provider's address with
+  `api_base`.** They said `base_url`, which an `llm` section ignores, so a bot
+  configured from them called the provider's default address.
 
 - **The embedding-model table said `nomic-embed-text` was 384-wide.** It is
   768, as `dataknobs-llm`'s own provider guide states and as two other
@@ -754,6 +764,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `hatchling>=1.27`, which is where that metadata became expressible.
 
 ### Security
+
+- **A `heading_selection_config` that cannot be built is an error.** It was
+  logged as a warning and the bot's main LLM was used instead, so the query and
+  the headings could go to a provider the section was written to avoid. The
+  warning also logged the whole section, `api_key` included. A bot with a broken
+  section now raises when its sources are created: correct the section, or
+  remove it to use the main LLM.
 
 - Bumped minimum `aiohttp` requirement in the `http` extra from
   `>=3.14.3` to `>=3.14.4` to exclude versions affected by eight advisories
