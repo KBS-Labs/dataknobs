@@ -5,7 +5,7 @@
 
 :class:`ServerInfo` is what
 :meth:`~dataknobs_llm.llm.base.LLMProvider.get_server_info` answers. It is made
-to be recorded, so it never holds the credentials a URL can carry.
+to be recorded, so it leaves out a URL's user name, password, query and fragment.
 :func:`split_endpoint` reads the host out of a URL for it, and for the hops of
 :meth:`~dataknobs_llm.llm.base.LLMProvider.get_route`.
 """
@@ -27,8 +27,8 @@ def split_endpoint(url: str) -> tuple[str, str] | None:
     """The address in *url* without its secrets, and its host.
 
     A user name, password, query and fragment are dropped, since any of them
-    can carry a key. The host is lower-cased, and an IPv6 address loses its
-    brackets. A URL with no scheme (``"ollama.com:443"``) is read as an address.
+    can carry a key; the path is kept. The host is lower-cased and loses a
+    trailing dot, and an IPv6 address loses its brackets. A URL with no scheme (``"ollama.com:443"``) is read as an address.
 
     Returns:
         ``(endpoint, host)``, or ``None`` when *url* names no host that can be
@@ -36,7 +36,7 @@ def split_endpoint(url: str) -> tuple[str, str] | None:
     """
     try:
         parts = urlsplit(url if "://" in url else f"//{url}")
-        host, port = parts.hostname, parts.port
+        host, port = (parts.hostname or "").removesuffix("."), parts.port
     except ValueError:
         return None
     if not host:
@@ -60,7 +60,7 @@ class ServerInfo(StructuredConfig):
             OpenAI-compatible server is ``"openai"``; ``endpoint`` tells them
             apart.
         endpoint: The URL requests go to, with any user name, password, query
-            and fragment removed. ``None`` for a provider that answers in
+            and fragment removed. Its path is kept. ``None`` for a provider that answers in
             process, and for a URL that cannot be read.
         host: The endpoint's host, which is always derived from ``endpoint``
             when there is one.

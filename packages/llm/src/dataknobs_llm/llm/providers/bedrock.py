@@ -190,6 +190,34 @@ def _converse_placeable() -> frozenset[str]:
 # longer, so ``zai.glm-4.7`` is a base id.
 _PROFILE_PREFIX = re.compile(r"(?:[a-z]{2}(?:-gov)?|apac|global)\.(?=[^.]+\.)")
 
+# The vendor segments of the base model ids Bedrock serves. Read only to tell a
+# base id with a dot in its model name (``zai.glm-4.7``) from a profile id under
+# a geography not known here (``emea.anthropic.claude-...``). A vendor missing
+# from it costs a base id an extra hop, and never a profile its own.
+_BASE_ID_VENDORS = frozenset(
+    {
+        "ai21",
+        "amazon",
+        "anthropic",
+        "cohere",
+        "deepseek",
+        "google",
+        "luma",
+        "meta",
+        "minimax",
+        "mistral",
+        "moonshot",
+        "moonshotai",
+        "nvidia",
+        "openai",
+        "qwen",
+        "stability",
+        "twelvelabs",
+        "writer",
+        "zai",
+    }
+)
+
 # The host that serves a request AWS may send to another region. Which region
 # is not read from the id: AWS says not to rely on its geography for that.
 _ANY_REGION_HOP = "bedrock-runtime.*.amazonaws.com"
@@ -246,13 +274,15 @@ def _may_leave_region(model: str) -> bool:
     """Whether *model* may be served in a region other than the client's.
 
     True for a cross-region inference profile, and for anything that does not
-    say what it stands for: an application profile, a prompt router, or an id
-    with no vendor in it. A base model id, and an ARN of a model deployed in
+    say what it stands for: an application profile, a prompt router, an id with
+    no vendor in it, or one whose first segment may be a geography. A base
+    model id (``vendor.model``), and an ARN of a model deployed in
     one region, are served where they are called.
     """
     if model.startswith("arn:"):
         return _IN_REGION_ARN.match(model) is None
-    return "." not in model or _PROFILE_PREFIX.match(model) is not None
+    vendor, *rest = model.lower().split(".")
+    return len(rest) != 1 and not (rest and vendor in _BASE_ID_VENDORS)
 
 
 def _bedrock_heuristic(model: str) -> ModelProfile:

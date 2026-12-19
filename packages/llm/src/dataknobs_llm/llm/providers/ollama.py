@@ -475,21 +475,37 @@ def _text(value: Any) -> str | None:
 def _ollama_remote(sent: dict[str, Any]) -> dict[str, str]:
     """The server a model is forwarded to, and its name there, as *sent* says.
 
-    *sent* is a ``/api/tags`` entry or a ``/api/chat`` reply: the server puts
-    ``remote_host`` and ``remote_model`` in both, and leaves them out for a
-    model it runs itself.
+    *sent* is a ``/api/tags`` entry or a ``/api/chat`` reply. The server leaves
+    both fields out for a model it runs itself. The address is kept without any
+    credentials in it, since a build and a reply are recorded.
     """
-    return {key: value for key in _OLLAMA_REMOTE_KEYS if (value := _text(sent.get(key)))}
+    said = {key: value for key in _OLLAMA_REMOTE_KEYS if (value := _text(sent.get(key)))}
+    if "remote_host" in said:
+        address = split_endpoint(said.pop("remote_host"))
+        if address is not None:
+            said["remote_host"] = address[0]
+    return said
+
+
+def _ollama_cloud_name(model: str) -> bool:
+    """Whether the server forwards *model* for its name alone.
+
+    Ollama reads a ``cloud`` tag, or one ending ``-cloud``, as an instruction
+    to forward the request, and does not look at its own listing first.
+    """
+    tag = _split_tag(model.strip().lower())[1]
+    return tag is not None and (tag == "cloud" or tag.endswith("-cloud"))
 
 
 def _ollama_onward(tag: dict[str, Any]) -> tuple[str, ...] | None:
     """The hosts after this server for a model listed as *tag*; ``None`` if unreadable.
 
     Empty for a model the server runs itself. An entry that says the model is
-    forwarded without naming a host that can be read leaves the route unknown.
+    forwarded, or whose name does, without naming a host that can be read
+    leaves the route unknown.
     """
     if not any(tag.get(key) for key in _OLLAMA_REMOTE_KEYS):
-        return ()
+        return None if _ollama_cloud_name(str(tag.get("name"))) else ()
     remote = split_endpoint(_text(tag.get("remote_host")) or "")
     return None if remote is None else (remote[1],)
 
@@ -790,7 +806,7 @@ class OllamaAdapter(LLMAdapter):
             ``metadata["thinking"]`` is the message's ``thinking``, the
             reasoning the server took out of the answer, when there is any.
             ``metadata["remote_host"]`` and ``["remote_model"]`` say where the
-            reply was made, when the server forwarded the request.
+            reply was made, when the server says it forwarded the request.
 
         Raises:
             ValidationError: If a tool call carries arguments that are not,
@@ -1274,7 +1290,10 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
         The same poll keeps the server's release (:meth:`get_server_info`) and
         where each listed model is forwarded (:meth:`get_route`). Both are
-        replaced whole, so a model no longer listed has no route.
+        replaced whole, so a model no longer listed has no route. A poll that
+        cannot read the listing forgets both: the models' other facts are kept
+        through an outage, but an old route could say a request stays on a
+        server that now forwards it.
 
         The source drives this out-of-band (TTL-gated, per-loop-locked,
         ``refresh_timeout``-bounded), so the N+1 shape (one
@@ -1286,18 +1305,25 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         still contributes ``available=True`` (from ``/api/tags``) with unknown
         capabilities / context (the heuristic then supplies capabilities).
         """
-        async with self._session.get(f"{self.base_url}/api/tags") as response:
-            if response.status != 200:
-                return []
-            data = await response.json()
-        listed = {
-            name: model
-            for model in data.get("models", [])
-            if isinstance(model, dict) and (name := model.get("name"))
-        }
-        self._onward_hosts = {
-            ollama_canonical_id(name): _ollama_onward(tag) for name, tag in listed.items()
-        }
+        listed: dict[str, dict[str, Any]] | None = None
+        try:
+            async with self._session.get(f"{self.base_url}/api/tags") as response:
+                if response.status == 200:
+                    data = await response.json()
+                    listed = {
+                        name: model
+                        for model in data.get("models", [])
+                        if isinstance(model, dict) and (name := model.get("name"))
+                    }
+        finally:  # also when the source's timeout cancels the read
+            self._onward_hosts = {
+                ollama_canonical_id(name): _ollama_onward(tag)
+                for name, tag in (listed or {}).items()
+            }
+            if listed is None:
+                self._server_version = None
+        if listed is None:
+            return []
         if not listed:
             self._server_version = await self._read_server_version()
             return []

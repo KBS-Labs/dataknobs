@@ -20,6 +20,7 @@ until a test fills :attr:`VendorWireServer.ollama_tags` or
 
 from __future__ import annotations
 
+import asyncio
 import binascii
 import json
 import struct
@@ -57,6 +58,9 @@ class VendorWireServer:
     #: sends them (``name``, ``digest``, ``size``, ``details``). Mutable, so
     #: a test can re-pull a model between two reads.
     ollama_tags: list[dict[str, Any]] = field(default_factory=list)
+    #: How ``GET /api/tags`` fails: ``"refused"`` (a 500), ``"timeout"`` (an
+    #: answer after a second) or ``"malformed"`` (not the object it should be).
+    ollama_tags_failure: str | None = None
     #: What Ollama's ``POST /api/show`` answers for a model, by name. A model
     #: not named here gets a plain completion model's answer.
     ollama_show: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -354,6 +358,13 @@ async def start_vendor_wire_server() -> VendorWireServer:
     async def handle(request: web.Request) -> web.StreamResponse:
         path = request.path
         if path == "/api/tags":
+            failure = holder[0].ollama_tags_failure
+            if failure == "refused":
+                return web.json_response({"error": "unavailable"}, status=500)
+            if failure == "malformed":
+                return web.json_response(["not", "an", "object"])
+            if failure == "timeout":
+                await asyncio.sleep(1)
             return web.json_response({"models": holder[0].ollama_tags})
         if path == "/api/version" and holder[0].ollama_version is not None:
             return web.json_response({"version": holder[0].ollama_version})

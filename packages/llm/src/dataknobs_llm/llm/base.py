@@ -2130,7 +2130,8 @@ class LLMProvider(ABC):
         Read from the transport the provider built rather than its
         configuration: the OpenAI and Anthropic SDKs, and AWS's, take an
         address from the environment when the configuration gives none. The
-        record holds no credentials, so it can be stored::
+        record leaves out a URL's user name, password, query and fragment, so it
+        can be stored::
 
             await provider.refresh_model_metadata()   # for Ollama's version
             server = provider.get_server_info()
@@ -2169,7 +2170,7 @@ class LLMProvider(ABC):
 
         - **Ollama**: the server, then the host a cloud model is forwarded to.
           ``None`` until the model is in the server's listing, which is as
-          fresh as the last refresh.
+          fresh as the last refresh, and after a refresh that failed.
         - **Bedrock**: the endpoint, then ``"bedrock-runtime.*.amazonaws.com"``
           for a model another AWS region may serve: a cross-region inference
           profile, or an id that does not say what it stands for.

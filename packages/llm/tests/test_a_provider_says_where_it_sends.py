@@ -85,6 +85,21 @@ async def test_a_forwarded_model_says_where_it_runs(ollama: OllamaProvider) -> N
     assert (build.remote_host, build.remote_model) == (_CLOUD_HOST, "big")
 
 
+async def test_a_forwarding_address_is_recorded_without_its_credentials(
+    wire: VendorWireServer, ollama: OllamaProvider
+) -> None:
+    secret = "https://user:secret@cloud.example.com:443?key=secret"
+    wire.ollama_tags.append(_tag("keyed:1b", remote_host=secret, remote_model="keyed"))
+    wire.ollama_reply_fields = {"remote_host": secret}
+    await ollama.refresh_model_metadata()
+
+    build = ollama.get_model_build("keyed:1b")
+    assert build is not None
+    assert build.remote_host == "https://cloud.example.com:443"
+    reply = await _reply_metadata(ollama, stream=False)
+    assert reply["remote_host"] == "https://cloud.example.com:443"
+
+
 async def test_an_installed_model_names_no_other_server(ollama: OllamaProvider) -> None:
     await ollama.refresh_model_metadata()
 
@@ -199,6 +214,40 @@ async def test_a_route_the_listing_does_not_settle_is_unknown(
     assert ollama.get_route("absent:1b") is None
     assert ollama.get_route("odd:cloud") is None, "forwarded, to a server it does not name"
     assert ollama.get_route("bad:cloud") is None, "forwarded, to a name that cannot be read"
+
+
+@pytest.mark.parametrize("name", ["copy:cloud", "copy:20b-cloud", "Copy:CLOUD"])
+async def test_a_cloud_name_listed_without_a_host_is_unknown(
+    name: str, wire: VendorWireServer, ollama: OllamaProvider
+) -> None:
+    """The server forwards by the name alone, whatever its listing says."""
+    wire.ollama_tags.append(_tag(name))
+    await ollama.refresh_model_metadata()
+
+    assert ollama.get_route(name) is None
+
+
+@pytest.mark.parametrize("failure", ["refused", "timeout", "malformed"])
+async def test_a_refresh_that_fails_leaves_the_route_unknown(
+    failure: str, wire: VendorWireServer
+) -> None:
+    """An old answer may be wrong by now, and nothing tells the caller it is old."""
+    provider = _ollama(wire, options={"model_metadata_refresh_timeout": 0.3})
+    try:
+        await provider.refresh_model_metadata()
+        assert provider.get_route() == ("127.0.0.1",)
+
+        wire.ollama_tags_failure = failure
+        await provider.refresh_model_metadata()
+
+        assert provider.get_route() is None
+        assert _version(provider) is None
+
+        wire.ollama_tags_failure = None
+        await provider.refresh_model_metadata()
+        assert provider.get_route() == ("127.0.0.1",)
+    finally:
+        await provider.close()
 
 
 async def test_a_pinned_build_does_not_hide_a_forwarding_server(wire: VendorWireServer) -> None:
@@ -370,6 +419,7 @@ _ARN = "arn:aws:bedrock:us-west-2:123456789012:"
         "amazon.nova-lite-v1:0",
         "deepseek.v3.2",
         "zai.glm-4.7",
+        "newvendor.model-v1:0",
         "arn:aws:bedrock:us-west-2::foundation-model/amazon.nova-lite-v1:0",
         _ARN + "provisioned-model/abc",
         _ARN + "custom-model-deployment/abc",
@@ -397,6 +447,9 @@ async def test_a_model_served_in_its_own_region_has_one_hop(
         _ARN + "application-inference-profile/a1b2c3d4e5f6",
         _ARN + "default-prompt-router/anthropic.claude:1",
         "a1b2c3d4e5f6",
+        # A geography not known here is not read as a vendor.
+        "emea.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "latam.newvendor.model-v1:0",
     ],
 )
 async def test_a_model_another_region_may_serve_says_so(
@@ -449,6 +502,7 @@ def test_a_recorded_endpoint_carries_no_credentials() -> None:
     [
         ("http://[::1]:11434", "::1"),
         ("ollama.com:443", "ollama.com"),
+        ("https://Ollama.com.:443", "ollama.com"),
         ("http://10.2.3.4", "10.2.3.4"),
         ("http://user:secret@[bad", None),
         ("http://user:secret@example.com:port", None),

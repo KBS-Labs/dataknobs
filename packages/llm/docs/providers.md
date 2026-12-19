@@ -1201,27 +1201,32 @@ route = provider.get_route()              # ("localhost",), or None; pass a mode
 when unknown. The address is the one in use rather than the one configured: the
 OpenAI, Anthropic and AWS clients each read an endpoint from the environment when
 the configuration names none. `endpoint` has any user name, password, query and
-fragment removed, so the record can be stored.
+fragment removed, so the record can be stored. Its path is kept: if a gateway
+puts a key there, remove it before storing.
 
 **`None` means unknown, never "it stays here".** Ollama's route is `None` until
-the model is in the server's listing: before the first refresh, with
-`options["model_metadata_live"]` set to `False`, or for a model the server does
-not list. A host containing `*` is a pattern, and which host matching it answered
+the model is in the server's listing: before the first refresh, after one that
+failed, with `options["model_metadata_live"]` set to `False`, or for a model the
+server does not list. It is also `None` for a cloud name (`:cloud`, or a tag
+ending `-cloud`) listed without a host, since Ollama forwards by the name. The
+listing is as old as the last refresh, so refresh before relying on it. A host containing `*` is a pattern, and which host matching it answered
 is not known.
 
 **An Ollama model can run elsewhere.** A server lists cloud models beside the ones
 it runs, and forwards their requests. The build says so (`remote_host`,
-`remote_model`), and so does each reply that was forwarded, in
+`remote_model`), and so does a reply the server says it forwarded, in
 `metadata["remote_host"]` and `metadata["remote_model"]`, buffered and on a
-stream's final chunk. Neither key is present when the server answered itself. The
+stream's final chunk. A reply without them is not proof that the server answered
+itself: for a cloud name, Ollama may pass the cloud's reply on as it came. The
 route reads the server's listing even when `model_profile_overrides` pins a
 `build`.
 
 **A Bedrock model can run in another region.** That is what a cross-region
 inference profile is for (`us.anthropic...`, `global.anthropic...`). AWS says not
 to infer the regions from the id's prefix, so the route says only that it may be
-any. An application inference profile, a prompt router and an id naming no vendor
-are reported the same way, since the id does not say what it stands for.
+any. An application inference profile, a prompt router, an id naming no vendor and
+a dotted id starting with an unfamiliar name are reported the same way, since the
+id does not say what it stands for.
 
 **What cannot be seen from here:** a network proxy, an HTTP redirect, and a gateway
 that forwards a request without saying so.
