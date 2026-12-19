@@ -131,7 +131,7 @@ class ModelBuild(StructuredConfig):
 
 def is_thinking_value(value: object) -> bool:
     """Whether *value* can be a thinking control: a ``bool``, or a level's name."""
-    return isinstance(value, bool) or (isinstance(value, str) and bool(value))
+    return isinstance(value, bool) or (isinstance(value, str) and bool(value.strip()))
 
 
 @dataclass(frozen=True)

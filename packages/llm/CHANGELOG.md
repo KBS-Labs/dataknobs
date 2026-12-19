@@ -220,9 +220,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Ollama's `options["think"]` is sent as given, or refused by name.** It was
   coerced to a boolean, so `"low"` was sent as `true`, and so was `"false"`. Now a
-  level is sent as that level. A value that is neither a boolean nor a level's
-  name, a quoted boolean included, raises `ValidationError` when the provider is
-  built, and one the model is known not to take raises it before the request,
+  level is sent as that level. **A configuration may need changing:** a value
+  that is neither a boolean nor a level's name, such as `1` or a quoted
+  `"false"`, raises `ValidationError` when the provider is built; write `true` or
+  `false`. A value the model is known not to take raises it before the request,
   naming what the model takes. `False` is never refused, and nothing is refused
   for a model the server has not described.
 

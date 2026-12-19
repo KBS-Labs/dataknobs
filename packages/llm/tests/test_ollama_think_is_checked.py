@@ -116,6 +116,7 @@ class TestWhatTheServerReports:
             {"values": []},
             {"values": [1]},
             {"values": [""]},
+            {"values": [" "]},
             {"values": [False, None]},
         ],
     )
@@ -216,7 +217,7 @@ class TestWhatIsRefused:
             await _ask(_config(wire, "plain:1b"), config_overrides={"options": {"think": True}})
         assert _chats(wire) == []
 
-    @pytest.mark.parametrize("think", [1, 0, 1.5, "", ["low"], "true", "False"])
+    @pytest.mark.parametrize("think", [1, 0, 1.5, "", " ", ["low"], "true", "False"])
     def test_a_value_no_model_takes_fails_where_it_is_configured(self, think: Any) -> None:
         """A quoted boolean is the one to catch: ``"false"`` used to turn thinking on."""
         config = LLMConfig(provider="ollama", model="any", options={"think": think})
