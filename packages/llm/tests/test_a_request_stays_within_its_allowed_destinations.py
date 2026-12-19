@@ -522,6 +522,79 @@ async def test_a_reply_made_outside_the_limit_is_withheld(
     assert any("has left" in r.getMessage() for r in caplog.records if r.levelname == "ERROR")
 
 
+async def test_each_text_of_a_batch_is_checked(wire: VendorWireServer) -> None:
+    """One request per text, and the server may start forwarding between two."""
+    provider = _ollama(wire)
+    post = provider._post_embed
+
+    async def post_then_forward(text: str, *, truncate: bool) -> dict[str, Any]:
+        data = await post(text, truncate=truncate)
+        wire.ollama_tags[0]["remote_host"] = "https://ollama.com:443"
+        await provider.refresh_model_metadata()
+        return data
+
+    provider._post_embed = post_then_forward  # type: ignore[method-assign]
+    try:
+        with pytest.raises(DestinationNotAllowedError) as refused:
+            await provider.embed(["one", "two", "three"])
+    finally:
+        await provider.close()
+
+    assert refused.value.destination == "ollama.com"
+    assert [r.body["input"] for r in wire.requests if r.path == "/api/embed"] == ["one"]
+
+
+async def test_a_prompt_sent_again_is_checked_again(wire: VendorWireServer) -> None:
+    """``prompt_overflow="truncate"`` sends a refused prompt a second time."""
+    provider = _ollama(wire, prompt_overflow="truncate")
+    await provider.refresh_model_metadata()  # so the refusal answers the prompt
+    wire.refusals.append(
+        (
+            400,
+            {
+                "error": {
+                    "type": "exceed_context_size_error",
+                    "message": "the input length exceeds the context length",
+                    "n_prompt_tokens": 9,
+                    "n_ctx": 4,
+                }
+            },
+        )
+    )
+    refused_chat = provider._refused_chat
+
+    async def refuse_then_forward(*args: Any, **kwargs: Any) -> Any:
+        refusal = await refused_chat(*args, **kwargs)
+        wire.ollama_tags[0]["remote_host"] = "https://ollama.com:443"
+        await provider.refresh_model_metadata()
+        return refusal
+
+    provider._refused_chat = refuse_then_forward  # type: ignore[method-assign]
+    try:
+        with pytest.raises(DestinationNotAllowedError):
+            await provider.complete("hi")
+    finally:
+        await provider.close()
+    assert wire.prompts_sent_to == ["/api/chat"]
+
+
+@pytest.mark.parametrize("forwarded_first", [True, False])
+async def test_two_listed_names_the_lookup_cannot_tell_apart_are_not_a_known_route(
+    forwarded_first: bool, wire: VendorWireServer
+) -> None:
+    """Names are looked up without their case, so either entry may be the one meant."""
+    forwarded = {"name": "Foo:1b", "remote_host": "https://ollama.com:443", "remote_model": "f"}
+    both = [forwarded, {"name": "foo:1b"}]
+    wire.ollama_tags[:] = both if forwarded_first else both[::-1]
+    provider = _ollama(wire, "Foo:1b")
+    try:
+        with pytest.raises(DestinationNotAllowedError):
+            await provider.complete("hi")
+    finally:
+        await provider.close()
+    assert wire.prompts_sent_to == []
+
+
 # --------------------------------------------------------------------------
 # Bedrock: another region may serve the model
 # --------------------------------------------------------------------------
@@ -560,6 +633,42 @@ async def test_a_profile_needs_every_region_allowed(
     else:
         with pytest.raises(DestinationNotAllowedError, match="amazonaws"):
             await provider._check_route(model)
+
+
+@pytest.mark.parametrize("send", _SENDS)
+async def test_a_bedrock_endpoint_that_changed_since_the_start_is_refused(
+    send: _Send, wire: VendorWireServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each request makes a client, which reads the endpoint and region again."""
+    outside = await start_vendor_wire_server()
+    settings = _settings(wire)["bedrock"]
+    options = {k: v for k, v in settings["options"].items() if k != "endpoint_url"}
+    monkeypatch.setenv("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", wire.base_url)
+    provider = create_llm_provider(
+        {
+            "provider": "bedrock",
+            "model": settings["model"],
+            "options": options,
+            "allowed_destinations": ["127.0.0.1"],
+        }
+    )
+    try:
+        await send(provider)
+        assert len(wire.prompts_sent_to) == 1
+
+        monkeypatch.setenv(
+            "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+            outside.base_url.replace("127.0.0.1", "localhost"),
+        )
+        with pytest.raises(DestinationNotAllowedError) as refused:
+            await send(provider)
+    finally:
+        await provider.close()
+        await outside.server.close()
+
+    assert outside.prompts_sent_to == []
+    assert (refused.value.destination, refused.value.sent) == ("localhost", False)
+    assert refused.value.model == settings["model"]
 
 
 async def test_bedrock_with_no_region_is_refused_at_the_request(
@@ -612,6 +721,24 @@ def test_a_provider_that_does_not_check_refuses_a_limit() -> None:
     Unchecked(LLMConfig(provider="echo", model="m"))
     with pytest.raises(ValidationError, match="Unchecked"):
         Unchecked(LLMConfig(provider="echo", model="m", allowed_destinations=["local"]))
+
+
+@pytest.mark.parametrize("method", ["initialize", "complete", "stream_complete", "embed"])
+def test_a_subclass_that_sends_its_own_way_says_again_that_it_checks(method: str) -> None:
+    """The built-in's word covers the built-in's methods, not their replacements."""
+
+    async def own(self: Any, *args: Any, **kwargs: Any) -> Any: ...
+
+    limited = LLMConfig(provider="echo", model="m", allowed_destinations=["local"])
+    silent = type("Silent", (EchoProvider,), {method: own})
+    mixed = type("Mixed", (type("Mixin", (), {method: own}), EchoProvider), {})
+    for cls in (silent, mixed):
+        cls(LLMConfig(provider="echo", model="m"))
+        with pytest.raises(ValidationError, match=method):
+            cls(limited)
+
+    type("Says", (silent,), {"enforces_allowed_destinations": True})(limited)
+    type("Plain", (EchoProvider,), {"describe": own})(limited)
 
 
 async def test_a_wrapper_is_held_to_what_it_wraps(wire: VendorWireServer) -> None:

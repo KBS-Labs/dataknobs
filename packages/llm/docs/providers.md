@@ -1303,10 +1303,18 @@ An Ollama server in a private network, and one Bedrock region:
   `DestinationNotAllowedError`; OpenAI, Anthropic and Bedrock report the redirect
   as an `OperationError`. Bedrock needs an `aiobotocore` that accepts an
   `http_session_cls`, and raises `ConfigurationError` with one that does not.
+- **Set it when the provider is built.** A limit put on `provider.config` after
+  `initialize()` is checked at each request, but except for Bedrock the client
+  made without it still follows redirects.
+- **Bedrock is checked again as each request is sent.** Its client reads the
+  endpoint and region from the environment for every call, so a change there after
+  `initialize()` is refused too, unless the new host is allowed.
 - **No call can widen it.** `allowed_destinations` is refused in `config_overrides`
   and as a keyword, and a preset that carries it changes nothing.
 - **The limit is one provider's.** Give each its own: the chat model, the embedder,
-  an extractor, a workflow step.
+  an extractor, a workflow step. A provider you build and hand to something else
+  keeps its own limit: one set beside it, such as on an `AsyncLLMResource` given an
+  `async_provider`, is not applied.
 
 A reply is checked too: if an Ollama server says it passed the request to a host
 outside the list, the provider logs an `ERROR` and raises with `exc.sent` set to
@@ -1324,7 +1332,9 @@ network as well.
 A custom provider is refused at construction when a limit is set, unless it
 declares that it checks. To support one, set `enforces_allowed_destinations = True`,
 `await self._check_start()` in `initialize()`, and `await self._check_route(model)`
-just before each request it sends.
+just before each request it sends. A subclass of a built-in provider that overrides
+`initialize`, `complete`, `stream_complete` or `embed` is refused in the same way
+until it sets `enforces_allowed_destinations = True` itself.
 
 #### A model's reasoning
 

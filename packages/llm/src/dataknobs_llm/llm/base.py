@@ -1484,6 +1484,11 @@ def _is_config_field_kwarg(key: str, value: Any, fields: Iterable[str]) -> bool:
     return True
 
 
+#: The methods that send a caller's text, and the one that makes the client they
+#: send it with: what a provider's ``enforces_allowed_destinations`` speaks for.
+_SENDING_METHODS: frozenset[str] = frozenset({"initialize", "complete", "stream_complete", "embed"})
+
+
 class LLMProvider(ABC):
     """Base LLM provider interface."""
 
@@ -1539,6 +1544,9 @@ class LLMProvider(ABC):
     #: limit is configured, rather than ignoring it. A provider that declares it
     #: awaits :meth:`AsyncLLMProvider._check_start` in ``initialize`` and
     #: :meth:`AsyncLLMProvider._check_route` in each method that sends.
+    #:
+    #: It speaks for the methods its class has. A subclass that overrides one in
+    #: :data:`_SENDING_METHODS` declares it again, or is refused the same way.
     enforces_allowed_destinations: ClassVar[bool] = False
 
     #: The :data:`GENERATION_FIELDS` this provider's requests carry. All of
@@ -1561,12 +1569,8 @@ class LLMProvider(ABC):
             prompt_builder: Optional prompt builder for integrated prompting
         """
         normalized = normalize_llm_config(config)
-        if normalized.allowed_destinations is not None and not self.enforces_allowed_destinations:
-            raise ValidationError(
-                f"{type(self).__name__} does not check where it sends text, so "
-                f"allowed_destinations would be ignored. Use a provider that does "
-                f"(enforces_allowed_destinations)."
-            )
+        if normalized.allowed_destinations is not None:
+            self._require_destination_checks()
         self.config = normalized
         self.prompt_builder = prompt_builder
         # Read from the config given, not ``self.config``: a wrapper forwards
@@ -1588,6 +1592,34 @@ class LLMProvider(ABC):
         self._is_initialized = False
         self._is_closing = False
         self._in_flight: set[asyncio.Task[Any]] = set()
+
+    @classmethod
+    def _require_destination_checks(cls) -> None:
+        """Refuse a limit this class does not say it holds its requests to.
+
+        Raises:
+            ValidationError: :attr:`enforces_allowed_destinations` is false, or
+                was declared by a class whose sending methods are overridden
+                since.
+        """
+        if not cls.enforces_allowed_destinations:
+            raise ValidationError(
+                f"{cls.__name__} does not check where it sends text, so "
+                f"allowed_destinations would be ignored. Use a provider that does "
+                f"(enforces_allowed_destinations)."
+            )
+        for owner in cls.__mro__:
+            if "enforces_allowed_destinations" in vars(owner):
+                return
+            overridden = sorted(_SENDING_METHODS & vars(owner).keys())
+            if overridden:
+                raise ValidationError(
+                    f"{owner.__name__} overrides {', '.join(overridden)} and does not say "
+                    f"whether it still checks where it sends text, so allowed_destinations "
+                    f"might be ignored. If it calls the method it overrides, or awaits "
+                    f"_check_route() before it sends, set enforces_allowed_destinations = "
+                    f"True on {cls.__name__}."
+                )
 
     def unsent_config_fields(self, values: Mapping[str, Any]) -> list[str]:
         """The fields in *values* that are set and that this provider does not send.

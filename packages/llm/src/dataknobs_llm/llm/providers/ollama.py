@@ -1333,9 +1333,14 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             if listed is None:
                 self._onward_hosts = self._server_version = None
             else:
-                self._onward_hosts = {
-                    ollama_canonical_id(name): _ollama_onward(tag) for name, tag in listed.items()
-                }
+                onward_hosts: dict[str, tuple[str, ...] | None] = {}
+                for name, tag in listed.items():
+                    model_id, onward = ollama_canonical_id(name), _ollama_onward(tag)
+                    # Names that differ only in case share an id. Where they go
+                    # different ways, which one a request means is not known.
+                    if onward_hosts.setdefault(model_id, onward) != onward:
+                        onward_hosts[model_id] = None
+                self._onward_hosts = onward_hosts
         if listed is None:
             return []
         if not listed:
@@ -1427,7 +1432,10 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 "options['model_metadata_live'] is off."
             )
         if ollama_canonical_id(model) in self._onward_hosts:
-            return "The server forwards this model without saying where."
+            return (
+                "The server forwards this model without saying where, or lists two models "
+                "whose names differ only in case."
+            )
         return "The server does not list this model."
 
     def _check_reply_origin(self, data: Dict[str, Any], config: LLMConfig) -> None:
@@ -1847,6 +1855,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                     return
                 refusal = await self._refused_chat(response, config, payload, truncating=truncating)
             payload = {**payload, "truncate": True}
+            await self._check_route(config.model)
             async with self._session.post(url, json=payload) as response:
                 if response.status >= 400:
                     # Nothing is left to cut to: a second overflow is raised as
@@ -2147,7 +2156,6 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             )
 
         requested = self._requested_embedding_dimensions(kwargs)
-        await self._check_route()
 
         embeddings = []
         cut: list[int] = []
@@ -2175,6 +2183,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         truncate. An overflow under ``truncate=False`` raises
         :class:`~dataknobs_llm.exceptions.ContextLengthExceededError`.
         """
+        await self._check_route()
         payload = {"model": self.config.model, "input": text, "truncate": truncate}
         try:
             async with self._session.post(f"{self.base_url}/api/embed", json=payload) as response:

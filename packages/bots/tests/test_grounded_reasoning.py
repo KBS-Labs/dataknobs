@@ -10,6 +10,7 @@ from typing import Any, ClassVar
 
 import pytest
 
+from dataknobs_common.exceptions import DataknobsError
 from dataknobs_bots.knowledge.base import KnowledgeBase
 from dataknobs_bots.reasoning.grounded import (
     DEFAULT_PROVENANCE_TEMPLATE,
@@ -1278,6 +1279,36 @@ class TestSourceFactory:
         assert isinstance(source.topic_index, HeadingTreeIndex)
         # The dedicated heading selection LLM should be set
         assert source.topic_index._heading_selection_llm is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "broken",
+        [{"allowed_destinations": "local"}, {"provider": "no-such-provider"}],
+    )
+    async def test_a_heading_selection_llm_that_cannot_be_built_is_an_error(
+        self, broken: dict[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The main LLM is not used instead: it may send the query elsewhere."""
+        from dataknobs_bots.knowledge.sources.factory import create_source_from_config
+
+        config = GroundedSourceConfig(
+            source_type="vector_kb",
+            name="docs",
+            topic_index={
+                "type": "heading_tree",
+                "heading_selection_config": {
+                    "provider": "echo",
+                    "model": "test",
+                    "api_key": "a-secret",
+                    **broken,
+                },
+            },
+        )
+        with pytest.raises((ValueError, DataknobsError)):
+            await create_source_from_config(
+                config, knowledge_base=InMemoryKnowledgeBase(results=SAMPLE_KB_RESULTS)
+            )
+        assert "a-secret" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_vector_kb_source_without_topic_index(self) -> None:

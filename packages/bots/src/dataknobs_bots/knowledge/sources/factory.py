@@ -486,6 +486,8 @@ def _build_heading_selection_llm(config: Any) -> Any | None:
     a simple selection task.
 
     Returns ``None`` if no dedicated config is set (falls back to main LLM).
+    A config that cannot be built raises: the main LLM may send the query
+    somewhere the dedicated one was configured not to.
     """
     hs_config = getattr(config, "heading_selection_config", None)
     if not hs_config:
@@ -493,21 +495,13 @@ def _build_heading_selection_llm(config: Any) -> Any | None:
 
     from dataknobs_llm import create_llm_provider
 
-    try:
-        provider = create_llm_provider(hs_config)
-        logger.info(
-            "Built dedicated heading selection LLM: provider=%s, model=%s",
-            hs_config.get("provider"),
-            hs_config.get("model"),
-        )
-        return provider
-    except Exception:
-        logger.warning(
-            "Failed to build heading selection LLM from config %r, will fall back to main LLM",
-            hs_config,
-            exc_info=True,
-        )
-        return None
+    provider = create_llm_provider(hs_config)
+    logger.info(
+        "Built dedicated heading selection LLM: provider=%s, model=%s",
+        hs_config.get("provider"),
+        hs_config.get("model"),
+    )
+    return provider
 
 
 #: Options ``_create_database_source`` consumes itself. Every other key in

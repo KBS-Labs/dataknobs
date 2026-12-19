@@ -765,6 +765,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **A `heading_selection_config` that cannot be built is an error.** It was
+  logged as a warning and the bot's main LLM was used instead, so the query and
+  the headings could go to a provider the section was written to avoid. The
+  warning also logged the whole section, `api_key` included. A bot with a broken
+  section now raises when its sources are created: correct the section, or
+  remove it to use the main LLM.
+
 - Bumped minimum `aiohttp` requirement in the `http` extra from
   `>=3.14.3` to `>=3.14.4` to exclude versions affected by eight advisories
   fixed in 3.14.4 (highest CVSS 8.7: GHSA-2g87-pp6c-29x5). Five are in the

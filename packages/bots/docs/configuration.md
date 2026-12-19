@@ -648,6 +648,8 @@ knowledge_base:
 that configures one, such as `llm`, each `embedding` section, a `summary`
 memory's own `llm`, and a strategy's `extraction_config` or `summary_llm`. A
 section without it has no limit.
+A `QueryTransformer` you build yourself has no such key: give it a provider that
+has a limit, `QueryTransformer(config, provider=llm)`.
 It covers what is sent to models, not what a tool, a vector store or
 conversation storage sends.
 

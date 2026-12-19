@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-call setting can widen it. `create_embedding_provider` (in either form),
   `SchemaExtractor.from_config` and the FSM LLM resources carry it. A custom
   provider declares `enforces_allowed_destinations` to accept one, and is
-  refused at construction otherwise. Unset, nothing changes.
+  refused at construction otherwise; a subclass of a built-in provider that
+  overrides a sending method declares it again. Unset, nothing changes.
 
 - **`LLMStreamResponse.final_from(response, *, delta="")`: a stream's final
   chunk built from the whole answer.** It copies `model`, `usage`,

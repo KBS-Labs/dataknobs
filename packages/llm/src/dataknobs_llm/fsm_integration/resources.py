@@ -732,7 +732,8 @@ class AsyncLLMResource(LLMResource):
                 when the caller manages provider lifecycle externally.
             **config: Additional configuration (``requests_per_minute``, etc).
                 ``dimensions`` and ``allowed_destinations`` reach the
-                provider's ``LLMConfig``.
+                ``LLMConfig`` of the provider this builds. An
+                ``async_provider`` keeps its own.
         """
         # Call BaseResourceProvider directly (skip LLMResource._initialize_client)
         BaseResourceProvider.__init__(self, name, config)
