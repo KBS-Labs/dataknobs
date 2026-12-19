@@ -427,6 +427,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking: an LLM section with a key `LLMConfig` does not have is refused.**
+  This covers `llm`, a summary memory's `llm`, `summary_llm`,
+  `heading_selection_config`, a nested `embedding` section, `extraction_config`
+  (which also takes `extraction_prompt`), and an `llm_providers` resource any
+  of them references. Such a key used to be dropped. `base_url` is
+  the common one; the setting is `api_base`. The `dataknobs-llm` changelog has
+  the migration.
+
 - **Breaking: a wizard stage that lists tools under a strategy that never
   offers them is refused.** `grounded` replies from what it retrieves and
   offers the model no tools, so a stage listing `tools:` under it, by

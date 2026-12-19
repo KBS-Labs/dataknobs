@@ -138,6 +138,8 @@ def ollama_extractor_config(
         "provider": "ollama",
         "model": ollama_model,
         "temperature": 0.0,  # Deterministic for testing
+        # The server the readiness check probed, which need not be the default.
+        "api_base": f"http://{ollama_connection_params['host']}:{ollama_connection_params['port']}",
     }
 
 

@@ -871,7 +871,8 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
             self._client = anthropic.AsyncAnthropic(
                 api_key=api_key,
-                base_url=self.config.api_base,
+                # Empty is unset: the SDK would take "" as the address.
+                base_url=self.config.api_base or None,
                 timeout=self.config.timeout,
                 # A redirect sends the text again, to a host the check never saw.
                 http_client=(

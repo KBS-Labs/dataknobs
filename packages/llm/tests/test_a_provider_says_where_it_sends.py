@@ -321,6 +321,29 @@ async def test_an_sdk_address_defaults_to_the_vendor(
         await provider.close()
 
 
+@pytest.mark.parametrize(("cls", "kind", "variable", "default"), _SDK_PROVIDERS)
+async def test_an_empty_address_is_no_address(
+    cls: type[AsyncLLMProvider],
+    kind: str,
+    variable: str,
+    default: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``api_base: ${VAR:}`` with ``VAR`` unset is an empty string.
+
+    Both SDKs take an empty string as the address and build a client that
+    reaches nothing, where ``None`` gives the environment's or the vendor's.
+    """
+    monkeypatch.delenv(variable, raising=False)
+    config = LLMConfig(provider=kind, model="m", api_key="k", api_base="")
+    provider = cls(config)
+    await provider.initialize()
+    try:
+        assert provider.get_route() == (default,)
+    finally:
+        await provider.close()
+
+
 def test_huggingface_reports_its_address() -> None:
     provider = HuggingFaceProvider(
         LLMConfig(provider="huggingface", model="m", api_base="https://tgi.example.com/models")

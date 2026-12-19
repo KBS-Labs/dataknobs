@@ -15,6 +15,7 @@ decision has to be taken rather than arrived at.
 from __future__ import annotations
 
 import difflib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
@@ -301,6 +302,64 @@ class TestTheDeclarationItselfIsValidated:
 
                 # Missing ClassVar is the whole point of this case.
                 _UNKNOWN_KEYS: Literal["ignore", "raise"] = "raise"  # type: ignore[misc]
+
+
+@dataclass(frozen=True)
+class StrictWithHints(StrictConfig):
+    """Names the spellings other libraries use for its fields."""
+
+    port: int = 5432
+
+    _KEY_HINTS: ClassVar[Mapping[str, str]] = {"base_url": "host"}
+
+
+@dataclass(frozen=True)
+class StrictWithMoreHints(StrictWithHints):
+    """Adds one hint; must keep its base's."""
+
+    _KEY_HINTS: ClassVar[Mapping[str, str]] = {"socket": "port"}
+
+
+class TestAKnownForeignSpellingIsAnswered:
+    """``_KEY_HINTS``: a spelling too unlike the field for a near-miss search."""
+
+    def test_the_hint_is_offered_where_no_near_miss_exists(self) -> None:
+        assert not difflib.get_close_matches("base_url", ["connection_string", "host", "port"])
+        with pytest.raises(ValueError, match=r"'base_url' \(did you mean 'host'\?\)"):
+            StrictWithHints.from_dict({"base_url": "x"})
+
+    def test_the_spelling_stays_refused_and_unlisted(self) -> None:
+        assert not StrictWithHints.accepts("base_url")
+        with pytest.raises(ValueError) as excinfo:
+            StrictWithHints.from_dict({"base_url": "x"})
+        assert "Accepted keys: connection_string, host, port." in str(excinfo.value)
+
+    def test_a_subclass_adds_to_its_bases_hints(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            StrictWithMoreHints.from_dict({"base_url": "x", "socket": 1})
+        message = str(excinfo.value)
+        assert "'base_url' (did you mean 'host'?)" in message
+        assert "'socket' (did you mean 'port'?)" in message
+
+    def test_a_hint_naming_no_accepted_key_is_not_offered(self) -> None:
+        """Pointing at a key the class also refuses would send the caller in a circle."""
+
+        @dataclass(frozen=True)
+        class Stale(StrictConfig):
+            _KEY_HINTS: ClassVar[Mapping[str, str]] = {"base_url": "removed_field"}
+
+        with pytest.raises(ValueError) as excinfo:
+            Stale.from_dict({"base_url": "x"})
+        assert "removed_field" not in str(excinfo.value)
+
+    def test_a_hint_table_that_is_not_a_mapping_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="_KEY_HINTS"):
+
+            @dataclass(frozen=True)
+            class NotAMapping(StructuredConfig):
+                host: str = "localhost"
+
+                _KEY_HINTS: ClassVar[Any] = ("base_url", "host")
 
 
 class TestTheSuggestionIsUseful:

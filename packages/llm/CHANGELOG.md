@@ -258,6 +258,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model got the first step's address, key, temperature and every other setting.
   A provider is now reused only for an equal config.
 
+- **An empty `api_base` is no `api_base` for OpenAI and Anthropic.** An unset
+  `${VAR:}` gives an empty string, which both SDKs took as the server's address,
+  so every request failed. It now means the SDK's own default, as it already did
+  for Ollama and HuggingFace.
+
 - **A Bedrock embedding model is found behind every inference-profile prefix.**
   Only `us.`, `eu.`, `apac.` and `us-gov.` were known, so `embed()` refused
   a model under a newer one (`global.cohere.embed-v4:0`) as unsupported.
@@ -542,6 +547,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synchronous helpers still answer over it.
 
 ### Changed
+
+- **Breaking: a key `LLMConfig` does not have is refused.** `from_dict`, and so
+  `create_llm_provider`, `LLMProviderFactory`, `normalize_llm_config`, a nested
+  `embedding` section and a provider built from a mapping, raises
+  `ConfigFieldError` (a `ValueError`) naming the key and the likely field. It
+  used to be dropped: a misspelt `allowed_destinations` was no limit, and
+  `base_url` left requests going to the default server. `type`, `name`,
+  `factory`, `class` and `backend` still pass. To migrate: rename `base_url` or
+  `endpoint` to `api_base`, lift the `LLMConfig` fields out of a nested
+  `parameters:` block to the top level, and delete any other key the error
+  names, which had no effect.
+  **A renamed key starts working**, so check the value it holds.
+
+- **Breaking: `SchemaExtractor.from_config` passes on every setting, and
+  refuses a key that is neither `extraction_prompt` nor an `LLMConfig` field.**
+  It read six and dropped the rest, so `max_tokens`, `timeout` or `options` in
+  an extraction config did nothing. They now take effect. It also builds any
+  registered provider, where it knew four; an unregistered one is still a
+  `ValueError`, now worded "Unknown provider".
 
 - **Streamed `model` is the model that answered.** OpenAI and Anthropic
   streams name the dated snapshot that served an alias, as `complete` already

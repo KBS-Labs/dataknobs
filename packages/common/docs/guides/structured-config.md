@@ -194,7 +194,8 @@ which is a `ValueError`, so an `except ValueError` around `from_dict` still
 catches it.
 
 The default is `"ignore"`, so nothing changes for a class that does not opt
-in. Every `dataknobs_data` backend config opts in via `DatabaseConfig`.
+in. Every `dataknobs_data` backend config opts in via `DatabaseConfig`, and
+`dataknobs_llm`'s `LLMConfig` opts in too.
 
 The check runs **after** `_normalize_dict`, so an alias that method
 translates is accepted. An alias it consumes without leaving behind is
@@ -228,6 +229,26 @@ runs on what the method returns, so a consumed key left in place is reported
 as unrecognised and a previously-working config starts failing. Every
 override in this repository does remove its keys; the base cannot enforce it,
 so it is a rule for the next one.
+
+Some wrong spellings are not near misses: another library's name for the same
+setting looks nothing like yours. Name those in `_KEY_HINTS`, and the refusal
+points at the right key. The spelling stays refused:
+
+```python
+@dataclass(frozen=True)
+class EndpointConfig(StructuredConfig):
+    api_base: str | None = None
+
+    _UNKNOWN_KEYS: ClassVar[Literal["ignore", "raise"]] = "raise"
+    _KEY_HINTS: ClassVar[Mapping[str, str]] = {"base_url": "api_base"}
+
+EndpointConfig.from_dict({"base_url": "http://db"})
+# ConfigFieldError: EndpointConfig does not accept 'base_url' (did you mean 'api_base'?).
+#                   Accepted keys: api_base.
+```
+
+`_KEY_HINTS` is merged across the MRO, and a hint naming a key the class does
+not accept is not offered.
 
 The object-graph layer's own vocabulary — `backend`, `class`, `factory`,
 `name`, `type` — is tolerated under `"raise"` without being declared, since
@@ -327,11 +348,11 @@ the field instead.
 
 ### Misdeclaring a policy is refused at class definition
 
-`_UNKNOWN_KEYS`, `_INPUT_KEYS`, `_SENSITIVE_FIELDS`, `_polymorphic_fields`
-and `_MAX_REDACT_DEPTH` are consumed directly — a bare `==`, a `frozenset`
-union, an `in` test, a `.items()` walk — so a wrong shape does not raise, it
-quietly means something else. `__init_subclass__` rejects each of the ways
-that happens:
+`_UNKNOWN_KEYS`, `_INPUT_KEYS`, `_KEY_HINTS`, `_SENSITIVE_FIELDS`,
+`_polymorphic_fields` and `_MAX_REDACT_DEPTH` are consumed directly — a bare
+`==`, a `frozenset` union, an `in` test, a `.items()` walk — so a wrong shape
+does not raise, it quietly means something else. `__init_subclass__` rejects
+each of the ways that happens:
 
 ```python
 _UNKNOWN_KEYS: ClassVar[str] = "Raise"          # ValueError: not a policy

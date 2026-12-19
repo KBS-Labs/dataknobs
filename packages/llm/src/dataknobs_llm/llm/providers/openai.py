@@ -474,11 +474,11 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         import json
         data = json.loads(response.content)
 
-        # With Azure OpenAI
+        # With Azure OpenAI: the model is the deployment's name
         azure_config = LLMConfig(
             provider="openai",
-            model="gpt-4",
-            api_base="https://your-resource.openai.azure.com/",
+            model="my-gpt4-deployment",
+            api_base="https://your-resource.openai.azure.com/openai/v1/",
             api_key="azure-key"
         )
 
@@ -553,7 +553,8 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
 
             self._client = openai.AsyncOpenAI(
                 api_key=api_key,
-                base_url=self.config.api_base,
+                # Empty is unset: the SDK would take "" as the address.
+                base_url=self.config.api_base or None,
                 timeout=self.config.timeout,
                 # A redirect sends the text again, to a host the check never saw.
                 http_client=(
