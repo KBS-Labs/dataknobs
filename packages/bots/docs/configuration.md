@@ -737,13 +737,14 @@ export ANTHROPIC_API_KEY=sk-ant-...
 
 ```yaml
 llm:
-  provider: azure_openai
-  model: gpt-4
+  provider: openai
+  model: my-gpt4-deployment  # The deployment's name
   api_key: ${AZURE_OPENAI_KEY}
-  api_base: ${AZURE_OPENAI_ENDPOINT}
-  api_version: "2023-05-15"
-  deployment_name: my-gpt4-deployment
+  api_base: https://your-resource.openai.azure.com/openai/v1/
 ```
+
+Azure OpenAI is reached through the `openai` provider, at the resource's
+`/openai/v1/` address. There is no `api_version` or `deployment_name` setting.
 
 ---
 

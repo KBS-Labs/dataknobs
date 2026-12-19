@@ -160,7 +160,8 @@ class AsyncLLMProvider(ABC):
 - OllamaProvider
 - OpenAIProvider
 - AnthropicProvider
-- AzureOpenAIProvider
+- HuggingFaceProvider
+- BedrockProvider
 
 ### 3. ConversationStorage
 
@@ -804,7 +805,7 @@ dataknobs-bots (This Package)
 **LLM Providers**:
 - OpenAI API
 - Anthropic API
-- Azure OpenAI
+- Azure OpenAI (through the `openai` provider)
 - Ollama (local)
 
 **Vector Stores**:

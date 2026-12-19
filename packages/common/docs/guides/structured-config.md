@@ -166,7 +166,7 @@ its `schema` key is the SQL namespace when it is a string and the declared
 fields otherwise, both of its hooks ask one predicate which it is, and a
 namespace given as `schema` wins over `schema_name` from either side.
 
-### Unknown-key policy (`_UNKNOWN_KEYS`, `_INPUT_KEYS`, `_KEY_HINTS`)
+### Unknown-key policy (`_UNKNOWN_KEYS`, `_INPUT_KEYS`)
 
 `from_dict` discards a key that matches no field. That is right when a
 config travels with the routing key that selected it, and wrong when every
