@@ -2161,6 +2161,7 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 data = await self._post_embed(text, truncate=True)
                 cut.append(position)
                 cut_to = max(cut_to, int(data.get("prompt_eval_count", 0)))
+            self._check_reply_origin(data, self.config)
             embeddings.append(data["embeddings"][0])
 
         self._warn_embedding_truncated(cut, cut_to)

@@ -232,7 +232,11 @@ provider = await create_embedding_provider({
 ```
 
 All keys in the `embedding` sub-dict other than `provider` and `model` are
-forwarded to the provider (e.g., `api_base`, `api_key`, `dimensions`).
+forwarded to the provider (e.g., `api_base`, `api_key`, `dimensions`). Keys
+beside the sub-dict are ignored, except
+[`allowed_destinations`](#keeping-text-within-a-boundary-allowed_destinations):
+it limits this embedder too, and stating a different one in each place is
+refused.
 
 **Legacy prefix format:**
 
@@ -1296,8 +1300,9 @@ An Ollama server in a private network, and one Bedrock region:
   outside the limit does not start.
 - **Redirects are not followed** while a limit is set, since the client would send
   the text again to a host nothing checked. Ollama and HuggingFace raise
-  `DestinationNotAllowedError`; OpenAI and Anthropic report the redirect as an
-  `OperationError`.
+  `DestinationNotAllowedError`; OpenAI, Anthropic and Bedrock report the redirect
+  as an `OperationError`. Bedrock needs an `aiobotocore` that accepts an
+  `http_session_cls`, and raises `ConfigurationError` with one that does not.
 - **No call can widen it.** `allowed_destinations` is refused in `config_overrides`
   and as a keyword, and a preset that carries it changes nothing.
 - **The limit is one provider's.** Give each its own: the chat model, the embedder,

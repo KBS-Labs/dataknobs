@@ -47,7 +47,8 @@ def build_embedding_config(
     only consumed by the helper's legacy-flat branch; when a nested
     ``embedding`` sub-dict is supplied the helper reads endpoint/key/dims
     from inside it, so any top-level values projected here are ignored —
-    matching the pre-adoption whole-dict behavior exactly.
+    matching the pre-adoption whole-dict behavior exactly. The exception is
+    ``allowed_destinations``, which the helper applies to a nested embedder too.
 
     ``store_dimensions`` closes the gap between a subsystem's two width
     knobs. A caller that builds **both** a vector store and an embedder —
@@ -81,8 +82,8 @@ def build_embedding_config(
             does with a text longer than its model's window, ``"refuse"`` or
             ``"truncate"``; see ``LLMConfig.embedding_overflow``. Validated
             where the provider's config is built, not here.
-        allowed_destinations: Legacy flat passthrough for the hosts the
-            embedder may send text to; see
+        allowed_destinations: The hosts the embedder may send text to, in
+            either form; see
             ``LLMConfig.allowed_destinations``. Validated where the
             provider's config is built, not here.
 

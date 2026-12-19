@@ -412,7 +412,7 @@ async def start_vendor_wire_server() -> VendorWireServer:
                 "last_id": None,
             }
         elif path == "/api/embed":
-            answer = {"embeddings": [[1.0, 0.0]]}
+            answer = {"embeddings": [[1.0, 0.0]], **holder[0].ollama_reply_fields}
         elif path.endswith("/embeddings"):
             answer = {"data": [{"embedding": [1.0, 0.0], "index": 0}], "model": model}
         elif path.startswith("/hf/") and isinstance(body.get("inputs"), list):

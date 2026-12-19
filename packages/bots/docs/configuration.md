@@ -1631,9 +1631,10 @@ knowledge_base:
 `embedding_base_url` is accepted as a legacy alias for a top-level
 `api_base`, and a top-level `api_base` wins when both are present.
 Prefer the nested form regardless: when an `embedding` section is
-configured, the embedder reads its endpoint, key, dimensions and
-`allowed_destinations` from inside it and the top-level passthroughs are not
-consulted at all.
+configured, the embedder reads its endpoint, key and dimensions from inside it
+and the top-level passthroughs are not consulted. `allowed_destinations` is the
+exception: one set at the top level limits the embedder in either form, and
+setting a different one in each place is refused.
 
 ### Context Injection Control
 

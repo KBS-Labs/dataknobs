@@ -359,6 +359,49 @@ _BEDROCK_RESOURCE_SOURCE = BundledResourceSource.from_resource(
 _BEDROCK_HEURISTIC_SOURCE = CallableModelMetadataSource("bedrock_heuristic", _bedrock_heuristic)
 
 
+class _NoRedirects:
+    """An ``aiohttp`` session whose requests do not follow a redirect."""
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+
+    async def request(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._session.request(*args, **{**kwargs, "allow_redirects": False})
+
+
+def _config_without_redirects(config: Any) -> Any:
+    """*config* for a client that reports a redirect instead of following it.
+
+    ``aiobotocore`` leaves ``aiohttp``'s default on, which sends the request
+    again, body included, to whichever host the server named. It has no setting
+    for that, so the client is given an HTTP session class that turns it off.
+
+    Raises:
+        ConfigurationError: The installed ``aiobotocore`` takes no HTTP session
+            class, or one this cannot adapt. Nothing would stop the redirect.
+    """
+    from aiobotocore.config import AioConfig
+    from botocore.config import Config
+
+    merged = AioConfig(getattr(config, "connector_args", None)).merge(config or Config())
+    # ``merge`` does not carry the class over, so it is read from *config*.
+    session_cls = getattr(config, "http_session_cls", getattr(merged, "http_session_cls", None))
+    if not isinstance(session_cls, type) or not hasattr(session_cls, "_get_session"):
+        raise ConfigurationError(
+            "allowed_destinations needs a Bedrock client that does not follow redirects, "
+            f"and this one cannot be told not to (HTTP session class: {session_cls!r}). "
+            "Upgrade aiobotocore, and leave http_session_cls at its default."
+        )
+
+    async def _get_session(self: Any, proxy_url: Any) -> _NoRedirects:
+        return _NoRedirects(await session_cls._get_session(self, proxy_url))
+
+    merged.http_session_cls = type(
+        f"NoRedirects{session_cls.__name__}", (session_cls,), {"_get_session": _get_session}
+    )
+    return merged
+
+
 class BedrockConverseAdapter(LLMAdapter):
     """Adapter for the Amazon Bedrock Converse API format.
 
@@ -876,6 +919,8 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
                     endpoint=client.meta.endpoint_url,
                     region=client.meta.region_name,
                 )
+        except ConfigurationError:
+            raise  # no request could be made either, and this says what to change
         except Exception as exc:
             logger.debug("Bedrock endpoint is not known: %s", exc)
             return None
@@ -916,10 +961,13 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 (``LLMConfig.timeout``) applied as the socket read timeout
                 (security rule 2). ``None`` defers to boto's default.
         """
-        return self._session_config.to_session_client_kwargs(
+        kwargs = self._session_config.to_session_client_kwargs(
             connect_timeout=_CONNECT_TIMEOUT_SECONDS,
             read_timeout=read_timeout,
         )
+        if self.config.allowed_destinations is not None:
+            kwargs["config"] = _config_without_redirects(kwargs.get("config"))
+        return kwargs
 
     def _stream_read_timeout(self) -> float | None:
         """Resolve the per-socket-read timeout for ``converse_stream``.

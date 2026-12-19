@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `dataknobs_llm`), raised by `initialize()` for a server outside the list and
   otherwise before the request. With a limit set, redirects are not followed,
   and an Ollama reply that says it was made outside the list is withheld. No
-  per-call setting can widen it. `create_embedding_provider`'s flat form,
+  per-call setting can widen it. `create_embedding_provider` (in either form),
   `SchemaExtractor.from_config` and the FSM LLM resources carry it. A custom
   provider declares `enforces_allowed_destinations` to accept one, and is
   refused at construction otherwise. Unset, nothing changes.

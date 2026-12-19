@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from dataknobs_common.exceptions import OperationError, ValidationError
+from dataknobs_common.exceptions import ConfigurationError, OperationError, ValidationError
 from dataknobs_common.testing import assert_structured_config_roundtrip
 from dataknobs_llm import DestinationNotAllowedError
 from dataknobs_llm.extraction import SchemaExtractor
@@ -35,7 +35,7 @@ from dataknobs_llm.llm.providers import (
     create_llm_provider,
 )
 from dataknobs_llm.llm.providers import ollama as ollama_module
-from dataknobs_llm.llm.providers.bedrock import BedrockProvider
+from dataknobs_llm.llm.providers.bedrock import BedrockProvider, _config_without_redirects
 from dataknobs_llm.llm.providers.echo import EchoProvider
 from dataknobs_llm.llm.providers.ollama import OllamaProvider
 from dataknobs_llm.testing import CapturingProvider
@@ -275,27 +275,71 @@ async def test_a_server_named_local_is_not_this_machine() -> None:
         await provider.initialize()
 
 
-@pytest.mark.parametrize("name", ["openai", "anthropic", "huggingface", "ollama"])
+@pytest.mark.parametrize("name", ["openai", "anthropic", "huggingface", "ollama", "bedrock"])
+@pytest.mark.parametrize("send", _SENDS)
 @pytest.mark.parametrize("limited", [True, False])
 async def test_a_redirect_is_not_followed_out(
-    limited: bool, name: str, wire: VendorWireServer
+    limited: bool, send: _Send, name: str, wire: VendorWireServer
 ) -> None:
     """The client would send the text again, to a host nothing checked."""
     outside = await start_vendor_wire_server()
     wire.redirect_to = outside.base_url.replace("127.0.0.1", "localhost")
     provider = _provider(wire, name, ["127.0.0.1"] if limited else None)
     try:
+        if not _sends(provider, send):
+            return
         if limited:
             with pytest.raises(OperationError):
-                await provider.complete("hi")
+                await send(provider)
         else:
-            await provider.complete("hi")
+            await send(provider)
     finally:
         await provider.close()
         await outside.server.close()
 
     assert len(wire.prompts_sent_to) == 1
     assert bool(outside.prompts_sent_to) is not limited
+
+
+async def test_a_bedrock_client_keeps_its_own_config_without_redirects() -> None:
+    """The config is rebuilt to turn redirects off, and loses nothing else."""
+    from aiobotocore.config import AioConfig
+
+    own = AioConfig(connector_args={"force_close": True}, read_timeout=7, user_agent_extra="acme")
+    config = _config_without_redirects(own)
+
+    assert (config.read_timeout, config.user_agent_extra) == (7, "acme")
+    assert config.connector_args["force_close"] is True
+    assert issubclass(config.http_session_cls, own.http_session_cls)
+    assert own.http_session_cls is AioConfig().http_session_cls, "the caller's is untouched"
+
+
+async def test_a_bedrock_client_that_would_follow_a_redirect_is_not_used(
+    wire: VendorWireServer,
+) -> None:
+    """Another HTTP session class has no seam to turn redirects off, so nothing is sent."""
+    from aiobotocore.config import AioConfig
+    from aiobotocore.httpxsession import HttpxSession
+
+    settings = _settings(wire)["bedrock"]
+    provider = create_llm_provider(
+        {
+            "provider": "bedrock",
+            "model": "m",
+            **settings,
+            "options": {
+                **settings["options"],
+                "extra_client_kwargs": {"config": AioConfig(http_session_cls=HttpxSession)},
+            },
+            "allowed_destinations": ["local"],
+        }
+    )
+    try:
+        with pytest.raises(ConfigurationError, match="does not follow redirects"):
+            await provider.complete("hi")
+    finally:
+        await provider.close()
+    assert wire.prompts_sent_to == []
 
 
 async def test_a_refused_redirect_names_the_host(wire: VendorWireServer) -> None:
@@ -447,7 +491,7 @@ async def test_calls_waiting_on_one_failed_poll_share_it(wire: VendorWireServer)
     assert wire.ollama_tags_asked == asked + 1
 
 
-@pytest.mark.parametrize("send", [_complete, _stream])
+@pytest.mark.parametrize("send", _SENDS)
 @pytest.mark.parametrize(
     ("fields", "destination"),
     [
@@ -596,6 +640,12 @@ async def _from_nested_embedding() -> Any:
     )
 
 
+async def _from_flat_beside_nested_embedding() -> Any:
+    return await create_embedding_provider(
+        {"embedding": {"provider": "echo", "model": "m"}, "allowed_destinations": ["local"]}
+    )
+
+
 async def _from_extractor() -> Any:
     return SchemaExtractor.from_config(
         {"provider": "echo", "model": "m", "allowed_destinations": ["local"]}
@@ -617,6 +667,7 @@ async def _from_sync_resource() -> Any:
     [
         _from_flat_embedding,
         _from_nested_embedding,
+        _from_flat_beside_nested_embedding,
         _from_extractor,
         _from_async_resource,
         _from_sync_resource,
@@ -628,3 +679,30 @@ async def test_every_way_to_configure_a_provider_carries_the_limit(
     """Each copies the keys it knows, and a limit it dropped would be no limit."""
     provider = await build()
     assert provider.config.allowed_destinations == ["local"]
+
+
+@pytest.mark.parametrize("inside", [["local"], None])
+async def test_a_limit_beside_an_embedding_section_may_repeat_it(inside: list[str] | None) -> None:
+    """``None`` inside states no limit, so it does not lift the one beside it."""
+    provider = await create_embedding_provider(
+        {
+            "embedding": {"provider": "echo", "model": "m", "allowed_destinations": inside},
+            "allowed_destinations": ["local"],
+        }
+    )
+    assert provider.config.allowed_destinations == ["local"]
+
+
+async def test_two_limits_that_disagree_are_refused() -> None:
+    """Either could be the stricter, so neither is chosen over the other."""
+    with pytest.raises(ValidationError, match="allowed_destinations"):
+        await create_embedding_provider(
+            {
+                "embedding": {
+                    "provider": "echo",
+                    "model": "m",
+                    "allowed_destinations": ["10.0.0.0/8"],
+                },
+                "allowed_destinations": ["local"],
+            }
+        )
