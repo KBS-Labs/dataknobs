@@ -3,6 +3,7 @@
 import dataclasses
 import pytest
 from datetime import datetime
+from dataknobs_common.exceptions import ConfigFieldError
 from dataknobs_common.structured_config import StructuredConfig
 from dataknobs_llm.llm.base import (
     LLMConfig,
@@ -162,18 +163,25 @@ def test_llm_config_from_dict_mode_string():
     assert isinstance(config.mode, CompletionMode)
 
 
-def test_llm_config_from_dict_filters_unknown_fields():
-    """Test from_dict filters out unknown attributes."""
+def test_llm_config_from_dict_refuses_unknown_fields():
+    """A key no field reads is refused by name, never dropped."""
     config_dict = {
         "provider": "openai",
         "model": "gpt-4",
-        "unknown_field": "should_be_ignored",
+        "unknown_field": "refused",
         "another_unknown": 123,
     }
-    config = LLMConfig.from_dict(config_dict)
-    assert config.provider == "openai"
-    assert config.model == "gpt-4"
-    # Unknown fields should be filtered without error
+    with pytest.raises(ConfigFieldError) as excinfo:
+        LLMConfig.from_dict(config_dict)
+    assert excinfo.value.context["unknown"] == ["another_unknown", "unknown_field"]
+
+
+def test_llm_config_from_dict_takes_the_keys_that_select_a_config():
+    """Routing keys travel beside a config and are not settings."""
+    config = LLMConfig.from_dict(
+        {"provider": "openai", "model": "gpt-4", "type": "llm", "name": "main", "factory": "llm"}
+    )
+    assert config == LLMConfig(provider="openai", model="gpt-4")
 
 
 def test_llm_config_to_dict_basic():

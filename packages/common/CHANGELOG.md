@@ -618,6 +618,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`StructuredConfig._KEY_HINTS`: what a refused spelling meant.** A class with
+  `_UNKNOWN_KEYS = "raise"` maps another library's name for a setting to its
+  own (`{"base_url": "api_base"}`), and the refusal suggests it where no near
+  miss would be found. The spelling stays refused. Merged across the MRO.
 - **`make_elasticsearch_corpus`, a seeded Elasticsearch index that tests which
   only read share.** `corpus(name, seed)` seeds the index once per test module
   and name, refreshes it once, and returns the same config to every later

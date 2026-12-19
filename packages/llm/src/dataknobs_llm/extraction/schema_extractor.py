@@ -303,20 +303,21 @@ class SchemaExtractor:
 
         Args:
             config: Configuration dict with:
-                - provider: Provider name (openai, anthropic, ollama, echo)
-                - model: Model name
+                - provider: Any registered provider name (required)
+                - model: Model name (default: ``"default"``)
                 - temperature: Sampling temperature (default: 0.0)
-                - api_key: API key (if required)
-                - api_base: Custom API endpoint (optional)
-                - allowed_destinations: Hosts the text may be sent to
-                  (optional; see ``LLMConfig.allowed_destinations``)
                 - extraction_prompt: Custom prompt template (optional)
+                - any other ``LLMConfig`` setting (``api_key``,
+                  ``api_base``, ``max_tokens``, ``options``,
+                  ``allowed_destinations``, ...)
 
         Returns:
             Configured SchemaExtractor instance
 
         Raises:
-            ValueError: If provider is not specified or unsupported
+            ValueError: If provider is not specified or not registered
+            ConfigFieldError: If a key is neither ``extraction_prompt`` nor
+                one ``LLMConfig`` reads (a ``ValueError`` too)
 
         Example:
             ```python
@@ -331,23 +332,11 @@ class SchemaExtractor:
         if not provider_name:
             raise ValueError("provider is required in extraction config")
 
-        # Build LLM config
-        llm_config = {
-            "provider": provider_name,
-            "model": config.get("model", "default"),
-            "temperature": config.get("temperature", 0.0),
-        }
+        # Everything else is the provider's, so ``LLMConfig`` accepts or
+        # refuses it. Picking keys out here would drop the rest unseen.
+        llm_config = {"model": "default", "temperature": 0.0, **config}
+        llm_config.pop("extraction_prompt", None)
 
-        # Add optional config values
-        if config.get("api_key"):
-            llm_config["api_key"] = config["api_key"]
-        if config.get("api_base"):
-            llm_config["api_base"] = config["api_base"]
-        # Not ``config.get(...)`` truth: an empty list is refused, not dropped.
-        if config.get("allowed_destinations") is not None:
-            llm_config["allowed_destinations"] = config["allowed_destinations"]
-
-        # Create provider
         provider = cls._create_provider(llm_config)
 
         return cls(
@@ -381,28 +370,11 @@ class SchemaExtractor:
             AsyncLLMProvider instance
 
         Raises:
-            ValueError: If provider type is unsupported
+            ValueError: If the provider is not registered
         """
-        provider_name = llm_config["provider"]
+        from dataknobs_llm.llm.providers import create_llm_provider
 
-        if provider_name == "echo":
-            from dataknobs_llm.llm.providers.echo import EchoProvider
-
-            return EchoProvider(llm_config)
-        elif provider_name == "ollama":
-            from dataknobs_llm.llm.providers.ollama import OllamaProvider
-
-            return OllamaProvider(llm_config)
-        elif provider_name == "openai":
-            from dataknobs_llm.llm.providers.openai import OpenAIProvider
-
-            return OpenAIProvider(llm_config)
-        elif provider_name == "anthropic":
-            from dataknobs_llm.llm.providers.anthropic import AnthropicProvider
-
-            return AnthropicProvider(llm_config)
-        else:
-            raise ValueError(f"Unsupported provider: {provider_name}")
+        return create_llm_provider(llm_config)
 
     async def extract(
         self,

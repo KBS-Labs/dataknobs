@@ -699,7 +699,6 @@ llm:
   api_key: ${OPENAI_API_KEY}  # Reference environment variable
   temperature: 0.7
   max_tokens: 2000
-  organization: ${OPENAI_ORG_ID}  # Optional
 ```
 
 **Supported Models:**
@@ -710,7 +709,7 @@ llm:
 **Environment Variables:**
 ```bash
 export OPENAI_API_KEY=sk-...
-export OPENAI_ORG_ID=org-...  # Optional
+export OPENAI_ORG_ID=org-...  # Optional; read by the OpenAI SDK, not a config key
 ```
 
 #### Anthropic
@@ -2050,7 +2049,7 @@ reasoning:
 **Configuration Options:**
 - `wizard_config` (string, required): Path to wizard YAML configuration file
 - `strict_validation` (bool): Enforce JSON Schema validation per stage (default: true)
-- `extraction_config` (dict): LLM configuration for extracting structured data from user input
+- `extraction_config` (dict): LLM configuration for extracting structured data from user input. Takes any `LLMConfig` setting, plus `extraction_prompt`; any other key is refused
 - `custom_functions` (dict): Custom Python functions for transition conditions
 - `hooks` (dict): Lifecycle hooks for stage transitions and completion
 

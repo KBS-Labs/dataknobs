@@ -957,7 +957,7 @@ class LLMConfig(StructuredConfig):
         config_dict = {
             "provider": "ollama",
             "model": "llama2",
-            "type": "llm",  # Config metadata (ignored)
+            "type": "llm",  # Selects the config, so it is not refused
             "temperature": 0.8
         }
         config = LLMConfig.from_dict(config_dict)
@@ -982,6 +982,18 @@ class LLMConfig(StructuredConfig):
     # as it masks interior *dict keys*, not substrings of a scalar string. Put
     # the secret in ``api_key``; do not embed credentials in ``api_base``.
     _SENSITIVE_FIELDS: ClassVar[frozenset[str]] = frozenset({"api_key"})
+
+    # A key no field reads is refused. Every setting here has a default that
+    # works, so a dropped one builds a provider that does something else: a
+    # misspelt ``allowed_destinations`` is no limit, and an unread endpoint
+    # sends every request to the default server.
+    _UNKNOWN_KEYS: ClassVar[Literal["ignore", "raise"]] = "raise"
+
+    # ``base_url`` is what the OpenAI and Anthropic SDKs call it, ``endpoint``
+    # what this package's FSM resources do.
+    _KEY_HINTS: ClassVar[Mapping[str, str]] = types.MappingProxyType(
+        {"base_url": "api_base", "endpoint": "api_base"}
+    )
 
     provider: str  # 'openai', 'anthropic', 'ollama', etc.
     model: str  # Model name/identifier
@@ -1095,10 +1107,9 @@ class LLMConfig(StructuredConfig):
     model_profile_overrides: Dict[str, Any] | None = None
 
     # ``from_dict`` / ``to_dict`` are inherited from ``StructuredConfig``:
-    #  - ``from_dict`` ignores unknown keys (so a dataknobs ``Config``'s
-    #    ``type`` / ``name`` / ``factory`` are dropped automatically) and
-    #    coerces the ``mode`` enum from its string value — exactly what the
-    #    old hand-rolled version did, with no per-class code.
+    #  - ``from_dict`` refuses a key no field reads (``_UNKNOWN_KEYS``
+    #    above), lets a dataknobs ``Config``'s ``type`` / ``name`` /
+    #    ``factory`` pass, and coerces the ``mode`` enum from its string value.
     #  - ``to_dict`` is the symmetric in-process projection (keeps ``Enum``
     #    members and round-trips). ``to_json_dict`` renders enums as their
     #    ``.value`` for a JSON-safe dict. Neither is redacted (display-only
@@ -1286,6 +1297,8 @@ def normalize_llm_config(config: Union["LLMConfig", Config, Dict[str, Any]]) -> 
         LLMConfig instance
 
     Raises:
+        ConfigFieldError: If the mapping lacks ``provider`` or ``model``, or
+            carries a key ``LLMConfig`` does not read
         TypeError: If config type is not supported
     """
     # Already an LLMConfig instance

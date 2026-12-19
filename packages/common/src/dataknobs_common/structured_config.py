@@ -263,6 +263,15 @@ def _accepted_keys(cls: type) -> frozenset[str]:
 
 
 @functools.cache
+def _key_hints(cls: type) -> Mapping[str, str]:
+    """The ``_KEY_HINTS`` declared anywhere in the MRO, the nearest class winning."""
+    merged: dict[str, str] = {}
+    for base in reversed(cls.__mro__):
+        merged.update(base.__dict__.get("_KEY_HINTS", {}))
+    return types.MappingProxyType(merged)
+
+
+@functools.cache
 def _required_fields(cls: type) -> tuple[str, ...]:
     """The init fields ``from_dict`` cannot leave out, sorted, computed once.
 
@@ -320,11 +329,20 @@ def _unknown_keys_message(cls: type, unknown: list[str], accepted: frozenset[str
     caller who wrote ``connection`` gets back a list containing
     ``connection_string`` and has to spot it; a per-key suggestion puts
     the answer beside the question.
+
+    A declared hint (``_KEY_HINTS``) is offered ahead of the near-miss search,
+    and only while it names a key the class accepts.
     """
     candidates = sorted(accepted)
+    hints = _key_hints(cls)
     parts: list[str] = []
     for key in unknown:
-        close = difflib.get_close_matches(key, candidates, n=1, cutoff=0.6)
+        hinted = hints.get(key)
+        close = (
+            [hinted]
+            if hinted in accepted
+            else difflib.get_close_matches(key, candidates, n=1, cutoff=0.6)
+        )
         if not close and key:
             # A short key scores poorly against a longer canonical one
             # (``conn`` against ``connection_string`` scores 0.38, under the
@@ -370,6 +388,7 @@ _POLICY_SHAPES: Mapping[str, str] = types.MappingProxyType(
     {
         "_UNKNOWN_KEYS": "policy",
         "_INPUT_KEYS": "names",
+        "_KEY_HINTS": "mapping",
         "_SENSITIVE_FIELDS": "names",
         "_polymorphic_fields": "mapping",
         "_MAX_REDACT_DEPTH": "depth",
@@ -1260,6 +1279,15 @@ class StructuredConfig:
     #: helpful message rather than a wrongly rejected config -- the
     #: declaration is for the error text, and fails safe when it lags.
     _INPUT_KEYS: ClassVar[frozenset[str]] = frozenset()
+
+    #: Spellings this class refuses, mapped to the accepted key each one
+    #: means: the name another library uses for the same setting, which no
+    #: near-miss search connects to it (``base_url`` for ``api_base``). Read
+    #: only when ``_UNKNOWN_KEYS`` is ``"raise"``, and only for the error
+    #: text; a spelling to *accept* is ``_normalize_dict``'s business.
+    #: Merged across the MRO, so a subclass declares only what it adds. A
+    #: hint naming a key the class does not accept is not offered.
+    _KEY_HINTS: ClassVar[Mapping[str, str]] = types.MappingProxyType({})
 
     #: Fields :meth:`fingerprint` leaves out: a callback that does not change
     #: what the config describes, say. Two configs differing only there then

@@ -35,6 +35,24 @@ response = await provider.complete(messages)
 Accepts `LLMConfig`, `Config`, or `dict`. Returns an uninitialized provider —
 call `await provider.initialize()` before use.
 
+### A key that is not a setting is refused
+
+A mapping may hold only `LLMConfig` fields. Any other key raises
+`ConfigFieldError` (a `ValueError`) naming it, the field it was probably meant
+to be, and every accepted key:
+
+```python
+create_llm_provider({"provider": "ollama", "model": "llama3.2",
+                     "base_url": "http://gpu:11434"})
+# ConfigFieldError: LLMConfig does not accept 'base_url' (did you mean 'api_base'?).
+#                   Accepted keys: allowed_destinations, api_base, api_key, ...
+```
+
+`type`, `name`, `factory`, `class` and `backend` may travel beside the settings:
+they select a config and are not read. A setting only one vendor has goes in
+`options`. The same rule holds for a nested `embedding` section and for
+`SchemaExtractor.from_config`, which takes `extraction_prompt` as well.
+
 ### Which of the two entry points to use
 
 `create_llm_provider()` and `LLMProviderFactory(is_async=...).create()` build
@@ -1260,9 +1278,8 @@ An Ollama server in a private network, and one Bedrock region:
 ```
 
 - **Unset is no limit.** An empty list, a bare string, a URL, a host with a port
-  and `"*"` are refused when the config is built. A misspelt *key* is not: like
-  any unknown key in an `LLMConfig` mapping it is ignored, so check
-  `provider.config.allowed_destinations`.
+  and `"*"` are refused when the config is built, and so is a misspelt key
+  ([above](#a-key-that-is-not-a-setting-is-refused)).
 - **A name is compared as written and never looked up.** `"10.0.0.0/8"` does not
   cover a host name that resolves into it, and `"local"` does not cover
   `host.docker.internal`.

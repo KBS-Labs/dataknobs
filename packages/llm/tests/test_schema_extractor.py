@@ -3,8 +3,10 @@
 import json
 
 import pytest
+from dataknobs_common.exceptions import ConfigFieldError
 
 from dataknobs_llm.extraction import ExtractionResult, SchemaExtractor
+from dataknobs_llm.llm.providers.bedrock import BedrockProvider
 from dataknobs_llm.llm.providers.echo import EchoProvider
 
 
@@ -491,8 +493,52 @@ class TestSchemaExtractorFromConfig:
         """Test error when provider is unsupported."""
         config = {"provider": "unsupported", "model": "test"}
 
-        with pytest.raises(ValueError, match="Unsupported provider"):
+        with pytest.raises(ValueError, match="Unknown provider: unsupported"):
             SchemaExtractor.from_config(config)
+
+    def test_from_config_refuses_a_key_no_setting_reads(self) -> None:
+        """A misspelt limit must not build an extractor with no limit."""
+        config = {"provider": "echo", "model": "test", "allowed_destination": ["local"]}
+
+        with pytest.raises(ConfigFieldError, match="did you mean 'allowed_destinations'"):
+            SchemaExtractor.from_config(config)
+
+    def test_from_config_carries_every_llm_setting(self) -> None:
+        """A setting ``LLMConfig`` has reaches the provider, whichever it is."""
+        extractor = SchemaExtractor.from_config(
+            {
+                "provider": "ollama",
+                "model": "test",
+                "api_base": "http://localhost:9",
+                "max_tokens": 64,
+                "timeout": 5.0,
+                "options": {"num_ctx": 4096},
+                "type": "llm_providers",
+            }
+        )
+
+        llm_config = extractor.provider.config
+        assert llm_config.api_base == "http://localhost:9"
+        assert llm_config.max_tokens == 64
+        assert llm_config.timeout == 5.0
+        assert llm_config.options == {"num_ctx": 4096}
+        assert llm_config.temperature == 0.0, "extraction's own default still applies"
+
+    def test_from_config_leaves_the_callers_mapping_alone(self) -> None:
+        config = {"provider": "echo", "model": "test", "extraction_prompt": "{text}"}
+        before = dict(config)
+
+        SchemaExtractor.from_config(config)
+
+        assert config == before
+
+    def test_from_config_takes_any_registered_provider(self) -> None:
+        """The provider registry decides, not a list kept here."""
+        extractor = SchemaExtractor.from_config(
+            {"provider": "bedrock", "model": "amazon.nova-lite-v1:0"}
+        )
+
+        assert isinstance(extractor.provider, BedrockProvider)
 
     def test_from_config_custom_prompt(self) -> None:
         """Test creating extractor with custom extraction prompt."""
