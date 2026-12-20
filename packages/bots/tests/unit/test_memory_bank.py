@@ -568,7 +568,7 @@ class TestWizardBankIntegration:
         self, conversation_manager: ConversationManager
     ) -> None:
         reasoning = _make_wizard_with_banks()
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
 
         # Add records to the bank
         reasoning._banks["ingredients"].add({"name": "flour"}, source_stage="collect")
@@ -587,7 +587,7 @@ class TestWizardBankIntegration:
 
         # Create fresh reasoning and restore
         reasoning2 = _make_wizard_with_banks()
-        state2 = reasoning2._get_wizard_state(conversation_manager)
+        state2 = await reasoning2._get_wizard_state(conversation_manager)
         assert state2.current_stage == state.current_stage
         assert reasoning2._banks["ingredients"].count() == 2
         records = reasoning2._banks["ingredients"].all()
@@ -597,7 +597,7 @@ class TestWizardBankIntegration:
     @pytest.mark.asyncio
     async def test_restart_clears_banks(self, conversation_manager: ConversationManager) -> None:
         reasoning = _make_wizard_with_banks()
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         reasoning._banks["ingredients"].add({"name": "flour"})
         assert reasoning._banks["ingredients"].count() == 1
 
@@ -629,7 +629,7 @@ class TestWizardBankIntegration:
         self, conversation_manager: ConversationManager
     ) -> None:
         reasoning = _make_wizard_with_banks()
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         reasoning._banks["ingredients"].add({"name": "flour"})
         await reasoning._save_wizard_state(conversation_manager, state)
 

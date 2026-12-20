@@ -112,6 +112,9 @@ def _build_navigator(
     )
     nav_settings = config.get("settings", {}).get("navigation", {})
 
+    async def _renew_artifact() -> None:
+        pass
+
     async def _fsm_step(
         state: WizardState,
         *,
@@ -151,7 +154,7 @@ def _build_navigator(
         get_banks=lambda: nav._banks,
         get_artifact=lambda: nav._artifact,
         get_catalog=lambda: nav._catalog,
-        renew_artifact=lambda: None,
+        renew_artifact=_renew_artifact,
         execute_fsm_step=_fsm_step,
         run_post_transition_lifecycle=_post_lifecycle,
         generate_stage_response=_gen_response,

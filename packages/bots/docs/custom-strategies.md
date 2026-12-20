@@ -359,9 +359,22 @@ def on_conversation_evicted(self, conversation_id: str) -> None:
 ```
 
 The call is error-isolated by the bot, so a raised exception is logged and does
-not break cache eviction. `WizardReasoning` uses this hook to close the memory
-bank databases owned by an evicted conversation; strategies without
+not break cache eviction. `WizardReasoning` uses this hook to drop an evicted
+conversation's memory banks and close its artifact catalog; strategies without
 per-conversation resources inherit the no-op and need no override.
+
+### `undo_to_checkpoint()` — Undoing a Turn
+
+`DynaBot.undo_last_turn()` awaits this once the conversation is back at the node
+it undoes to, and saves the conversation afterwards. Override it if a turn changes
+anything the conversation's own history does not hold. `checkpoint_node_id` is
+`None` for an undo of the first turn of a conversation with no system prompt. The
+default does nothing; `WizardReasoning` puts back its memory banks and artifact.
+
+```python
+async def undo_to_checkpoint(self, manager, checkpoint_node_id: str | None) -> None:
+    await self._notes.undo_to(manager.conversation_id, checkpoint_node_id)
+```
 
 ### Phased Turn Execution (`PhasedReasoningProtocol`)
 

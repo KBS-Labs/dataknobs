@@ -1953,6 +1953,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A process that never closes an `AsyncSQLiteDatabase` exits.** The connection's
+  worker thread kept the interpreter alive after the program had finished.
 - **`ChromaVectorStore` stays in process when the environment configures a
   Chroma server.** chromadb reads `CHROMA_API_IMPL` from the environment and
   from `.env`, so setting it to chromadb's HTTP client made the store connect to

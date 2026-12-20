@@ -131,7 +131,9 @@ from .wizard_types import (  # noqa: F401 — re-exports for backward compat
 if TYPE_CHECKING:
     from dataknobs_bots.bot.turn import ToolExecution
     from dataknobs_bots.prompts.resolver import PromptResolver
-    from dataknobs_data import SyncDatabase
+    from dataknobs_data import AsyncDatabase, SyncDatabase
+
+    from ..memory.bank import AsyncMemoryBank
 
     from .wizard_fsm import WizardFSM
 
@@ -175,7 +177,7 @@ class _DefaultConvKey:
 #: The first real conversation *adopts* this pristine slot (re-keying it to
 #: that conversation's id) so the common single-conversation case builds its
 #: banks exactly once, byte-identical to the pre-per-conversation behavior.
-#: With a persistent bank it is closed instead: see ``_ensure_slot_built``.
+#: With a persistent bank it is closed instead: see ``_open_slot``.
 _DEFAULT_CONV_KEY: _DefaultConvKey = _DefaultConvKey()
 
 #: A per-conversation bank-slot key: a real ``conversation_id`` string, or the
@@ -805,6 +807,13 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         self._conv_state: dict[_ConvKey, _ConvBankState] = {}
         self._default_claimed: bool = False
 
+        # The databases behind the persistent banks, which every
+        # conversation shares and :meth:`close` closes.
+        from ..memory.buffered import BankConnections
+
+        self._bank_connections = BankConnections()
+        self._reported_records_without_owner = False
+
         # Conversation-independent templates (same for every conversation).
         self._bank_configs: dict[str, dict[str, Any]] = dict(wizard_fsm.settings.get("banks", {}))
         self._artifact_config: dict[str, Any] | None = None
@@ -818,12 +827,16 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         if artifact_config:
             self._setup_artifact_static(artifact_config)
         self._check_bank_settings()
+        persistent = self._has_persistent_banks()
         if artifact_config:
             self._build_artifact_instance()
+            if not persistent:
+                self._fill_seed(self._read_seed())
         else:
             self._restore_banks({})
-        self._current_slot().initialized = True
-        self._report_records_without_owner()
+        # Nothing can be awaited here, so the records of a persistent bank
+        # are first read by the turn that opens a slot of its own.
+        self._current_slot().initialized = not persistent
 
         # Subflow manager — owns active subflow FSM and push/pop lifecycle.
         # Created with a placeholder evaluate_condition; patched below
@@ -1012,53 +1025,57 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     def _last_wizard_state(self, value: WizardState | None) -> None:
         self._current_slot().last_wizard_state = value
 
-    def _ensure_slot_built(self, *, stored: bool = False) -> None:
-        """Ensure the active conversation's banks/artifact are built.
+    async def _open_slot(self, stored: Mapping[str, Any]) -> None:
+        """Make the banks of the conversation being served ready for a turn.
 
-        ``stored`` says that the conversation has been saved, so its banks
-        are about to be loaded and its artifact was seeded when it was new.
-
-        Called at turn entry, once the conversation is the one served.
-        Runs synchronously (no ``await``), so it is atomic with respect to
-        other tasks — the adopt/build decision below cannot interleave with a
-        concurrent turn.
+        ``stored`` is the wizard's part of the conversation's metadata. Its
+        banks and artifact are opened from there, or built from the config
+        for a conversation that has not been saved yet.
 
         The first real conversation *adopts* the pristine construction-time
         (:data:`_DEFAULT_CONV_KEY`) slot — re-keying it to that conversation
-        so the common single-conversation case builds its banks exactly once
-        (byte-identical to the pre-per-conversation behavior). Every
-        subsequent fresh conversation builds its own banks from the templates
-        so it never inherits another conversation's live banks. When a bank
-        has a persistent backend the construction slot is closed instead of
-        adopted, since what it adds there is no conversation's.
+        — so the common single-conversation case builds its banks exactly
+        once. Every subsequent fresh conversation builds its own banks from
+        the config, so it never inherits another conversation's live banks.
+        When a bank has a persistent backend the construction slot is closed
+        instead of adopted, since what is added there is no conversation's.
+        What to adopt is decided before anything is awaited, so two turns
+        cannot both take the slot.
         """
         key = self._served.banks_of
         if isinstance(key, _ConvBankState):
             return
-        existing = self._conv_state.get(key)
-        if existing is not None and existing.initialized:
-            return
-
-        # First real conversation adopts the unclaimed construction slot.
         if key != _DEFAULT_CONV_KEY and not self._default_claimed:
-            default = self._conv_state.get(_DEFAULT_CONV_KEY)
+            self._default_claimed = True
+            default = self._conv_state.pop(_DEFAULT_CONV_KEY, None)
             if default is not None and default.initialized:
-                del self._conv_state[_DEFAULT_CONV_KEY]
-                self._default_claimed = True
-                if not self._has_persistent_banks():
-                    self._conv_state[key] = default
-                    return
+                self._conv_state[key] = default
+            elif default is not None:
                 self._close_conversation_slot(_DEFAULT_CONV_KEY, default)
 
-        # Otherwise build this conversation's banks fresh from the templates.
-        self._conv_state.setdefault(key, _ConvBankState())
-        if self._artifact_config is not None:
-            self._build_artifact_instance(seed=not stored)
+        slot = self._current_slot()
+        if stored.get("fsm_state"):
+            # What was changed since the last turn is stored before it is
+            # read back, and the last turn's banks closed.
+            await self._flush_banks()
+            self._close_banks()
+            if slot.catalog is None:
+                self._build_catalog()
+            await self._load_banks(stored.get("banks", {}), stored.get("artifact"))
+        elif slot.initialized:
+            return
+        elif self._artifact_config is not None:
+            self._close_conversation_slot(key, slot)
+            await self._open_new_artifact()
         else:
+            self._banks = {}
             self._restore_banks({})
-        self._current_slot().initialized = True
+            await self._read_records()
+        slot.initialized = True
 
-    def _load_banks(self, banks_data: dict[str, Any], artifact_data: dict[str, Any] | None) -> None:
+    async def _load_banks(
+        self, banks_data: dict[str, Any], artifact_data: dict[str, Any] | None
+    ) -> None:
         """Open the slot in use from what was stored of it.
 
         A wizard is either artifact-based or plain-banks -- never both
@@ -1069,14 +1086,21 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         What an artifact is called and which fields and sections it has come
         from the config, as they do for a new one: the stored values may have
         been written under an earlier version of it.
+
+        So the stored form may have the records of a bank that is persistent
+        now. They are added to its database, unless an earlier turn did.
         """
-        if artifact_data and self._artifact_config is not None:
+        if self._artifact_config is not None:
             from ..memory.artifact_bank import ArtifactBank
 
+            # Banks alone are from before the config made them an artifact's
+            artifact_data = artifact_data or {"sections": banks_data}
+            sections, moved = self._without_moved_records(artifact_data.get("sections", {}))
             stored_configs = artifact_data.get("section_configs", {})
             self._artifact = ArtifactBank.from_dict(
                 {
                     **artifact_data,
+                    "sections": sections,
                     "name": self._artifact_config.get("name", "artifact"),
                     "field_defs": self._artifact_config.get("fields", {}),
                     "section_configs": {**stored_configs, **self._bank_configs},
@@ -1087,18 +1111,55 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             self._banks = dict(self._artifact.sections)
             self._note_synced_fields()
         else:
-            # Start from an empty dict, so that no bank is left referencing
-            # a connection the caller has closed.
+            # Start from an empty dict, so that no closed bank is left
+            banks_data, moved = self._without_moved_records(banks_data)
             self._banks = {}
             self._restore_banks(banks_data)
 
-    @contextlib.contextmanager
-    def _state_banks(self, state: WizardState) -> Iterator[None]:
+        await self._read_records()
+        for name, records in moved.items():
+            await self._banks[name].restore(records)
+        await self._flush_banks()
+
+    def _without_moved_records(
+        self, banks_data: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+        """Stored banks, and apart from them the records of those now persistent."""
+        moved = {
+            name: stored["records"]
+            for name, stored in banks_data.items()
+            if stored.get("records") and self._is_persistent(self._bank_configs.get(name, {}))
+        }
+        return {
+            name: {**stored, "records": []} if name in moved else stored
+            for name, stored in banks_data.items()
+        }, moved
+
+    async def _read_records(self) -> None:
+        """Read the records of the banks in use from their persistent backends."""
+        for bank in self._banks.values():
+            await bank.refresh()
+        if not self._reported_records_without_owner:
+            self._reported_records_without_owner = True
+            await self._report_records_without_owner()
+
+    async def _flush_banks(self) -> None:
+        """Store what has been changed in the banks in use.
+
+        A bank is written synchronously by whatever holds it, a transform or
+        a consumer's tool, so each part of a turn that may have run one ends
+        with this, before anything says that it succeeded.
+        """
+        from ..memory.bank import flush_banks
+
+        await flush_banks(self._banks.values())
+
+    @contextlib.asynccontextmanager
+    async def _state_banks(self, state: WizardState) -> AsyncIterator[None]:
         """Open the banks *state* carries, and give it them back as it leaves.
 
         A call that fails, or is cancelled, still writes them back: ``state``
         is stepped in place, so its banks have to match where it got to.
-        Every database opened here is closed here.
 
         A record in a persistent backend is found by its owner, so the state
         is given an ID to own its records by, the first time it needs one.
@@ -1109,19 +1170,22 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         with self._serving(slot):
             try:
                 if self._artifact_config is None:
-                    self._load_banks(state.banks, None)
+                    await self._load_banks(state.banks, None)
                 elif state.artifact is None:
-                    self._build_artifact_instance()
+                    await self._open_new_artifact()
                 else:
                     # The caller may have had the state back from a client,
                     # so where a section is stored comes from the config.
-                    self._load_banks({}, {**state.artifact, "section_configs": self._bank_configs})
+                    await self._load_banks(
+                        {}, {**state.artifact, "section_configs": self._bank_configs}
+                    )
                     self._build_catalog()
                 try:
                     yield
                 finally:
                     try:
                         self._sync_artifact(state)
+                        await self._flush_banks()
                     finally:
                         # Copies, because a stored form shares its nested
                         # values with the state's data, and an artifact's
@@ -1199,11 +1263,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             cfg: Per-bank configuration dict from wizard settings.
 
         Returns:
-            Tuple of ``(database, storage_mode)``.
+            Tuple of ``(database, storage_mode)``. A persistent backend's is
+            held in memory, and read and written by :meth:`_read_records` and
+            :meth:`_flush_banks`.
         """
-        from dataknobs_data import is_default_backend
-        from dataknobs_data.backends import sync_backends
-
         # Asked as one question rather than compared against a second
         # spelling of the default. The absence is deliberately *not*
         # reported here: a bank config naming no backend is asking for
@@ -1212,11 +1275,25 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # empty" case the factory's WARNING exists for. Nothing is built
         # through a factory on this branch, so there is no provenance to
         # report either.
-        if is_default_backend(cfg, sync_backends):
+        if not self._is_persistent(cfg):
             from dataknobs_data.backends.memory import SyncMemoryDatabase
 
             return SyncMemoryDatabase(), "inline"
-        from dataknobs_data import database_factory
+        from ..memory.buffered import BufferedDatabase
+
+        return BufferedDatabase(
+            functools.partial(
+                self._bank_connections.get,
+                bank_name,
+                functools.partial(self._persistent_bank_db, bank_name, cfg),
+            )
+        ), "external"
+
+    @staticmethod
+    def _persistent_bank_db(bank_name: str, cfg: dict[str, Any]) -> AsyncDatabase:
+        """The database of a bank with a persistent backend, not yet connected."""
+        from dataknobs_data import async_database_factory
+        from dataknobs_data.backends import async_backends
 
         backend_config = dict(cfg.get("backend_config", {}))
         backend_name = cfg["backend"]
@@ -1226,34 +1303,36 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # which was harmless only because the file, memory and S3 configs
         # dropped the key; they now reject it. Asking the backend's own
         # config what it accepts is the question that was being assumed.
-        backend_class = sync_backends.get_factory(backend_name)
+        backend_class = async_backends.get_factory(backend_name)
         config_cls = getattr(backend_class, "CONFIG_CLS", None)
         if config_cls is not None and config_cls.accepts("table"):
             backend_config.setdefault("table", bank_name)
-        db = database_factory.create(**backend_config)
-        db.connect()
-        return db, "external"
+        db: AsyncDatabase = async_database_factory.create(**backend_config)
+        return db
+
+    @staticmethod
+    def _is_persistent(cfg: Mapping[str, Any]) -> bool:
+        """Whether a bank configured so keeps its records in a backend that outlives it."""
+        from dataknobs_data import is_default_backend
+        from dataknobs_data.backends import async_backends
+
+        return not is_default_backend(cfg, async_backends)
 
     def _has_persistent_banks(self) -> bool:
-        """Whether a bank keeps its records in a backend that outlives it."""
-        from dataknobs_data import is_default_backend
-        from dataknobs_data.backends import sync_backends
-
-        return any(
-            not is_default_backend(cfg, sync_backends) for cfg in self._bank_configs.values()
-        )
+        return any(self._is_persistent(cfg) for cfg in self._bank_configs.values())
 
     def _check_bank_settings(self) -> None:
-        """Refuse a bank whose ``scope`` or duplicate strategy cannot be honoured.
+        """Refuse a bank whose settings cannot be honoured.
 
         Raises:
-            ConfigurationError: If either is not one a bank has, or a bank
-                kept in memory is to be shared: each conversation has a memory
-                of its own, so nothing would be.
+            ConfigurationError: If its ``scope`` or duplicate strategy is not
+                one a bank has, or a bank kept in memory is to be shared: each
+                conversation has a memory of its own, so nothing would be.
+            Exception: Whatever its persistent backend raises for a
+                ``backend_config`` it cannot use. The database itself is
+                first connected to by a turn.
         """
         from dataknobs_common.exceptions import ConfigurationError, _written_by_dataknobs
-        from dataknobs_data import is_default_backend
-        from dataknobs_data.backends import sync_backends
 
         from ..memory.bank import (
             BANK_SCOPES,
@@ -1268,20 +1347,34 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             setting = "scope"
             if scope not in BANK_SCOPES:
                 problem = f"unknown scope {scope!r}; expected one of: {', '.join(BANK_SCOPES)}"
-            elif scope == SHARED_SCOPE and is_default_backend(cfg, sync_backends):
+            elif scope == SHARED_SCOPE and not self._is_persistent(cfg):
                 problem = "'scope: shared' needs a persistent 'backend'"
             elif duplicates:
                 setting, problem = "duplicate_strategy", duplicates
             else:
+                if self._is_persistent(cfg):
+                    self._persistent_bank_db(name, cfg)
                 continue
             raise _written_by_dataknobs(
                 ConfigurationError(f"Memory bank {name!r}: {problem}", context={"setting": setting})
             )
 
-    def _report_records_without_owner(self) -> None:
+    async def _persistent_banks_of(self, owner: str) -> AsyncIterator[tuple[str, AsyncMemoryBank]]:
+        """Each bank with a persistent backend, by name, on the database itself."""
+        from ..memory.bank import PRIVATE_SCOPE, AsyncMemoryBank
+
+        for name, cfg in self._bank_configs.items():
+            if self._is_persistent(cfg):
+                db = await self._bank_connections.get(
+                    name, functools.partial(self._persistent_bank_db, name, cfg)
+                )
+                scope = cfg.get("scope", PRIVATE_SCOPE)
+                yield name, AsyncMemoryBank(name, {}, db, owner=owner, scope=scope)
+
+    async def _report_records_without_owner(self) -> None:
         """Say which private banks hold records nobody can be shown."""
-        for name, bank in self._banks.items():
-            hidden = bank.count_without_owner()
+        async for name, bank in self._persistent_banks_of(self._bank_owner()):
+            hidden = await bank.count_without_owner()
             if hidden:
                 logger.warning(
                     "Memory bank '%s' does not read %d stored record(s) that have no owner; "
@@ -1308,8 +1401,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         A configured bank absent from ``banks_data`` is new: all of them in a
         conversation's first turn, and later one added to the wizard config
-        after the conversation was last saved. Each has a database of its
-        own, which it owns and closes on ``close()``.
+        after the conversation was last saved. The records of one with a
+        persistent backend are still to be read (:meth:`_read_records`).
         """
         from ..memory.bank import open_bank
 
@@ -1330,18 +1423,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     def _close_banks(self, banks: dict[str, Any] | None = None) -> None:
         """Close a set of memory banks, error-isolated per bank.
 
-        Releases each bank's owned db (a caller-injected db is left open by
-        the bank's own ``owns_db`` gate). Shared by three callers, all routing
-        through this single teardown path:
+        One with a persistent backend is on a connection that other
+        conversations are using, which closing the bank leaves open.
 
-        - the restore path, which closes the *active* conversation's prior-turn
-          banks before rebuilding them (``banks=None`` → ``self._banks``): the
-          strategy object outlives a single turn, and a persistent (non-memory)
-          section/bank backend opens a real connection, so rebuilding without
-          first closing the prior set would orphan that connection every turn;
-        - :meth:`close` and :meth:`on_conversation_evicted`, which pass an
-          explicit conversation's ``banks`` dict so teardown works even after
-          that conversation's slot has been popped from ``self._conv_state``.
+        Shared by the restore path, which closes the *active* conversation's
+        prior-turn banks before rebuilding them (``banks=None`` →
+        ``self._banks``), and by :meth:`close` and
+        :meth:`on_conversation_evicted`, which pass an explicit
+        conversation's ``banks`` dict so teardown works even after that
+        conversation's slot has been popped from ``self._conv_state``.
 
         Does not clear the banks dict — the caller either replaces it wholesale
         (restore) or is discarding the whole slot (teardown).
@@ -1363,32 +1453,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             return banks.get(name, EmptyBankProxy(name))
 
         return _bank
-
-    def _init_artifact(self, artifact_config: dict[str, Any]) -> None:
-        """Set up artifact templates and build the current slot's instance.
-
-        Convenience entry that captures the conversation-independent artifact
-        config (via :meth:`_setup_artifact_static`) and then builds the
-        artifact instance into the active conversation's slot (via
-        :meth:`_build_artifact_instance`).
-
-        Retained as a single-call convenience for direct/test callers only —
-        construction and the per-conversation lazy-build path
-        (:meth:`_ensure_slot_built`) call :meth:`_setup_artifact_static` and
-        :meth:`_build_artifact_instance` separately so the static setup runs
-        exactly once while the instance is (re)built per conversation.
-
-        Args:
-            artifact_config: Artifact configuration dict with ``name``,
-                ``fields``, and ``sections`` keys.  Optional ``catalog``
-                sub-dict for catalog backend configuration.
-
-        Raises:
-            ConfigurationError: If both ``banks`` and ``artifact`` are
-                configured.
-        """
-        self._setup_artifact_static(artifact_config)
-        self._build_artifact_instance()
 
     def _setup_artifact_static(self, artifact_config: dict[str, Any]) -> None:
         """Capture conversation-independent artifact templates (runs once).
@@ -1421,34 +1485,30 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         self._catalog_config = artifact_config.get("catalog")
         self._seed_config = artifact_config.get("seed")
 
-    def _build_artifact_instance(self, *, seed: bool = True) -> None:
-        """Build the active conversation's ArtifactBank, catalog, and banks.
+    def _build_artifact_instance(self) -> None:
+        """Build the active conversation's ArtifactBank, catalog, and banks, all empty.
 
         Writes into the active conversation's slot (via the ``self._artifact``
-        / ``self._banks`` / ``self._catalog`` setters). Runs once per
-        conversation — at construction for the default slot, and lazily on
-        each fresh conversation's first turn (:meth:`_ensure_slot_built`).
-        Requires :meth:`_setup_artifact_static` to have captured the templates.
-
-        Args:
-            seed: Whether to populate it from the seed file, if one is
-                configured.
+        / ``self._banks`` / ``self._catalog`` setters). Requires
+        :meth:`_setup_artifact_static` to have captured the templates.
         """
         from ..memory.artifact_bank import ArtifactBank
 
         assert self._artifact_config is not None
-        artifact_config = self._artifact_config
         self._artifact = ArtifactBank.from_config(
-            artifact_config, db_factory=self._create_bank_db, owner=self._bank_owner()
+            self._artifact_config, db_factory=self._create_bank_db, owner=self._bank_owner()
         )
         self._banks = dict(self._artifact.sections)
         self._build_catalog()
-
-        if seed:
-            self._seed_artifact()
         self._note_synced_fields()
 
-    def _reopen_artifact(self, field_values: dict[str, Any], *, finalized: bool) -> None:
+    async def _open_new_artifact(self) -> None:
+        """Build the artifact of a conversation that has none yet, and seed it."""
+        self._build_artifact_instance()
+        await self._read_records()
+        await self._seed_artifact()
+
+    async def _reopen_artifact(self, field_values: dict[str, Any], *, finalized: bool) -> None:
         """Open the artifact in use again, with its sections' records and these fields.
 
         As a turn opens it from what was stored, so what the last one hung on
@@ -1456,19 +1516,20 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         """
         stored = {**self._artifact.to_dict(), "field_values": field_values, "finalized": finalized}
         self._close_banks()
-        self._load_banks({}, stored)
+        await self._load_banks({}, stored)
 
-    def _renew_artifact(self) -> None:
+    async def _renew_artifact(self) -> None:
         """Make the artifact in use, if any, what a new conversation's is.
 
-        Its sections are to have been emptied. They are seeded again, except
-        one that still reads records, as a shared one may.
+        Its sections are to have been emptied, which is stored first. They
+        are seeded again, except one that still reads records, as a shared
+        one may.
         """
+        await self._flush_banks()
         if not self._artifact:
             return
-        self._reopen_artifact({}, finalized=False)
-        self._seed_artifact()
-        self._note_synced_fields()
+        await self._reopen_artifact({}, finalized=False)
+        await self._seed_artifact()
 
     def _build_catalog(self) -> None:
         """Open the catalog that stores and loads artifacts, if one is configured."""
@@ -1483,13 +1544,16 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             }
         )
 
-    def _seed_artifact(self) -> None:
-        """Populate the artifact from the seed file, if one is configured.
+    async def _seed_artifact(self) -> None:
+        """Populate the artifact from the seed file, if one is configured, and store it."""
+        self._fill_seed(await asyncio.to_thread(self._read_seed))
+        await self._flush_banks()
 
-        Loads a JSON or JSONL file and populates the existing artifact
-        using ``populate_from_compiled()``.  Format is auto-detected
-        from the file extension unless explicitly specified.  A section
-        that already reads records, from a persistent backend, gets none.
+    def _read_seed(self) -> dict[str, Any] | None:
+        """The compiled artifact in the seed file, if one is configured and readable.
+
+        Loads a JSON or JSONL file.  Format is auto-detected from the
+        file extension unless explicitly specified.
 
         For JSONL books, ``select`` matches against ``_artifact_name``
         first, then against any top-level string field value (e.g. a
@@ -1507,11 +1571,11 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         seed_config = self._seed_config
         if not seed_config:
-            return
+            return None
         source = seed_config.get("source")
         if not source:
             logger.warning("Seed config missing 'source', skipping seed")
-            return
+            return None
 
         source_path = Path(source)
         if not source_path.exists():
@@ -1519,7 +1583,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 "Seed file not found: %s, proceeding with empty artifact",
                 source_path,
             )
-            return
+            return None
 
         # Determine format: explicit config or auto-detect from extension
         fmt = seed_config.get("format")
@@ -1540,7 +1604,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                         "Seed file %s does not contain a JSON object",
                         source_path,
                     )
-                    return
+                    return None
 
             # Full-state format (from to_dict()) has nested structure;
             # convert to compiled format for populate_from_compiled().
@@ -1550,23 +1614,38 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 temp = ArtifactBank.from_dict(data)
                 data = temp.compile()
 
+            return data
+        except Exception:
+            self._report_seed_failure()
+            return None
+
+    def _fill_seed(self, data: dict[str, Any] | None) -> None:
+        """Populate the artifact in use from what :meth:`_read_seed` returned.
+
+        A section that already reads records, from a persistent backend,
+        gets none.
+        """
+        if data is None:
+            return
+        try:
             filled = {name for name, bank in self._artifact.sections.items() if bank.count()}
             self._artifact.populate_from_compiled(
                 {key: value for key, value in data.items() if key not in filled},
                 source_stage="seed",
                 shared_owner=_SEED_OWNER,
             )
-            logger.info(
-                "Seeded artifact '%s' from %s",
-                self._artifact.name,
-                source_path,
-            )
+            logger.info("Seeded artifact '%s'", self._artifact.name)
         except Exception:
-            logger.warning(
-                "Failed to seed artifact from %s, proceeding with empty artifact",
-                source_path,
-                exc_info=True,
-            )
+            self._report_seed_failure()
+        self._note_synced_fields()
+
+    def _report_seed_failure(self) -> None:
+        """Log the failure being handled, which leaves the wizard to start without a seed."""
+        logger.warning(
+            "Failed to seed artifact from %s, proceeding with empty artifact",
+            (self._seed_config or {}).get("source"),
+            exc_info=True,
+        )
 
     @staticmethod
     def _load_jsonl_entry(
@@ -1718,6 +1797,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             return None  # Fall through to transition evaluation
 
         # Add extracted data to the bank
+        from ..memory.bank import flush_banks, refresh_if_shared
+
         bank_accessor = self._make_bank_accessor()
         bank = bank_accessor(bank_name)
 
@@ -1734,11 +1815,13 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 # defaults to the root anchor ("") — an ancestor of every
                 # checkpoint — so a later-turn undo would never revert it.
                 source_node_id = manager.state.current_node_id if manager.state else ""
+                await refresh_if_shared(bank)
                 bank.add(
                     record_data,
                     source_stage=stage.get("name", ""),
                     source_node_id=source_node_id,
                 )
+                await flush_banks([bank])
                 logger.debug(
                     "Added record to bank '%s' (count=%d)",
                     bank_name,
@@ -1808,6 +1891,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         able to mutate the collection. Bank instances themselves are
         returned by reference — caller code (and tests) interacts with
         the same ``MemoryBank`` objects the wizard uses.
+
+        One with a persistent backend holds its records in memory, as the
+        turn read them. What is changed in it is stored by the turn; outside
+        a turn, ``await bank.flush()`` stores it at once, and otherwise the
+        conversation's next turn or :meth:`close` does. Before its first turn
+        a conversation's banks have not been read: ``await bank.refresh()``.
         """
         return MappingProxyType(self._banks)
 
@@ -1901,7 +1990,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         wizard_meta.update(self._build_wizard_metadata(self._state_for_snapshot(fsm_state)))
         manager.metadata["wizard"] = wizard_meta
 
-    def undo_to_checkpoint(
+    async def undo_to_checkpoint(
         self,
         manager: ReasoningManagerProtocol,
         checkpoint_node_id: str | None,
@@ -1930,6 +2019,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         opens the banks from.
         """
         with self._serving(_conversation_key(manager)):
+            await self._read_records()
             saved = (
                 {}
                 if checkpoint_node_id is None
@@ -1938,7 +2028,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             if saved is not None and not saved:
                 for bank in self._banks.values():
                     bank.undo_to_checkpoint(None)
-                self._renew_artifact()
+                await self._renew_artifact()
                 manager.metadata.pop("wizard", None)
                 return
 
@@ -1948,6 +2038,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 # did not write one, and the records' own nodes have to do
                 kept = described.get("records", {}).get(name, ()) if described else None
                 bank.undo_to_checkpoint(checkpoint_node_id, kept=kept)
+            await self._flush_banks()
             if not saved:
                 return
 
@@ -1962,7 +2053,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                     "finalized",
                     bool(fsm_state.get("completed")) and self._artifact.is_finalized,
                 )
-                self._reopen_artifact(
+                await self._reopen_artifact(
                     copy_structure({name: data.get(name) for name in self._artifact.field_defs}),
                     finalized=finalized,
                 )
@@ -1995,16 +2086,14 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         convention: a failing section bank must not orphan the catalog db
         beneath it, and one conversation's failure must not stop the rest.
 
-        The banks are always wizard-built (``_restore_banks`` / artifact
-        sections — there is no bank-injection path), so the wizard
-        owns them; each bank closes its own db only when it owns it
-        (``owns_db``). The catalog (when configured) is built by
-        ``_build_artifact_instance`` and owns its db, closed the same way.
+        The catalog (when configured) is built by :meth:`_build_catalog` and
+        owns its db. The databases behind persistent banks serve every
+        conversation, and only :meth:`close` closes them.
         """
         self._close_banks(state.banks)
         if state.banks:
             logger.debug(
-                "Closed %d memory bank database(s) for conversation %s",
+                "Closed %d memory bank(s) for conversation %s",
                 len(state.banks),
                 conversation_id,
             )
@@ -2024,8 +2113,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         Called by the bot's ``_drop_conversation_cache`` choke point when a
         conversation's in-memory state is reclaimed (LRU eviction or explicit
-        clear). Pops that conversation's bank slot and closes its owned
-        databases — the bank-cache lifetime therefore tracks the bot's
+        clear). Pops that conversation's bank slot and closes its
+        catalog — the bank-cache lifetime therefore tracks the bot's
         conversation-manager LRU, with no new eviction policy or unbounded
         growth. A concurrent conversation's banks live under a different key
         and are untouched. No-op when the conversation holds no bank slot.
@@ -2038,8 +2127,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
     async def on_conversation_deleted(self, conversation_id: str) -> None:
         """Remove a conversation's records from its banks' persistent backends."""
-        if self._has_persistent_banks():
-            await asyncio.to_thread(self._remove_records_of, _conversation_owner(conversation_id))
+        await self._remove_records_of(_conversation_owner(conversation_id))
 
     async def discard_state(self, state: WizardState) -> None:
         """Remove an :meth:`advance` state's records from its banks' persistent backends.
@@ -2047,20 +2135,13 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         Call it for a state that will not be stepped again: nothing else says
         that its records are no longer wanted. ``state`` itself is unchanged.
         """
-        if state.bank_owner is not None and self._has_persistent_banks():
-            await asyncio.to_thread(self._remove_records_of, _state_owner(state.bank_owner))
+        if state.bank_owner is not None:
+            await self._remove_records_of(_state_owner(state.bank_owner))
 
-    def _remove_records_of(self, owner: str) -> None:
-        """Remove them, on database connections opened and closed here."""
-        # Opened for this, since the owner's banks may not be open
-        slot = _ConvBankState(initialized=True, owner=owner)
-        with self._serving(slot):
-            try:
-                self._restore_banks({})
-                for bank in slot.banks.values():
-                    bank.clear()
-            finally:
-                self._close_banks(slot.banks)
+    async def _remove_records_of(self, owner: str) -> None:
+        # On the databases, since the owner's banks may not be open
+        async for _name, bank in self._persistent_banks_of(owner):
+            await bank.clear()
 
     async def close(self) -> None:
         """Close the reasoning strategy and release resources.
@@ -2130,9 +2211,16 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # Close every resident conversation's banks + catalog. Each slot's
         # teardown is error-isolated (per :meth:`_close_conversation_slot`), so
         # one conversation's failing close does not leak another's dbs.
+        from ..memory.bank import flush_banks
+
         for conv_key, state in list(self._conv_state.items()):
+            try:
+                await flush_banks(state.banks.values())
+            except Exception:
+                logger.exception("Error storing the memory banks of conversation %s", conv_key)
             self._close_conversation_slot(conv_key, state)
         self._conv_state.clear()
+        await self._bank_connections.close()
 
     @property
     def ephemeral_keys(self) -> frozenset[str]:
@@ -3715,7 +3803,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 "and no navigation command is provided"
             )
 
-        with self._state_banks(state):
+        async with self._state_banks(state):
             return await self._advance(user_input, state, navigation=navigation, llm=llm)
 
     async def _advance(
@@ -4131,6 +4219,11 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             "phase": "end",
         }
         await self._hooks.trigger_turn_end(event)
+        try:
+            await self._flush_banks()
+        except Exception:
+            # As for a hook that fails: the turn it follows is over
+            logger.exception("Error storing what an on_turn_end hook changed in a memory bank")
 
     async def _open_turn(
         self,
@@ -4161,7 +4254,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         Returns:
             The turn's wizard state.
         """
-        wizard_state = self._get_wizard_state(manager)
+        wizard_state = await self._get_wizard_state(manager)
         wizard_state.call_settings = dict(call_settings)
         wizard_state.tool_runner = tool_runner
         wizard_state.lifecycle_signals = LifecycleSignals()
@@ -4230,7 +4323,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             stage_metadata=dict(self._subflows.stage_for_state(wizard_state)),
         )
 
-    def _get_wizard_state(self, manager: Any) -> WizardState:
+    async def _get_wizard_state(self, manager: Any) -> WizardState:
         """Get or create wizard state from conversation manager.
 
         Makes this manager's conversation the one served, so every downstream
@@ -4242,9 +4335,9 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         state as ``_last_wizard_state`` (per conversation) so ``close()`` can
         cancel any dangling asyncio tasks stored in ephemeral keys.
 
-        Runs synchronously (no ``await``), so it is atomic with respect to a
-        concurrently running turn for another conversation; what a task
-        serves is its own across ``await`` boundaries (:meth:`_serving`).
+        What a task serves is its own across ``await`` boundaries
+        (:meth:`_serving`), so a turn of another conversation may run while
+        this one's records are read.
 
         Args:
             manager: ConversationManager instance
@@ -4254,17 +4347,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         """
         self._served = _Serving(_conversation_key(manager), running=self._served.running)
         wizard_data = manager.metadata.get("wizard", {})
-        self._ensure_slot_built(stored=bool(wizard_data.get("fsm_state")))
+        await self._open_slot(wizard_data)
         state = self._read_wizard_state(manager)
-        if wizard_data.get("fsm_state"):
-            # Release the prior turn's banks before rebuilding them. The
-            # strategy object outlives a single turn, so self._banks /
-            # self._artifact still hold the last turn's banks; a persistent
-            # (non-memory) backend opened a real connection for each, and
-            # rebuilding below without closing them first would orphan those
-            # connections on every restore.
-            self._close_banks()
-            self._load_banks(wizard_data.get("banks", {}), wizard_data.get("artifact"))
         self._last_wizard_state = state
         return state
 
@@ -4493,6 +4577,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         wizard_meta = self._build_wizard_metadata(state)
 
         self._sync_artifact(state)
+        await self._flush_banks()
 
         # Partition and serialize in one walk: what the save does not keep
         # moves to `state.transient`, and `fsm_state` is the stored form
@@ -4630,6 +4715,13 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             # Clean up runtime keys
             state.data.pop("_message", None)
             state.data.pop("_bank_fn", None)
+            try:
+                # Also when the step failed: what its transforms had added
+                # by then was added
+                await self._flush_banks()
+            except BaseException:
+                state.fsm_position = None
+                raise
 
         to_stage = position.stage
 

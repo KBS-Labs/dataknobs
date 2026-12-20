@@ -24,6 +24,7 @@ from .bank import (
 )
 from .base import HistoryRedaction, Memory
 from .buffer import BufferMemory
+from .buffered import BufferedDatabase
 from .catalog import ArtifactBankCatalog
 from .composite import CompositeMemory
 from .config import (
@@ -51,6 +52,7 @@ __all__ = [
     "BankRecord",
     "BufferMemory",
     "BufferMemoryConfig",
+    "BufferedDatabase",
     "CompositeMemory",
     "CompositeMemoryConfig",
     "EmptyBankProxy",

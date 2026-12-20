@@ -215,7 +215,7 @@ class TestBaseNoOpDefaults:
         strategy = _NoOpStrategy()
         manager = _StubManager()
         # Should not raise on any node id.
-        strategy.undo_to_checkpoint(manager, "0.0.0")
+        await strategy.undo_to_checkpoint(manager, "0.0.0")
 
 
 # =====================================================================
@@ -485,7 +485,7 @@ class TestWizardRestoreFromCheckpoint:
 class TestWizardUndoToCheckpoint:
     """``WizardReasoning`` iterates its banks and forwards the id."""
 
-    def test_iterates_all_banks_with_checkpoint_id(self) -> None:
+    async def test_iterates_all_banks_with_checkpoint_id(self) -> None:
         """Two configured banks both have their records past the
         checkpoint removed — proving the forwarding loop covers every
         bank, not just the first.
@@ -511,20 +511,20 @@ class TestWizardUndoToCheckpoint:
 
         # A stub manager with no ``conversation_id`` keys the default
         # (construction-time) slot — where ``_build_wizard`` built these banks.
-        strategy.undo_to_checkpoint(_StubManager(), "0.0")
+        await strategy.undo_to_checkpoint(_StubManager(), "0.0")
 
         for name in ("alpha", "beta"):
             survivors = [r.data["name"] for r in banks[name].all()]
             assert survivors == [f"{name}-keep"]
 
-    def test_noop_when_banks_empty(self) -> None:
+    async def test_noop_when_banks_empty(self) -> None:
         """A wizard with no configured banks has nothing to undo."""
         strategy = _build_wizard()
         assert dict(strategy.banks) == {}
         # No bank means nothing to forward to — call must not raise.
-        strategy.undo_to_checkpoint(_StubManager(), "node-42")
+        await strategy.undo_to_checkpoint(_StubManager(), "node-42")
 
-    def test_with_real_memory_bank_does_not_raise(self) -> None:
+    async def test_with_real_memory_bank_does_not_raise(self) -> None:
         """A wizard with a real ``MemoryBank`` undoes cleanly even when the
         bank has no records yet — guards against the loop breaking on
         zero-record edge cases.
@@ -536,6 +536,6 @@ class TestWizardUndoToCheckpoint:
         bank = banks["ingredients"]
         assert isinstance(bank, MemoryBank)
         # Real ``MemoryBank.undo_to_checkpoint`` returns 0 on empty bank.
-        strategy.undo_to_checkpoint(_StubManager(), "0.0.0")
+        await strategy.undo_to_checkpoint(_StubManager(), "0.0.0")
         # Bank still has zero records — the call was a no-op.
         assert list(bank.all()) == []

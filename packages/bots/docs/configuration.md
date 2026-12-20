@@ -1480,12 +1480,53 @@ settings:
 | `duplicate_detection.match_fields` | list | *none* | Fields to compare for duplicates |
 
 Storage mode is determined automatically: `"inline"` for in-memory backends,
-`"external"` for persistent backends (SQLite, PostgreSQL, etc.). The
-`MemoryBank` constructor accepts a `db: SyncDatabase` parameter — any
-`dataknobs-data` backend works transparently. A bank moved from one kind of
+`"external"` for persistent backends (SQLite, PostgreSQL, etc.). A bank moved from one kind of
 backend to the other follows its config: records saved with the conversation are
 put in a persistent backend the first time it is opened there, and records in a
 persistent backend stay behind when a bank is moved off it.
+
+#### When a Persistent Bank Reads and Writes
+
+`bank()` is synchronous, so a persistent bank holds its records in memory and the
+wizard does the waiting. No turn blocks the event loop on a bank's database.
+
+- **Read** as a turn opens: every record the bank reads, so a large `shared` bank
+  is read whole each turn. With `scope: shared`, what other conversations change
+  shows at the next turn. The bank is also read again just before a collection
+  stage or a bank tool adds, updates or removes a record, so duplicate detection
+  and `max_records` see what others have added.
+- **Written** after each collected record and each FSM step, before a bank tool
+  reports success, and before the conversation is saved. What a custom tool or a
+  hook changes is written by the next of these.
+- **A change the database refuses** is undone in the bank and its error is raised.
+
+The wizard opens one connection per bank, through the backend's async version, and
+its conversations share it until `close()`. A `backend_config` the backend refuses
+fails when the bot is built; a database that cannot be reached fails the first turn
+that needs it.
+
+Outside a turn, `WizardReasoning.banks` needs the same two steps:
+
+```python
+bank = reasoning.banks["ingredients"]
+await bank.refresh()              # read the stored records
+bank.add({"name": "flour"})       # in memory
+await bank.flush()                # stored
+```
+
+Both do nothing for a bank kept in memory. To use `MemoryBank` directly on a
+persistent backend, give it a `BufferedDatabase` over an async one; `db` also
+accepts any `SyncDatabase`, whose calls block:
+
+```python
+from dataknobs_bots.memory import BufferedDatabase, MemoryBank
+from dataknobs_data import async_database_factory
+
+db = async_database_factory.create(backend="sqlite", path="kitchen.db", table="ingredients")
+await db.connect()
+bank = MemoryBank("ingredients", {}, BufferedDatabase(db), storage_mode="external")
+await bank.refresh()
+```
 
 #### Bank Scope
 
@@ -1505,7 +1546,7 @@ error. Sections of an artifact take `scope` too.
 
 **Records stored by a version that did not write an owner** belong to nobody. A
 private bank does not read them, and the wizard logs a warning with their number
-when it is built. Set `scope: shared` to read them, which also shows every
+on its first turn. Set `scope: shared` to read them, which also shows every
 conversation the others' records. Restart and undo leave them alone.
 
 A private bank asks its database for its own records alone. The memory, file and

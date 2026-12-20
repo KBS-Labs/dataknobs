@@ -154,7 +154,7 @@ def _strategy(harness: BotTestHarness) -> Any:
     return harness.bot.reasoning_strategy
 
 
-def _live_state(harness: BotTestHarness, stage: str | None = None) -> WizardState:
+async def _live_state(harness: BotTestHarness, stage: str | None = None) -> WizardState:
     """The wizard state the last turn persisted, optionally repositioned.
 
     Read back rather than constructed, because the subflow stack is the
@@ -164,7 +164,7 @@ def _live_state(harness: BotTestHarness, stage: str | None = None) -> WizardStat
     ask about a stage other than the current one.
     """
     manager = harness.bot.get_conversation_manager(harness.context.conversation_id)
-    state = _strategy(harness)._get_wizard_state(manager)
+    state = await _strategy(harness)._get_wizard_state(manager)
     if stage is not None:
         state.current_stage = stage
     return state
@@ -265,7 +265,7 @@ async def test_a_subflow_stages_keywords_replace_the_defaults_as_they_do_standal
 
         keywords = (
             _strategy(harness)
-            ._navigator._resolve_navigation_config(_live_state(harness))
+            ._navigator._resolve_navigation_config(await _live_state(harness))
             .skip.keywords
         )
 
@@ -296,7 +296,9 @@ async def test_the_default_skip_keywords_still_apply_where_a_stage_declares_none
         await harness.chat("my name is Alice")
         strategy = _strategy(harness)
 
-        resolved = strategy._navigator._resolve_navigation_config(_live_state(harness, "sub_done"))
+        resolved = strategy._navigator._resolve_navigation_config(
+            await _live_state(harness, "sub_done")
+        )
 
         assert "skip" in resolved.skip.keywords, (
             "a subflow stage declaring no navigation of its own lost the wizard-level defaults"
@@ -707,7 +709,7 @@ async def test_an_unreadable_navigation_block_is_reported_once_per_stage() -> No
         handler = _Collect()
         nav_logger = logging.getLogger("dataknobs_bots.reasoning.wizard_navigation")
         nav_logger.addHandler(handler)
-        state = _live_state(harness)
+        state = await _live_state(harness)
         try:
             navigator._resolve_navigation_config(state)
             navigator._resolve_navigation_config(state)

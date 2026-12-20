@@ -101,7 +101,7 @@ class TestWizardPersistence:
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
         # Set up state with mixed data (serializable + non-serializable)
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "English grammar"
         state.data["_corpus_id"] = "corpus-abc"
         state.data["_corpus"] = NonSerializableObject("live corpus")
@@ -146,7 +146,7 @@ class TestWizardPersistence:
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
         # Inject non-serializable data into the state
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "Physics"
         state.data["_corpus_id"] = "corpus-phys"
         state.data["_corpus"] = NonSerializableObject("live corpus")
@@ -189,7 +189,7 @@ class TestWizardPersistence:
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
         # Step 1: Save clean wizard state to metadata (simulates previous request)
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "English grammar"
         await reasoning._save_wizard_state(conversation_manager, state)
 
@@ -197,7 +197,7 @@ class TestWizardPersistence:
         await conversation_storage.save_conversation(conversation_manager.state)
 
         # Step 2: Reload state (creates the shared reference — the bug)
-        reloaded = reasoning._get_wizard_state(conversation_manager)
+        reloaded = await reasoning._get_wizard_state(conversation_manager)
 
         # Step 3: Simulate transforms adding non-serializable object
         # (this is what initialize_bank does — no _save_wizard_state in between!)
@@ -244,7 +244,7 @@ class TestWizardPersistence:
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
         # Set up state with non-serializable object
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "Chemistry"
         state.data["_corpus"] = NonSerializableObject("live corpus")
         state.data["_corpus_id"] = "corpus-chem"
@@ -295,14 +295,14 @@ class TestWizardPersistence:
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
         # Step 1: Save clean wizard state
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "English grammar"
         await reasoning._save_wizard_state(conversation_manager, state)
         await conversation_storage.save_conversation(conversation_manager.state)
 
         # Step 2: Reload — this calls fsm.restore() which used to create
         # a shared reference between context.data and metadata
-        reloaded = reasoning._get_wizard_state(conversation_manager)
+        reloaded = await reasoning._get_wizard_state(conversation_manager)
 
         # Step 3: Simulate transform mutation (what step_async does internally)
         # This writes to wizard_state.data AND (via the old bug) to context.data
@@ -361,7 +361,7 @@ class TestEphemeralKeyRoundtrip:
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
         # Set up state with both persistent and ephemeral keys
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "Biology"
         state.data["_corpus_id"] = "corpus-bio"
         state.data["_corpus"] = NonSerializableObject("live corpus")
@@ -403,7 +403,7 @@ class TestEphemeralKeyRoundtrip:
         fsm = loader.load_from_dict(config)
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "Chemistry"
         state.data["difficulty"] = "hard"
         state.data["_corpus_id"] = "corpus-chem"

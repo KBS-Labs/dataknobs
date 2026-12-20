@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`BufferedDatabase`** (`dataknobs_bots.memory`): a synchronous database held
+  in memory over an `AsyncDatabase`. A `MemoryBank` given one never blocks:
+  `await bank.refresh()` reads the stored records and `await bank.flush()` stores
+  what has changed, undoing a change the database refuses. `ArtifactBank` has
+  `flush()` for all its sections.
+
 - **`scope: shared` on a memory bank with a persistent `backend`** lets
   conversations read each other's records. `MemoryBank` and `AsyncMemoryBank`
   take `owner=` and `scope=`, as `ArtifactBank.from_config()` and `from_dict()`
@@ -549,6 +555,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking: a wizard no longer blocks the event loop on a memory bank with a
+  persistent `backend`.** Every read and write of one did, in a turn, an undo and
+  `advance()`, stalling the process's other conversations. A turn now reads the
+  bank's records as it opens, works on them in memory, and stores changes as it
+  goes; templates, conditions and transforms use `bank()` as before. See "When a
+  Persistent Bank Reads and Writes" in `docs/configuration.md`. What changes:
+  - The bank uses its backend's async version, so a custom backend needs to be
+    registered in `async_backends`, and SQLite needs `aiosqlite`, PostgreSQL
+    `asyncpg` and S3 `aioboto3`, which `dataknobs-data`'s extras install.
+  - One connection per bank serves every conversation until `close()`, instead of
+    one opened for each conversation and turn.
+  - A database that cannot be reached fails the first turn, not the building of
+    the bot. A `backend_config` the backend refuses still fails there. The warning
+    about records with no owner is logged on the first turn too.
+  - With `scope: shared`, other conversations' changes show at the next turn, and
+    before a record is collected or a bank tool changes one.
+  - Code that changes `WizardReasoning.banks` outside a turn calls
+    `await bank.flush()` to store it at once, and before the conversation's first
+    turn `await bank.refresh()`.
+- **Breaking: `ReasoningStrategy.undo_to_checkpoint()` is `async`.** Make an
+  override `async def`, and await a call.
 - **Breaking: a memory bank with a persistent `backend` is private to its
   conversation.** For one that conversations are meant to share, set
   `scope: shared`; a restart or undo then removes only that conversation's own

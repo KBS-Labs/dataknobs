@@ -17,8 +17,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
 from dataknobs_bots.memory.artifact_bank import ArtifactBank
 from dataknobs_bots.memory.bank import MemoryBank
+from dataknobs_bots.memory.buffered import BufferedDatabase
 from dataknobs_bots.memory.catalog import ArtifactBankCatalog
 from dataknobs_bots.reasoning.wizard import WizardReasoning
 from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
@@ -50,6 +52,10 @@ def _make_wizard() -> WizardReasoning:
     loader = WizardConfigLoader()
     fsm = loader.load_from_dict(config)
     return WizardReasoning(wizard_fsm=fsm, strict_validation=False)
+
+
+def _sqlite(db_path: Path, **options: Any) -> dict[str, Any]:
+    return {"backend": "sqlite", "backend_config": {"path": str(db_path), **options}}
 
 
 def _make_sqlite_db_factory(
@@ -116,72 +122,42 @@ class TestCreateBankDb:
         assert isinstance(db, SyncMemoryDatabase)
         assert mode == "inline"
 
-    def test_sqlite_backend_returns_connected_db(self, tmp_path: Path) -> None:
-        wizard = _make_wizard()
-        db_path = str(tmp_path / "test.db")
-        db, mode = wizard._create_bank_db(
-            "items",
-            {
-                "backend": "sqlite",
-                "backend_config": {"path": db_path},
-            },
-        )
-        assert isinstance(db, SyncSQLiteDatabase)
+    def test_sqlite_backend_is_held_in_memory(self, tmp_path: Path) -> None:
+        """Building the bank's database opens nothing."""
+        db_path = tmp_path / "test.db"
+        db, mode = _make_wizard()._create_bank_db("items", _sqlite(db_path))
+        assert isinstance(db, BufferedDatabase)
         assert mode == "external"
-        # Verify the database is connected and usable
-        assert db._connected
-        db.close()
+        assert not db.loaded
+        assert not db_path.exists()
 
-    def test_sqlite_backend_table_defaults_to_bank_name(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("options", "table"), [({}, "ingredients"), ({"table": "custom_table"}, "custom_table")]
+    )
+    async def test_sqlite_backend_usable_for_crud(
+        self, tmp_path: Path, options: dict[str, Any], table: str
+    ) -> None:
+        """A bank created via _create_bank_db stores in its table, named after it by default."""
         wizard = _make_wizard()
-        db_path = str(tmp_path / "test.db")
-        db, _ = wizard._create_bank_db(
-            "ingredients",
-            {
-                "backend": "sqlite",
-                "backend_config": {"path": db_path},
-            },
-        )
-        assert db.table_name == "ingredients"
-        db.close()
-
-    def test_sqlite_backend_respects_table_config(self, tmp_path: Path) -> None:
-        wizard = _make_wizard()
-        db_path = str(tmp_path / "test.db")
-        db, _ = wizard._create_bank_db(
-            "ingredients",
-            {
-                "backend": "sqlite",
-                "backend_config": {"path": db_path, "table": "custom_table"},
-            },
-        )
-        assert db.table_name == "custom_table"
-        db.close()
-
-    def test_sqlite_backend_usable_for_crud(self, tmp_path: Path) -> None:
-        """A bank created via _create_bank_db with sqlite can do CRUD."""
-        wizard = _make_wizard()
-        db_path = str(tmp_path / "test.db")
-        db, mode = wizard._create_bank_db(
-            "ingredients",
-            {
-                "backend": "sqlite",
-                "backend_config": {"path": db_path},
-            },
-        )
+        db_path = tmp_path / "test.db"
+        db, mode = wizard._create_bank_db("ingredients", _sqlite(db_path, **options))
         bank = MemoryBank(
             name="ingredients",
             schema={"required": ["name"]},
             db=db,
             storage_mode=mode,
         )
+        await bank.refresh()
         bank.add({"name": "flour", "amount": "2 cups"})
         bank.add({"name": "sugar", "amount": "1 cup"})
-        assert bank.count() == 2
-        records = bank.all()
-        names = {r.data["name"] for r in records}
-        assert names == {"flour", "sugar"}
-        bank.close()
+        await bank.flush()
+        assert {r.data["name"] for r in bank.all()} == {"flour", "sugar"}
+        await wizard.close()
+
+        stored = SyncSQLiteDatabase({"path": str(db_path), "table": table})
+        stored.connect()
+        assert {r.get_value("name") for r in stored.all()} == {"flour", "sugar"}
+        stored.close()
 
 
 # =====================================================================

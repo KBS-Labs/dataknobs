@@ -180,6 +180,8 @@ transform. Afterwards read the state.
   `await reasoning.discard_state(state)` first to remove them.
 - An artifact catalog without a persistent backend is empty at the start of each
   call, since a catalog is not part of the state.
+- The connection behind a persistent `backend` stays open between calls, one for
+  each event loop. Call `await reasoning.close()` when you are done with the wizard.
 
 ## Hooks
 

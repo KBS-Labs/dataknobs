@@ -31,6 +31,7 @@ from typing import Any
 from dataknobs_llm.tools.context import ToolExecutionContext
 from dataknobs_llm.tools.context_aware import ContextAwareTool
 
+from dataknobs_bots.memory.bank import refresh_if_shared
 from dataknobs_bots.tools.response import error_response, success_response
 
 logger = logging.getLogger(__name__)
@@ -386,12 +387,16 @@ class LoadFromCatalogTool(ContextAwareTool):
         except ValueError as exc:
             return error_response(str(exc))
 
+        for section in artifact.sections.values():
+            await refresh_if_shared(section)
         found = catalog.load_into(entry_name, artifact)
         if not found:
             available = [e["name"] for e in catalog.list()]
             return error_response(
                 f"No artifact named '{entry_name}' in catalog. Available: {available}",
             )
+
+        await artifact.flush()
 
         compiled = artifact.compile()
         section_summary: dict[str, int] = {}
