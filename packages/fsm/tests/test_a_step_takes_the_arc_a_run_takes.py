@@ -114,3 +114,9 @@ def test_the_debugger_lists_arcs_in_priority_order() -> None:
         assert [arc["target"] for arc in offered] == ["b", "a"]
     finally:
         advanced.close()
+
+
+def test_a_states_transitions_are_listed_in_priority_order() -> None:
+    advanced = AdvancedFSM(build_fsm(_config(PRIORITY)))
+
+    assert [arc["target"] for arc in advanced.get_available_transitions("s")] == ["b", "a"]

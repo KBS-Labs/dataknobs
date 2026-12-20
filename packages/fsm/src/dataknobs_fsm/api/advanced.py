@@ -741,9 +741,9 @@ class AdvancedFSM(ResourceSurface):
             state_name: Name of state
 
         Returns:
-            List of available transition information
+            List of available transition information, highest priority first
         """
-        arcs = self.fsm.get_outgoing_arcs(state_name)
+        arcs = in_priority_order(self.fsm.get_outgoing_arcs(state_name))
         return [
             {
                 "name": arc.name,

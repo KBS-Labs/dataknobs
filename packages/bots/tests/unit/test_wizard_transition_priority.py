@@ -11,7 +11,10 @@ from typing import Any
 
 import pytest
 
-from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
+from dataknobs_bots.reasoning.wizard_loader import (
+    WizardConfigLoader,
+    transitions_in_priority_order,
+)
 from dataknobs_bots.testing import BotTestHarness, WizardConfigBuilder
 
 
@@ -36,6 +39,7 @@ def _wizard(priorities: list[int | None]) -> dict[str, Any]:
         ([None, None, -1], "t2"),
         # An unset priority is the transition's position: t1 counts as 1.
         ([1, None], "t0"),
+        ([2, None], "t1"),
     ],
 )
 async def test_the_lowest_priority_number_is_taken(
@@ -63,6 +67,13 @@ async def test_a_null_priority_counts_as_unset() -> None:
     fsm = WizardConfigLoader().load_from_dict(config)
 
     assert (await fsm.step_async({"go": True})).to_state == "t0"
+
+
+def test_a_priority_written_as_text_is_ordered_as_a_number() -> None:
+    """The compiled arc accepts ``"10"``, so the subflow scan has to as well."""
+    transitions = [{"target": "a", "priority": "10"}, {"target": "b", "priority": "9"}]
+
+    assert [t["target"] for t in transitions_in_priority_order(transitions)] == ["b", "a"]
 
 
 def _subflow(stage: str) -> dict[str, Any]:

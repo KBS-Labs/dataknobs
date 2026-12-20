@@ -106,9 +106,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   took the first arc declared whose condition held, ignoring `priority` and the
   traversal strategy, so stepping and running the same FSM could follow
   different paths. It now takes the highest priority arc, or the strategy's
-  choice, and `AdvancedFSM.set_execution_strategy()` takes effect. An FSM whose
-  arcs set no `priority` and that runs `depth_first` steps as before. Where arcs
-  do set one, check that the highest number is the arc you want first.
+  choice, and `AdvancedFSM.set_execution_strategy()` takes effect.
+  `AdvancedFSM.get_available_transitions()` and the debugger list arcs highest
+  priority first. An FSM whose arcs set no `priority` and that runs `depth_first`
+  steps as before. Where arcs do set one, check that the highest number is the
+  arc you want first.
 - **BREAKING: a traversal strategy that does not exist raises `ValueError`.** An
   engine's `strategy`, `AdvancedFSM.set_execution_strategy()` and the
   `strategy` of a `BatchExecutor.create_benchmark()` configuration stored any

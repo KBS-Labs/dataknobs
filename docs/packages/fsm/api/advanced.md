@@ -633,7 +633,7 @@ Inspect FSM structure and state:
 ### Get Available Transitions
 
 ```python
-# Get transitions from a state
+# Get transitions from a state, highest priority first
 transitions = advanced_fsm.get_available_transitions("process_data")
 
 for trans in transitions:
