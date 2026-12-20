@@ -158,22 +158,22 @@ config_registries.register("embedding", _resolve_llm_config_cls, allow_overwrite
 class LLMProviderFactory:
     """Factory for creating LLM providers from configuration.
 
-    This factory class integrates with the dataknobs Config system,
-    allowing providers to be instantiated via Config.get_factory().
+    It can be called two ways. ``create(config)`` takes the settings whole, and
+    ``create(**settings)`` takes them as keywords, which is how ``Config`` and
+    ``ConfigBindingResolver`` call every factory they hold.
 
     Example:
         ```python
         from dataknobs_config import Config
         config = Config({
             "llm": [{
-                "name": "gpt4",
-                "provider": "openai",
-                "model": "gpt-4",
+                "name": "main",
+                "provider": "ollama",
+                "model": "llama3.2",
                 "factory": "dataknobs_llm.LLMProviderFactory"
             }]
         })
-        factory = config.get_factory("llm", "gpt4")
-        provider = factory.create(config.get("llm", "gpt4"))
+        provider = config.get_instance("llm", "main")
         ```
     """
 
@@ -187,14 +187,14 @@ class LLMProviderFactory:
 
     def create(
         self,
-        config: LLMConfig | Config | dict[str, Any],
+        config: LLMConfig | Config | dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> AsyncLLMProvider | SyncProviderAdapter:
         """Create an LLM provider from configuration.
 
         The return type is a union because ``is_async`` is a *constructor*
-        flag, which no overload can discriminate — this method has to be
-        callable through the ``Config`` factory protocol, where the caller
+        flag, which no overload can discriminate — this method is
+        called through the ``Config`` factory protocol, where the caller
         holds a factory object and not the flag that built it. Code that
         knows which half it wants should call :func:`create_llm_provider`
         instead, whose ``is_async`` is an argument and is therefore typed.
@@ -207,18 +207,28 @@ class LLMProviderFactory:
         registry existed.
 
         Args:
-            config: Configuration (LLMConfig, Config object, or dict)
-            **kwargs: Additional arguments passed to provider constructor
-                (e.g. ``prompt_builder=``). Every built-in provider takes
-                ``(config, prompt_builder=None)``; ``EchoProvider`` takes
-                several more.
+            config: Configuration (LLMConfig, Config object, or dict). Omit it
+                to give the settings as keywords instead.
+            **kwargs: With ``config``, additional arguments passed to the
+                provider constructor (e.g. ``prompt_builder=``). Every
+                built-in provider takes ``(config, prompt_builder=None)``;
+                ``EchoProvider`` takes several more. Without ``config``, the
+                settings themselves: ``create(provider="echo", model="m")`` is
+                ``create({"provider": "echo", "model": "m"})``, and a key
+                ``LLMConfig`` does not read is refused, a constructor argument
+                included.
 
         Returns:
             LLM provider instance
 
         Raises:
+            ConfigFieldError: If the settings lack ``provider`` or ``model``,
+                or carry a key ``LLMConfig`` does not read
             ValueError: If provider type is unknown
         """
+        if config is None:
+            config, kwargs = kwargs, {}
+
         # Normalize config to LLMConfig
         llm_config = normalize_llm_config(config)
 
@@ -308,7 +318,7 @@ class LLMProviderFactory:
 
     def __call__(
         self,
-        config: LLMConfig | Config | dict[str, Any],
+        config: LLMConfig | Config | dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> AsyncLLMProvider | SyncProviderAdapter:
         """Allow factory to be called directly.
@@ -316,8 +326,8 @@ class LLMProviderFactory:
         Makes the factory callable for convenience.
 
         Args:
-            config: Configuration
-            **kwargs: Additional arguments
+            config: As :meth:`create`
+            **kwargs: As :meth:`create`
 
         Returns:
             LLM provider instance

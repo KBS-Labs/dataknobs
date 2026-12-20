@@ -253,6 +253,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`LLMProviderFactory` can be used as a config factory.**
+  `create(**settings)` now builds a provider, as every other dataknobs factory
+  does. `Config.get_instance` with `factory: dataknobs_llm.LLMProviderFactory`,
+  and a `ConfigBindingResolver` the factory is registered with, call it that way
+  and failed with a `TypeError` for every provider. `create(config, **kwargs)`
+  is unchanged: there the keywords go to the provider's constructor.
+
 - **An `LLMWorkflow` step is run under its own `model_config`.** Providers were
   reused by provider and model name alone, so a second step naming the same
   model got the first step's address, key, temperature and every other setting.

@@ -1,418 +1,239 @@
-"""Tests for resource resolution utilities."""
+"""Resource resolution against real environments, factories and backends.
 
-from unittest.mock import AsyncMock, MagicMock, patch
+Every test builds the resource it names, so a factory the resolver cannot call
+fails here rather than at the first deployment.
+"""
 
+import re
+from pathlib import Path
+
+import numpy as np
 import pytest
+import yaml
+from dataknobs_bots.config import (
+    BotResourceResolver,
+    create_bot_resolver,
+    register_database_factory,
+    register_embedding_factory,
+    register_llm_factory,
+    register_vector_store_factory,
+)
+from dataknobs_config import BindingResolverError, ConfigBindingResolver, EnvironmentConfig
+from dataknobs_data import Record
+from dataknobs_data.backends.memory import AsyncMemoryDatabase
+from dataknobs_data.vector.stores.memory import MemoryVectorStore
+from dataknobs_llm import EchoProvider
+from dataknobs_llm.llm import HuggingFaceProvider
+
+RESOURCES = {
+    "llm_providers": {"default": {"provider": "echo", "model": "chat", "temperature": 0.2}},
+    "databases": {"conversations": {"backend": "memory"}},
+    "vector_stores": {"knowledge": {"backend": "memory", "dimensions": 8}},
+    "embedding_providers": {"default": {"provider": "echo", "model": "embed", "dimensions": 8}},
+}
+
+#: Resource type, logical name, and the class each must resolve to.
+EXPECTED = [
+    ("llm_providers", "default", EchoProvider),
+    ("databases", "conversations", AsyncMemoryDatabase),
+    ("vector_stores", "knowledge", MemoryVectorStore),
+    ("embedding_providers", "default", EchoProvider),
+]
+
+
+@pytest.fixture
+def environment() -> EnvironmentConfig:
+    return EnvironmentConfig(name="test", resources=RESOURCES)
+
+
+@pytest.fixture
+def resolver(environment: EnvironmentConfig) -> BotResourceResolver:
+    return BotResourceResolver(environment)
 
 
 class TestCreateBotResolver:
-    """Tests for create_bot_resolver function."""
+    @pytest.mark.parametrize(("resource_type", "name", "expected"), EXPECTED)
+    def test_every_default_factory_builds_its_resource(
+        self, environment: EnvironmentConfig, resource_type: str, name: str, expected: type
+    ) -> None:
+        resolver = create_bot_resolver(environment)
+        assert isinstance(resolver.resolve(resource_type, name), expected)
 
-    @pytest.fixture
-    def mock_env_config(self):
-        """Create mock environment config."""
-        mock = MagicMock()
-        mock.name = "test"
-        mock.resources = {
-            "llm_providers": {
-                "default": {"provider": "echo", "model": "test"},
+    @pytest.mark.parametrize(("resource_type", "name", "expected"), EXPECTED)
+    async def test_every_default_factory_builds_its_resource_async(
+        self, environment: EnvironmentConfig, resource_type: str, name: str, expected: type
+    ) -> None:
+        resolver = create_bot_resolver(environment)
+        assert isinstance(await resolver.resolve_async(resource_type, name), expected)
+
+    def test_registers_exactly_the_four_resource_types(
+        self, environment: EnvironmentConfig
+    ) -> None:
+        registered = create_bot_resolver(environment).get_registered_types()
+        assert sorted(registered) == sorted(RESOURCES)
+
+    def test_no_defaults_registers_nothing(self, environment: EnvironmentConfig) -> None:
+        resolver = create_bot_resolver(environment, register_defaults=False)
+        assert resolver.get_registered_types() == []
+
+    @pytest.mark.parametrize(
+        ("resolve", "expected"), [(True, "from-env"), (False, "${ACME_MODEL}")]
+    )
+    def test_env_vars_are_resolved_unless_declined(
+        self, monkeypatch: pytest.MonkeyPatch, resolve: bool, expected: str
+    ) -> None:
+        monkeypatch.setenv("ACME_MODEL", "from-env")
+        env = EnvironmentConfig(
+            name="test",
+            resources={
+                "llm_providers": {"default": {"provider": "echo", "model": "${ACME_MODEL}"}}
             },
-            "databases": {
-                "conversations": {"backend": "memory"},
-            },
-            "vector_stores": {
-                "knowledge": {"backend": "memory", "dimensions": 768},
-            },
-            "embedding_providers": {
-                "default": {"provider": "echo", "model": "test-embed"},
-            },
-        }
-        mock.get_resource = MagicMock(side_effect=lambda type_, name: mock.resources[type_][name])
-        return mock
-
-    def test_create_bot_resolver_registers_all_factories(self, mock_env_config):
-        """Test that create_bot_resolver registers all default factories."""
-        # Patch at the source modules where imports come from
-        with (
-            patch("dataknobs_config.ConfigBindingResolver") as mock_resolver_class,
-            patch("dataknobs_llm.llm.LLMProviderFactory"),
-            patch("dataknobs_data.factory.AsyncDatabaseFactory"),
-            patch("dataknobs_data.vector.stores.VectorStoreFactory"),
-        ):
-            mock_resolver = MagicMock()
-            mock_resolver_class.return_value = mock_resolver
-
-            from dataknobs_bots.config import create_bot_resolver
-
-            create_bot_resolver(mock_env_config)
-
-            # Should register 4 factories
-            assert mock_resolver.register_factory.call_count == 4
-
-            # Check which types were registered
-            registered_types = [
-                call.args[0] for call in mock_resolver.register_factory.call_args_list
-            ]
-            assert "llm_providers" in registered_types
-            assert "databases" in registered_types
-            assert "vector_stores" in registered_types
-            assert "embedding_providers" in registered_types
-
-    def test_create_bot_resolver_no_defaults(self, mock_env_config):
-        """Test creating resolver without registering defaults."""
-        with patch("dataknobs_config.ConfigBindingResolver") as mock_resolver_class:
-            mock_resolver = MagicMock()
-            mock_resolver_class.return_value = mock_resolver
-
-            from dataknobs_bots.config import create_bot_resolver
-
-            create_bot_resolver(mock_env_config, register_defaults=False)
-
-            # Should not register any factories
-            assert mock_resolver.register_factory.call_count == 0
+        )
+        llm = create_bot_resolver(env, resolve_env_vars=resolve).resolve("llm_providers", "default")
+        assert llm.config.model == expected
 
 
-class TestIndividualFactoryRegistration:
-    """Tests for individual factory registration functions."""
-
-    @pytest.fixture
-    def mock_resolver(self):
-        """Create mock resolver."""
-        return MagicMock()
-
-    def test_register_llm_factory(self, mock_resolver):
-        """Test registering LLM factory."""
-        with patch("dataknobs_llm.llm.LLMProviderFactory") as mock_factory_class:
-            mock_factory = MagicMock()
-            mock_factory_class.return_value = mock_factory
-
-            from dataknobs_bots.config.resolution import register_llm_factory
-
-            register_llm_factory(mock_resolver)
-
-            mock_factory_class.assert_called_once_with(is_async=True)
-            mock_resolver.register_factory.assert_called_once_with("llm_providers", mock_factory)
-
-    def test_register_database_factory(self, mock_resolver):
-        """Test registering database factory."""
-        with patch("dataknobs_data.factory.AsyncDatabaseFactory") as mock_factory_class:
-            mock_factory = MagicMock()
-            mock_factory_class.return_value = mock_factory
-
-            from dataknobs_bots.config.resolution import register_database_factory
-
-            register_database_factory(mock_resolver)
-
-            mock_factory_class.assert_called_once()
-            mock_resolver.register_factory.assert_called_once_with("databases", mock_factory)
-
-    def test_register_vector_store_factory(self, mock_resolver):
-        """Test registering vector store factory."""
-        with patch("dataknobs_data.vector.stores.VectorStoreFactory") as mock_factory_class:
-            mock_factory = MagicMock()
-            mock_factory_class.return_value = mock_factory
-
-            from dataknobs_bots.config.resolution import register_vector_store_factory
-
-            register_vector_store_factory(mock_resolver)
-
-            mock_factory_class.assert_called_once()
-            mock_resolver.register_factory.assert_called_once_with("vector_stores", mock_factory)
-
-    def test_register_embedding_factory(self, mock_resolver):
-        """Test registering embedding factory."""
-        with patch("dataknobs_llm.llm.LLMProviderFactory") as mock_factory_class:
-            mock_factory = MagicMock()
-            mock_factory_class.return_value = mock_factory
-
-            from dataknobs_bots.config.resolution import register_embedding_factory
-
-            register_embedding_factory(mock_resolver)
-
-            mock_factory_class.assert_called_once_with(is_async=True)
-            mock_resolver.register_factory.assert_called_once_with(
-                "embedding_providers", mock_factory
-            )
+@pytest.mark.parametrize(
+    ("register", "resource_type", "name", "expected"),
+    [
+        (register_llm_factory, *EXPECTED[0]),
+        (register_database_factory, *EXPECTED[1]),
+        (register_vector_store_factory, *EXPECTED[2]),
+        (register_embedding_factory, *EXPECTED[3]),
+    ],
+)
+def test_a_factory_registered_alone_builds_its_resource(
+    environment: EnvironmentConfig, register, resource_type: str, name: str, expected: type
+) -> None:
+    resolver = ConfigBindingResolver(environment)
+    register(resolver)
+    assert resolver.get_registered_types() == [resource_type]
+    assert isinstance(resolver.resolve(resource_type, name), expected)
 
 
 class TestBotResourceResolver:
-    """Tests for BotResourceResolver class."""
+    async def test_get_llm_is_ready_to_complete(self, resolver: BotResourceResolver) -> None:
+        llm = await resolver.get_llm("default")
+        assert llm.is_initialized
+        assert llm.config.temperature == 0.2
+        assert "hello" in (await llm.complete("hello")).content
 
-    @pytest.fixture
-    def mock_env_config(self):
-        """Create mock environment config."""
-        mock = MagicMock()
-        mock.name = "test"
-        return mock
+    async def test_get_llm_applies_overrides(self, resolver: BotResourceResolver) -> None:
+        llm = await resolver.get_llm("default", use_cache=False, temperature=0.9)
+        assert (llm.config.model, llm.config.temperature) == ("chat", 0.9)
 
-    @pytest.fixture
-    def mock_underlying_resolver(self):
-        """Create mock underlying resolver."""
-        mock = MagicMock()
-        mock.get_registered_types.return_value = [
-            "llm_providers",
-            "databases",
-            "vector_stores",
-            "embedding_providers",
-        ]
-        return mock
+    async def test_get_embedding_provider_is_ready_to_embed(
+        self, resolver: BotResourceResolver
+    ) -> None:
+        embedder = await resolver.get_embedding_provider("default")
+        assert embedder.is_initialized
+        assert len(await embedder.embed("hello")) == 8
 
-    def test_init_creates_resolver(self, mock_env_config):
-        """Test that init creates underlying resolver."""
-        with patch("dataknobs_bots.config.resolution.create_bot_resolver") as mock_create:
-            mock_resolver = MagicMock()
-            mock_create.return_value = mock_resolver
+    async def test_get_database_is_ready_to_write(self, resolver: BotResourceResolver) -> None:
+        db = await resolver.get_database("conversations")
+        record_id = await db.create(Record({"text": "hello"}))
+        again = await resolver.get_database("conversations")
+        assert (await again.read(record_id)).get_value("text") == "hello"
 
-            from dataknobs_bots.config import BotResourceResolver
+    async def test_get_vector_store_is_ready_to_search(self, resolver: BotResourceResolver) -> None:
+        store = await resolver.get_vector_store("knowledge")
+        await store.add_vectors(np.ones((1, 8), dtype=np.float32), ids=["a"])
+        assert [hit[0] for hit in await store.search(np.ones(8, dtype=np.float32), k=1)] == ["a"]
 
-            bot_resolver = BotResourceResolver(mock_env_config)
+    @pytest.mark.parametrize("method", ["get_llm", "get_embedding_provider"])
+    async def test_a_cached_provider_is_initialized_once(
+        self, resolver: BotResourceResolver, method: str
+    ) -> None:
+        first = await getattr(resolver, method)("default")
+        second = await getattr(resolver, method)("default")
+        assert second is first
+        assert first.init_count == 1
 
-            mock_create.assert_called_once_with(mock_env_config, resolve_env_vars=True)
-            assert bot_resolver.environment is mock_env_config
-            assert bot_resolver.resolver is mock_resolver
+    async def test_a_closed_provider_is_initialized_again(
+        self, resolver: BotResourceResolver
+    ) -> None:
+        llm = await resolver.get_llm("default")
+        await llm.close()
+        again = await resolver.get_llm("default")
+        assert again is llm
+        assert again.is_initialized
 
-    @pytest.mark.asyncio
-    async def test_get_llm(self, mock_env_config):
-        """Test getting initialized LLM provider."""
-        with patch("dataknobs_bots.config.resolution.create_bot_resolver") as mock_create:
-            mock_resolver = MagicMock()
-            mock_llm = AsyncMock()
-            mock_resolver.resolve.return_value = mock_llm
-            mock_create.return_value = mock_resolver
+    async def test_clear_cache_is_per_type_or_whole(self, resolver: BotResourceResolver) -> None:
+        llm = await resolver.get_llm("default")
+        db = await resolver.get_database("conversations")
 
-            from dataknobs_bots.config import BotResourceResolver
+        resolver.clear_cache("llm_providers")
+        assert await resolver.get_llm("default") is not llm
+        assert await resolver.get_database("conversations") is db
 
-            bot_resolver = BotResourceResolver(mock_env_config)
-            llm = await bot_resolver.get_llm("default")
+        resolver.clear_cache()
+        assert await resolver.get_database("conversations") is not db
 
-            mock_resolver.resolve.assert_called_once_with(
-                "llm_providers", "default", use_cache=True
-            )
-            mock_llm.initialize.assert_awaited_once()
-            assert llm is mock_llm
-
-    @pytest.mark.asyncio
-    async def test_get_llm_with_overrides(self, mock_env_config):
-        """Test getting LLM with overrides."""
-        with patch("dataknobs_bots.config.resolution.create_bot_resolver") as mock_create:
-            mock_resolver = MagicMock()
-            mock_llm = AsyncMock()
-            mock_resolver.resolve.return_value = mock_llm
-            mock_create.return_value = mock_resolver
-
-            from dataknobs_bots.config import BotResourceResolver
-
-            bot_resolver = BotResourceResolver(mock_env_config)
-            llm = await bot_resolver.get_llm("default", use_cache=False, temperature=0.5)
-
-            mock_resolver.resolve.assert_called_once_with(
-                "llm_providers", "default", use_cache=False, temperature=0.5
-            )
-            assert llm is mock_llm
-
-    @pytest.mark.asyncio
-    async def test_get_database(self, mock_env_config):
-        """Test getting initialized database."""
-        with patch("dataknobs_bots.config.resolution.create_bot_resolver") as mock_create:
-            mock_resolver = MagicMock()
-            mock_db = AsyncMock()
-            mock_resolver.resolve.return_value = mock_db
-            mock_create.return_value = mock_resolver
-
-            from dataknobs_bots.config import BotResourceResolver
-
-            bot_resolver = BotResourceResolver(mock_env_config)
-            db = await bot_resolver.get_database("conversations")
-
-            mock_resolver.resolve.assert_called_once_with(
-                "databases", "conversations", use_cache=True
-            )
-            mock_db.connect.assert_awaited_once()
-            assert db is mock_db
-
-    @pytest.mark.asyncio
-    async def test_get_database_no_connect(self, mock_env_config):
-        """Test getting database without connect method."""
-        with patch("dataknobs_bots.config.resolution.create_bot_resolver") as mock_create:
-            mock_resolver = MagicMock()
-            mock_db = MagicMock(spec=[])  # No connect method
-            mock_resolver.resolve.return_value = mock_db
-            mock_create.return_value = mock_resolver
-
-            from dataknobs_bots.config import BotResourceResolver
-
-            bot_resolver = BotResourceResolver(mock_env_config)
-            db = await bot_resolver.get_database("conversations")
-
-            assert db is mock_db
-
-    @pytest.mark.asyncio
-    async def test_get_vector_store(self, mock_env_config):
-        """Test getting initialized vector store."""
-        with patch("dataknobs_bots.config.resolution.create_bot_resolver") as mock_create:
-            mock_resolver = MagicMock()
-            mock_vs = AsyncMock()
-            mock_resolver.resolve.return_value = mock_vs
-            mock_create.return_value = mock_resolver
-
-            from dataknobs_bots.config import BotResourceResolver
-
-            bot_resolver = BotResourceResolver(mock_env_config)
-            vs = await bot_resolver.get_vector_store("knowledge")
-
-            mock_resolver.resolve.assert_called_once_with(
-                "vector_stores", "knowledge", use_cache=True
-            )
-            mock_vs.initialize.assert_awaited_once()
-            assert vs is mock_vs
-
-    @pytest.mark.asyncio
-    async def test_get_embedding_provider(self, mock_env_config):
-        """Test getting initialized embedding provider."""
-        with patch("dataknobs_bots.config.resolution.create_bot_resolver") as mock_create:
-            mock_resolver = MagicMock()
-            mock_embedder = AsyncMock()
-            mock_resolver.resolve.return_value = mock_embedder
-            mock_create.return_value = mock_resolver
-
-            from dataknobs_bots.config import BotResourceResolver
-
-            bot_resolver = BotResourceResolver(mock_env_config)
-            embedder = await bot_resolver.get_embedding_provider("default")
-
-            mock_resolver.resolve.assert_called_once_with(
-                "embedding_providers", "default", use_cache=True
-            )
-            mock_embedder.initialize.assert_awaited_once()
-            assert embedder is mock_embedder
-
-    def test_clear_cache(self, mock_env_config):
-        """Test clearing cache."""
-        with patch("dataknobs_bots.config.resolution.create_bot_resolver") as mock_create:
-            mock_resolver = MagicMock()
-            mock_create.return_value = mock_resolver
-
-            from dataknobs_bots.config import BotResourceResolver
-
-            bot_resolver = BotResourceResolver(mock_env_config)
-
-            # Clear all cache
-            bot_resolver.clear_cache()
-            mock_resolver.clear_cache.assert_called_with(None)
-
-            # Clear specific type
-            bot_resolver.clear_cache("llm_providers")
-            mock_resolver.clear_cache.assert_called_with("llm_providers")
-
-    def test_repr(self, mock_env_config):
-        """Test string representation."""
-        with patch("dataknobs_bots.config.resolution.create_bot_resolver") as mock_create:
-            mock_resolver = MagicMock()
-            mock_resolver.get_registered_types.return_value = ["llm_providers", "databases"]
-            mock_create.return_value = mock_resolver
-
-            from dataknobs_bots.config import BotResourceResolver
-
-            bot_resolver = BotResourceResolver(mock_env_config)
-            repr_str = repr(bot_resolver)
-
-            assert "BotResourceResolver" in repr_str
-            assert "test" in repr_str
-            assert "llm_providers" in repr_str
-
-
-class TestModuleExports:
-    """Test module exports."""
-
-    def test_config_module_exports(self):
-        """Test that config module exports expected items."""
-        from dataknobs_bots.config import (
-            BotResourceResolver,
-            create_bot_resolver,
-            register_database_factory,
-            register_embedding_factory,
-            register_llm_factory,
-            register_vector_store_factory,
-        )
-
-        # Just verify they're importable
-        assert callable(create_bot_resolver)
-        assert callable(register_llm_factory)
-        assert callable(register_database_factory)
-        assert callable(register_vector_store_factory)
-        assert callable(register_embedding_factory)
-        assert isinstance(BotResourceResolver, type)
-
-
-class TestIntegrationWithRealResolver:
-    """Integration tests using the real ConfigBindingResolver."""
-
-    @pytest.fixture
-    def test_env_config(self):
-        """Create a real environment config for testing."""
-        from dataknobs_config import EnvironmentConfig
-
-        return EnvironmentConfig(
+    async def test_an_unknown_setting_is_named_on_the_cause(self) -> None:
+        env = EnvironmentConfig(
             name="test",
             resources={
-                "llm_providers": {
-                    "default": {"provider": "echo", "model": "test"},
-                },
-                "databases": {
-                    "conversations": {"backend": "memory"},
-                },
-                "vector_stores": {
-                    "knowledge": {"backend": "memory", "dimensions": 768},
-                },
-                "embedding_providers": {
-                    "default": {"provider": "echo", "model": "test-embed"},
-                },
+                "llm_providers": {"default": {"provider": "echo", "model": "m", "temprature": 1}}
             },
         )
+        with pytest.raises(BindingResolverError) as caught:
+            await BotResourceResolver(env).get_llm("default")
+        assert "temprature" in str(caught.value.__cause__)
 
-    def test_create_resolver_with_real_env(self, test_env_config):
-        """Test creating resolver with real environment config."""
-        from dataknobs_bots.config import create_bot_resolver
+    def test_exposes_its_environment_and_types(
+        self, resolver: BotResourceResolver, environment: EnvironmentConfig
+    ) -> None:
+        assert resolver.environment is environment
+        assert isinstance(resolver.resolver, ConfigBindingResolver)
+        assert "environment='test'" in repr(resolver)
+        assert "llm_providers" in repr(resolver)
 
-        resolver = create_bot_resolver(test_env_config)
 
-        # Verify all factories are registered
-        assert resolver.has_factory("llm_providers")
-        assert resolver.has_factory("databases")
-        assert resolver.has_factory("vector_stores")
-        assert resolver.has_factory("embedding_providers")
+async def test_getting_a_cached_provider_again_keeps_its_open_session() -> None:
+    """A second ``initialize`` would open a session and leave the first unclosed.
 
-        # Verify registered types
-        types = resolver.get_registered_types()
-        assert len(types) == 4
+    HuggingFace, because its ``initialize`` opens a session and sends nothing.
+    """
+    settings = {"provider": "huggingface", "model": "m", "api_key": "unused"}
+    env = EnvironmentConfig(name="test", resources={"llm_providers": {"default": settings}})
+    resolver = BotResourceResolver(env)
+    llm = await resolver.get_llm("default")
+    assert isinstance(llm, HuggingFaceProvider)
+    session = llm._session
+    try:
+        await resolver.get_llm("default")
+        assert llm._session is session
+    finally:
+        await llm.close()
+    assert session.closed
 
-    def test_resolver_env_vars_flag(self, test_env_config):
-        """Test resolve_env_vars parameter."""
-        from dataknobs_bots.config import create_bot_resolver
 
-        # With env var resolution (default)
-        resolver = create_bot_resolver(test_env_config, resolve_env_vars=True)
-        assert resolver._resolve_env_vars is True
+_DOCS = Path(__file__).resolve().parents[3]
 
-        # Without env var resolution
-        resolver = create_bot_resolver(test_env_config, resolve_env_vars=False)
-        assert resolver._resolve_env_vars is False
 
-    def test_bot_resource_resolver_with_real_env(self, test_env_config):
-        """Test BotResourceResolver with real environment config."""
-        from dataknobs_bots.config import BotResourceResolver
-
-        bot_resolver = BotResourceResolver(test_env_config)
-
-        assert bot_resolver.environment is test_env_config
-        assert bot_resolver.resolver.has_factory("llm_providers")
-
-    def test_resolver_cache_clear(self, test_env_config):
-        """Test cache clearing on resolver."""
-        from dataknobs_bots.config import BotResourceResolver
-
-        bot_resolver = BotResourceResolver(test_env_config)
-
-        # Clear cache should not error
-        bot_resolver.clear_cache()
-        bot_resolver.clear_cache("llm_providers")
+@pytest.mark.parametrize(
+    "page",
+    [
+        "packages/bots/README.md",
+        "packages/bots/docs/configuration.md",
+        "packages/bots/docs/migration.md",
+        "docs/packages/bots/guides/environment-aware.md",
+    ],
+)
+def test_documented_provider_resources_resolve(page: str) -> None:
+    """Every provider an environment example declares can be built as written."""
+    built = 0
+    for block in re.findall(r"^```yaml\n(.*?)^```", (_DOCS / page).read_text(), re.M | re.S):
+        if not re.search(r"^resources:", block, re.M):
+            continue
+        for document in yaml.safe_load_all(block):
+            resources = document.get("resources") if isinstance(document, dict) else None
+            for resource_type in ("llm_providers", "embedding_providers"):
+                for name, config in ((resources or {}).get(resource_type) or {}).items():
+                    env = EnvironmentConfig(name="docs", resources={resource_type: {name: config}})
+                    provider = create_bot_resolver(env, resolve_env_vars=False).resolve(
+                        resource_type, name
+                    )
+                    assert provider.config.model == config["model"]
+                    built += 1
+    assert built, f"{page} no longer declares a provider resource"
