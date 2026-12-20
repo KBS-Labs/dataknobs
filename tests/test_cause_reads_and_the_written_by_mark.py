@@ -163,6 +163,7 @@ MARK_SITES: dict[tuple[str, str], int] = {
     # wrote, and fixed text.
     ("dataknobs_bots/reasoning/wizard_types.py", "stage_tool_refusal"): 1,
     ("dataknobs_bots/reasoning/wizard.py", "WizardReasoning._setup_artifact_static"): 1,
+    ("dataknobs_bots/reasoning/wizard.py", "WizardReasoning._check_bank_scopes"): 1,
     ("dataknobs_bots/reasoning/wizard.py", "WizardReasoning.from_config"): 2,
     ("dataknobs_bots/reasoning/wizard_loader.py", "WizardConfigLoader.load_from_dict"): 2,
     ("dataknobs_bots/reasoning/wizard_loader.py", "WizardConfigLoader._translate_transition"): 1,
