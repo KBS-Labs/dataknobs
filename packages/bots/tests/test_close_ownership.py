@@ -1095,26 +1095,26 @@ class TestWizardRestoreReleasesPriorBanks:
         )
 
         assert len(created) == 1, "init built one owned section db"
-        init_section_db = created[0]
-        assert init_section_db.close_count == 0
 
         manager = await _real_conversation_manager()
-        # First access: fresh state (no persisted fsm_state) — banks untouched.
+        # First access: fresh state (no persisted fsm_state) — the conversation
+        # gets a section db of its own, and the one init opened is closed.
         state = strategy._get_wizard_state(manager)
-        assert len(created) == 1
+        init_section_db, first_section_db = created
+        assert (init_section_db.close_count, first_section_db.close_count) == (1, 0)
         # Persist banks + artifact + fsm_state to the manager's metadata.
         await strategy._save_wizard_state(manager, state)
 
         # Second access: restore branch rebuilds the artifact, opening a new
-        # section connection. The prior (init) section db must be closed first.
+        # section connection. The prior turn's section db must be closed first.
         strategy._get_wizard_state(manager)
 
-        assert init_section_db.close_count == 1, (
+        assert first_section_db.close_count == 1, (
             "restore must close the prior turn's section db before rebuilding"
         )
         # The rebuild really did open a fresh connection (the leak window is
         # real — the old db was not merely reused in place).
-        assert len(created) >= 2, "restore rebuilt the section with a new db"
+        assert len(created) >= 3, "restore rebuilt the section with a new db"
 
         await strategy.close()
 
@@ -1451,8 +1451,11 @@ class TestWizardPerConversationScoping:
     async def test_single_conversation_uses_exactly_one_slot(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Parity guard: a single conversation adopts the construction slot
-        (byte-identical single-conversation build) — no slot proliferation.
+        """A single conversation takes the construction slot's place.
+
+        Its bank database is opened anew, since the records a persistent bank
+        adds before any conversation runs are no conversation's, and the one
+        construction opened is closed.
         """
         created: list[CountingSyncDB] = []
         _patch_counting_factory(monkeypatch, created)
@@ -1462,9 +1465,8 @@ class TestWizardPerConversationScoping:
         assert len(created) == 1
 
         mgr = await _real_conversation_manager()
-        # First turn adopts the construction slot — no second db built.
         state = strategy._get_wizard_state(mgr)
-        assert len(created) == 1, "first turn must adopt, not rebuild"
+        assert [db.close_count for db in created] == [1, 0]
         assert len(strategy._conv_state) == 1, "exactly one conversation slot"
 
         await strategy._save_wizard_state(mgr, state)

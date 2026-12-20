@@ -629,7 +629,7 @@ Undo coordinates rollback across all DynaBot subsystems:
 | Conversation tree | Navigates to checkpoint node; next message branches |
 | Memory (Buffer/Summary) | Pops messages added since checkpoint |
 | Wizard FSM state | Restores from per-node metadata |
-| Memory banks | Removes records whose `source_node_id` is not an ancestor of the checkpoint |
+| Memory banks | Removes the conversation's records whose `source_node_id` is not an ancestor of the checkpoint |
 
 #### Limitations
 

@@ -842,6 +842,23 @@ class ReasoningStrategy(ABC):
                 has just reclaimed.
         """
 
+    async def on_conversation_deleted(  # noqa: B027
+        self, conversation_id: str
+    ) -> None:
+        """Remove whatever the strategy stored for a conversation being deleted.
+
+        Called by ``DynaBot.clear_conversation`` before the conversation is
+        deleted from storage, and before :meth:`on_conversation_evicted`.
+        Default no-op: override it if the strategy keeps anything of a
+        conversation's outside the conversation itself (e.g. the records of a
+        wizard's memory bank in a persistent backend). An exception stops the
+        deletion, so that it can be tried again.
+
+        Args:
+            conversation_id: The conversation being deleted. It may not be
+                resident in memory.
+        """
+
     async def close(self) -> None:  # noqa: B027
         """Release resources held by this strategy.
 

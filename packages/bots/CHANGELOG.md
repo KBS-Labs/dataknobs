@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`scope: shared` on a memory bank with a persistent `backend`** lets
+  conversations read each other's records. `MemoryBank` and `AsyncMemoryBank`
+  take `owner=` and `scope=`, as `ArtifactBank.from_config()` and `from_dict()`
+  take `owner=`; `BankRecord.owner` says whose a record is, and
+  `count_without_owner()` how many a private bank leaves out because nothing
+  does.
+
+- **`ReasoningStrategy.on_conversation_deleted(conversation_id)`**, called by
+  `DynaBot.clear_conversation()`, for a strategy that stores something of a
+  conversation's outside the conversation.
+
 - **`WizardFSM.position_at(stage, data)`** returns an `FSMPosition`, a place in
   the FSM that is stepped (`await position.step_async(data)`) without moving the
   FSM's own `current_stage`. Use it to step one `WizardFSM` for several
@@ -89,8 +100,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WizardState` it was given, so one user's step read and wrote another's
   records, and they were lost when the process ended. Each state now carries its
   own: see `WizardState.banks` and `WizardState.artifact`, and "Memory banks and
-  artifacts" in `docs/wizard-advance-api.md`. A bank with a persistent `backend`
-  is still shared by everyone who uses it.
+  artifacts" in `docs/wizard-advance-api.md`.
+
+- **Conversations no longer share a memory bank that has a persistent
+  `backend`.** Its records were stored with nothing to say whose they were, so
+  every conversation read all of them, a restart deleted all of them, and an undo
+  could delete another conversation's. Each record now has an owner, the
+  conversation or the `advance()` state, and a bank reads, restarts and undoes
+  only its own. Artifact sections are the same. `DynaBot.clear_conversation()`
+  removes the conversation's records too, where it left them behind.
+
+- **A memory bank can change its `backend`.** Moving one to a persistent backend
+  failed a saved conversation at its second turn, and moving one off it lost
+  what each turn added. A saved
+  conversation's artifact also kept the section settings it was first saved with,
+  so it did not take up the change; the config now decides.
+
+- **An artifact section on a persistent backend is seeded once.** The seed's
+  records were added again each time a wizard was built and for each new
+  conversation.
 
 - **A wizard called during another wizard's turn no longer takes its banks.** A
   hook, transform or tool that advanced a wizard, or chatted with a bot, in the
@@ -498,6 +526,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package that lives in.
 
 ### Changed
+
+- **Breaking: a memory bank with a persistent `backend` is private to its
+  conversation.** For one that conversations are meant to share, set
+  `scope: shared`; a restart or undo then removes only that conversation's own
+  records. Records stored by an earlier version have no owner: a private bank
+  does not read them, and the wizard logs a warning with their number when it is
+  built. `scope: shared` reads them. See "Bank Scope" in `docs/configuration.md`.
 
 - **Breaking: after `advance()`, read memory banks from the state.**
   `state.banks["<name>"]["records"]` holds them, or `state.artifact` for a wizard

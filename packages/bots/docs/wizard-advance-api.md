@@ -172,8 +172,12 @@ transform. Afterwards read the state.
 - An artifact's fields and sections come from the wizard's config, so a state
   stored before one was added has it, empty, at the next call.
 - A bank with a persistent `backend` stores its settings in the state and its
-  records in the backend. **Those records are not separated by state**: every
-  state and every conversation using that bank reads the same ones.
+  records in the backend, under an ID that `advance()` puts in
+  `state.bank_owner`. The state reads only its own records, unless the bank has
+  `scope: shared`. Store the ID with the state (`serialize_state` does): without
+  it the records are not found again. A copy of a state has the same ID, so the
+  two share their records. Discarding a state leaves its records behind; step it
+  with `navigation="restart"` first to remove them.
 - An artifact catalog without a persistent backend is empty at the start of each
   call, since a catalog is not part of the state.
 

@@ -27,15 +27,27 @@ import logging
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
+from dataknobs_common.exceptions import ConfigurationError
 from dataknobs_common.lifecycle import close_if_owned, close_if_owned_sync
 from dataknobs_data import AsyncDatabase, Record, SyncDatabase
 
 logger = logging.getLogger(__name__)
+
+PRIVATE_SCOPE = "private"
+"""A bank reads only its own owner's records."""
+
+SHARED_SCOPE = "shared"
+"""A bank reads every record its database holds, whoever owns it."""
+
+BANK_SCOPES = (PRIVATE_SCOPE, SHARED_SCOPE)
+
+BankDatabaseFactory = Callable[[str, dict[str, Any]], tuple[SyncDatabase, str]]
+"""Opens one bank's database: ``(bank_name, config) -> (database, storage_mode)``."""
 
 
 def _unix_time(stamp: float | str | datetime | None) -> float:
@@ -71,6 +83,8 @@ class BankRecord:
         updated_at: Unix timestamp of last modification.
         modified_in_stage: Wizard stage that last modified this record.
             Empty string means never modified after creation.
+        owner: Whose record this is, for a bank that was given an owner.
+            ``None`` when nothing says.
     """
 
     record_id: str
@@ -80,10 +94,11 @@ class BankRecord:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     modified_in_stage: str | None = None
+    owner: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to a plain dict."""
-        return {
+        """Serialize to a plain dict, with ``owner`` only when there is one."""
+        stored = {
             "record_id": self.record_id,
             "data": dict(self.data),
             "source_stage": self.source_stage,
@@ -92,6 +107,9 @@ class BankRecord:
             "updated_at": self.updated_at,
             "modified_in_stage": self.modified_in_stage,
         }
+        if self.owner is not None:
+            stored["owner"] = self.owner
+        return stored
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], *, strict: bool = True) -> BankRecord:
@@ -118,6 +136,7 @@ class BankRecord:
             created_at=_unix_time(d.get("created_at", time.time())),
             updated_at=_unix_time(d.get("updated_at", time.time())),
             modified_in_stage=d.get("modified_in_stage"),
+            owner=d.get("owner"),
         )
 
 
@@ -265,13 +284,22 @@ class _BankCore:
         duplicate_strategy: str = "allow",
         match_fields: list[str] | None = None,
         storage_mode: str = "inline",
+        owner: str | None = None,
+        scope: str = PRIVATE_SCOPE,
     ) -> None:
+        if scope not in BANK_SCOPES:
+            raise ConfigurationError(
+                f"Bank {name!r}: unknown scope {scope!r}; expected one of: {', '.join(BANK_SCOPES)}",
+                context={"setting": "scope"},
+            )
         self._name = name
         self._schema = schema
         self._max_records = max_records
         self._duplicate_strategy = duplicate_strategy
         self._match_fields = match_fields
         self._storage_mode = storage_mode
+        self._owner = owner
+        self._scope = scope
 
     # -- Properties --
 
@@ -304,6 +332,53 @@ class _BankCore:
     def storage_mode(self) -> str:
         """Serialization mode: ``inline`` or ``external``."""
         return self._storage_mode
+
+    @property
+    def owner(self) -> str | None:
+        """Whose records this bank adds, ``None`` when it keeps none apart."""
+        return self._owner
+
+    @property
+    def scope(self) -> str:
+        """Whose records this bank reads: ``private`` or ``shared``."""
+        return self._scope
+
+    # -- Ownership (pure) --
+
+    def owns(self, db_record: Record) -> bool:
+        """Whether the bank's owner added this record. Everything is, without one."""
+        return self._owner is None or self._owner_of(db_record) == self._owner
+
+    def reads(self, db_record: Record) -> bool:
+        """Whether the bank returns this record."""
+        return self._scope == SHARED_SCOPE or self.owns(db_record)
+
+    def hides_for_want_of_an_owner(self, db_record: Record) -> bool:
+        """Whether the bank leaves this record out because nobody owns it."""
+        return self._owner_of(db_record) is None and not self.reads(db_record)
+
+    @staticmethod
+    def _owner_of(db_record: Record) -> str | None:
+        return (db_record.metadata or {}).get("owner")
+
+    def to_restore(self, stored: BankRecord, existing: Record | None) -> Record | None:
+        """The DB ``Record`` to create for one read back from a serialized bank.
+
+        It becomes the owner's. ``existing`` is what the database already has
+        under its ID. One the bank reads is this same record, restored before,
+        so there is nothing to create (``None``); any other is somebody
+        else's, and this one takes a new ID.
+        """
+        if self._owner is not None:
+            if existing is not None and self.reads(existing):
+                return None
+            record_id = stored.record_id if existing is None else self._new_record_id()
+            stored = replace(stored, record_id=record_id, owner=self._owner)
+        return self.bank_record_to_db_record(stored)
+
+    @staticmethod
+    def _new_record_id() -> str:
+        return uuid.uuid4().hex[:12]
 
     # -- Validation (pure) --
 
@@ -378,7 +453,7 @@ class _BankCore:
             Tuple of ``(BankRecord, Record)`` ready for DB insertion.
         """
         now = time.time()
-        record_id = uuid.uuid4().hex[:12]
+        record_id = self._new_record_id()
         bank_record = BankRecord(
             record_id=record_id,
             data=dict(data),
@@ -386,6 +461,7 @@ class _BankCore:
             source_node_id=source_node_id,
             created_at=now,
             updated_at=now,
+            owner=self._owner,
         )
         db_record = Record(
             data=bank_record.data,
@@ -395,6 +471,7 @@ class _BankCore:
                 "source_node_id": source_node_id,
                 "created_at": now,
                 "updated_at": now,
+                **self._owner_stamp(self._owner),
             },
             storage_id=record_id,
         )
@@ -429,6 +506,11 @@ class _BankCore:
     # -- DB Record ↔ BankRecord conversion (static, pure) --
 
     @staticmethod
+    def _owner_stamp(owner: str | None) -> Mapping[str, str]:
+        """The metadata that says whose a record is, empty for nobody's."""
+        return {} if owner is None else {"owner": owner}
+
+    @staticmethod
     def to_bank_record(db_record: Record) -> BankRecord:
         """Convert a dataknobs ``Record`` to a ``BankRecord``."""
         meta = db_record.metadata or {}
@@ -440,6 +522,7 @@ class _BankCore:
             created_at=_unix_time(meta.get("created_at")),
             updated_at=_unix_time(meta.get("updated_at")),
             modified_in_stage=meta.get("modified_in_stage"),
+            owner=meta.get("owner"),
         )
 
     @staticmethod
@@ -457,6 +540,7 @@ class _BankCore:
                 "created_at": bank_record.created_at,
                 "updated_at": bank_record.updated_at,
                 "modified_in_stage": bank_record.modified_in_stage,
+                **_BankCore._owner_stamp(bank_record.owner),
             },
             storage_id=bank_record.record_id,
         )
@@ -487,7 +571,11 @@ class _BankCore:
     # -- Serialization helpers (pure) --
 
     def to_config_dict(self) -> dict[str, Any]:
-        """Return the bank configuration as a dict (no records)."""
+        """Return the bank configuration as a dict (no records).
+
+        ``owner`` and ``scope`` are left out: whoever restores the bank says
+        whose it is and what it reads, not the stored form.
+        """
         return {
             "name": self._name,
             "schema": self._schema,
@@ -533,6 +621,13 @@ class MemoryBank:
         storage_mode: ``"inline"`` serialises all records in ``to_dict()``;
             ``"external"`` stores only the bank reference (records live
             in the persistent backend).
+        owner: Whose records this bank adds. A bank with an owner leaves
+            other owners' records alone, so several can use one database:
+            see ``scope``. Without one, every record is its own.
+        scope: What a bank with an owner reads. ``"private"`` (default) is its
+            own records; ``"shared"`` is every record in the database, any of
+            which it can then update or remove by ID. Clearing the bank and
+            undoing reach only its own records either way.
     """
 
     def __init__(
@@ -546,6 +641,8 @@ class MemoryBank:
         match_fields: list[str] | None = None,
         storage_mode: str = "inline",
         owns_db: bool = False,
+        owner: str | None = None,
+        scope: str = PRIVATE_SCOPE,
     ) -> None:
         self._core = _BankCore(
             name=name,
@@ -554,6 +651,8 @@ class MemoryBank:
             duplicate_strategy=duplicate_strategy,
             match_fields=match_fields,
             storage_mode=storage_mode,
+            owner=owner,
+            scope=scope,
         )
         self._db = db
         # A caller-supplied db is left to the caller by default — closing
@@ -584,6 +683,16 @@ class MemoryBank:
     def match_fields(self) -> list[str] | None:
         """Fields used for duplicate detection, or ``None`` for all-field comparison."""
         return self._core.match_fields
+
+    @property
+    def owner(self) -> str | None:
+        """Whose records this bank adds, ``None`` when it keeps none apart."""
+        return self._core.owner
+
+    @property
+    def scope(self) -> str:
+        """Whose records this bank reads: ``"private"`` or ``"shared"``."""
+        return self._core.scope
 
     # -----------------------------------------------------------------
     # CRUD
@@ -652,7 +761,7 @@ class MemoryBank:
 
     def get(self, record_id: str) -> BankRecord | None:
         """Retrieve a record by ID.  Returns ``None`` if not found."""
-        db_record = self._db.read(record_id)
+        db_record = self._read(record_id)
         if db_record is None:
             return None
         return _BankCore.to_bank_record(db_record)
@@ -674,7 +783,7 @@ class MemoryBank:
         Returns:
             ``True`` if the record was found and updated.
         """
-        db_record = self._db.read(record_id)
+        db_record = self._read(record_id)
         if db_record is None:
             return False
         meta = db_record.metadata or {}
@@ -727,10 +836,18 @@ class MemoryBank:
         records.sort(key=lambda r: r.created_at)
         return records
 
+    def count_without_owner(self) -> int:
+        """Number of records left out of a private bank because nobody owns them.
+
+        Such records were stored before the bank had an owner. They can be
+        read with ``scope="shared"``.
+        """
+        return sum(map(self._core.hides_for_want_of_an_owner, self._every_db_record()))
+
     def clear(self) -> None:
-        """Remove all records from the bank."""
+        """Remove every record of the bank's owner."""
         for db_record in self._db_records():
-            if db_record.storage_id is not None:
+            if db_record.storage_id is not None and self._core.owns(db_record):
                 self._db.delete(db_record.storage_id)
         logger.debug("Cleared bank '%s'", self._core.name)
 
@@ -738,7 +855,9 @@ class MemoryBank:
         """Remove records added after the checkpoint node.
 
         Identifies records whose ``source_node_id`` is NOT an ancestor of
-        (or equal to) the checkpoint node, and removes them.
+        (or equal to) the checkpoint node, and removes them. Only the bank
+        owner's records: node IDs are positions in one conversation's tree,
+        so they say nothing about another's.
 
         v1 scope: append-only undo. Records that were MODIFIED after
         the checkpoint are NOT reverted to their pre-modification state.
@@ -761,7 +880,10 @@ class MemoryBank:
             Number of records removed.
         """
         removed = 0
-        for record in self.all():
+        for db_record in self._db_records():
+            if not self._core.owns(db_record):
+                continue
+            record = _BankCore.to_bank_record(db_record)
             if record.source_node_id is None:
                 continue
             if not _BankCore.is_ancestor_or_equal(record.source_node_id, checkpoint_node_id):
@@ -795,7 +917,7 @@ class MemoryBank:
 
         query = Query(filters=[Filter(k, Operator.EQ, v) for k, v in field_values.items()])
         results = self._db.search(query)
-        records = [_BankCore.to_bank_record(r) for r in (results or [])]
+        records = [_BankCore.to_bank_record(r) for r in (results or []) if self._core.reads(r)]
         records.sort(key=lambda r: r.created_at)
         return records
 
@@ -804,11 +926,23 @@ class MemoryBank:
     # -----------------------------------------------------------------
 
     def _db_records(self) -> list[Record]:
-        """Retrieve all raw ``Record`` objects from the backing database."""
+        """The raw ``Record`` objects this bank reads.
+
+        Told apart here rather than by a filter in the query, because not
+        every backend can filter on a record's metadata.
+        """
+        return [r for r in self._every_db_record() if self._core.reads(r)]
+
+    def _every_db_record(self) -> list[Record]:
+        """Every raw ``Record`` in the backing database, whoever owns it."""
         from dataknobs_data import Query
 
-        result = self._db.search(Query())
-        return list(result) if result else []
+        return list(self._db.search(Query()) or [])
+
+    def _read(self, record_id: str) -> Record | None:
+        """The raw ``Record`` with this ID, if this bank reads it."""
+        db_record = self._db.read(record_id)
+        return db_record if db_record is not None and self._core.reads(db_record) else None
 
     # -----------------------------------------------------------------
     # Serialization
@@ -909,6 +1043,9 @@ class MemoryBank:
         db: SyncDatabase | None = None,
         *,
         owns_db: bool | None = None,
+        storage_mode: str | None = None,
+        owner: str | None = None,
+        scope: str = PRIVATE_SCOPE,
     ) -> MemoryBank:
         """Deserialize a bank from a plain dict.
 
@@ -928,6 +1065,13 @@ class MemoryBank:
                 ``owns_db=False`` is ignored in that case, since the caller
                 holds no reference to close it (passing both would otherwise
                 leak the db).
+            storage_mode: How the bank stores its records from now on, when
+                that is not what ``d`` says: a bank restored into another
+                kind of database. Records in ``d`` are put in ``db`` either
+                way.
+            owner: As for the constructor. Records in ``d`` become the
+                owner's, and one already in ``db`` is not added again.
+            scope: As for the constructor.
         """
         if db is None:
             from dataknobs_data.backends.memory import SyncMemoryDatabase
@@ -951,11 +1095,68 @@ class MemoryBank:
             # Caller-supplied db defaults to caller-owned.
             owns_db = False
         config = _BankCore.extract_config(d)
-        bank = cls(db=db, owns_db=owns_db, **config)
+        if storage_mode is not None:
+            config["storage_mode"] = storage_mode
+        bank = cls(db=db, owns_db=owns_db, owner=owner, scope=scope, **config)
         for rec_dict in d.get("records", []):
-            bank_record = BankRecord.from_dict(rec_dict)
-            db.create(_BankCore.bank_record_to_db_record(bank_record))
+            stored = BankRecord.from_dict(rec_dict)
+            existing = None if owner is None else db.read(stored.record_id)
+            record = bank._core.to_restore(stored, existing)
+            if record is not None:
+                db.create(record)
         return bank
+
+
+def open_bank(
+    name: str,
+    config: dict[str, Any],
+    db_factory: BankDatabaseFactory | None = None,
+    *,
+    stored: dict[str, Any] | None = None,
+    owner: str | None = None,
+) -> MemoryBank:
+    """Open one configured bank, new or as it was stored.
+
+    The config decides where the bank's records are and who reads them
+    (``scope``); ``stored`` may have been written under an earlier version of
+    it. A bank whose records live in ``stored`` is its holder's alone, so
+    ``owner`` is used only for one with a persistent backend.
+
+    Args:
+        name: Bank identifier.
+        config: The bank's configuration.
+        db_factory: Opens the bank's database, which the bank then owns.
+            Without one the bank is kept in memory.
+        stored: The bank's serialized form (``MemoryBank.to_dict()``).
+        owner: Whose records the bank adds.
+    """
+    if db_factory is not None:
+        db, storage_mode = db_factory(name, config)
+    else:
+        from dataknobs_data.backends.memory import SyncMemoryDatabase
+
+        db, storage_mode = SyncMemoryDatabase(), "inline"
+    owner = None if storage_mode == "inline" else owner
+    scope = config.get("scope", PRIVATE_SCOPE)
+    if stored is not None:
+        return MemoryBank.from_dict(
+            stored, db, owns_db=True, storage_mode=storage_mode, owner=owner, scope=scope
+        )
+    # Support both flat keys (duplicate_strategy, match_fields) and nested
+    # duplicate_detection.{strategy, match_fields}.
+    duplicates = config.get("duplicate_detection", {})
+    return MemoryBank(
+        name=name,
+        schema=config.get("schema", {}),
+        db=db,
+        max_records=config.get("max_records"),
+        duplicate_strategy=config.get("duplicate_strategy") or duplicates.get("strategy", "allow"),
+        match_fields=config.get("match_fields") or duplicates.get("match_fields"),
+        storage_mode=storage_mode,
+        owns_db=True,
+        owner=owner,
+        scope=scope,
+    )
 
 
 class EmptyBankProxy:
@@ -1050,6 +1251,13 @@ class AsyncMemoryBank:
         match_fields: Fields used for duplicate detection.
         storage_mode: ``"inline"`` serialises all records;
             ``"external"`` stores only a bank reference.
+        owner: Whose records this bank adds. A bank with an owner leaves
+            other owners' records alone, so several can use one database:
+            see ``scope``. Without one, every record is its own.
+        scope: What a bank with an owner reads. ``"private"`` (default) is its
+            own records; ``"shared"`` is every record in the database, any of
+            which it can then update or remove by ID. Clearing the bank and
+            undoing reach only its own records either way.
     """
 
     def __init__(
@@ -1063,6 +1271,8 @@ class AsyncMemoryBank:
         match_fields: list[str] | None = None,
         storage_mode: str = "inline",
         owns_db: bool = False,
+        owner: str | None = None,
+        scope: str = PRIVATE_SCOPE,
     ) -> None:
         self._core = _BankCore(
             name=name,
@@ -1071,6 +1281,8 @@ class AsyncMemoryBank:
             duplicate_strategy=duplicate_strategy,
             match_fields=match_fields,
             storage_mode=storage_mode,
+            owner=owner,
+            scope=scope,
         )
         self._db = db
         # A caller-supplied db is left to the caller by default — closing
@@ -1099,6 +1311,16 @@ class AsyncMemoryBank:
     def match_fields(self) -> list[str] | None:
         """Fields used for duplicate detection, or ``None`` for all-field comparison."""
         return self._core.match_fields
+
+    @property
+    def owner(self) -> str | None:
+        """Whose records this bank adds, ``None`` when it keeps none apart."""
+        return self._core.owner
+
+    @property
+    def scope(self) -> str:
+        """Whose records this bank reads: ``"private"`` or ``"shared"``."""
+        return self._core.scope
 
     # -----------------------------------------------------------------
     # CRUD
@@ -1144,7 +1366,7 @@ class AsyncMemoryBank:
 
     async def get(self, record_id: str) -> BankRecord | None:
         """Retrieve a record by ID."""
-        db_record = await self._db.read(record_id)
+        db_record = await self._read(record_id)
         if db_record is None:
             return None
         return _BankCore.to_bank_record(db_record)
@@ -1163,7 +1385,7 @@ class AsyncMemoryBank:
             modified_in_stage: Wizard stage performing the update
                 (for provenance tracking).
         """
-        db_record = await self._db.read(record_id)
+        db_record = await self._read(record_id)
         if db_record is None:
             return False
         meta = db_record.metadata or {}
@@ -1200,9 +1422,17 @@ class AsyncMemoryBank:
         records.sort(key=lambda r: r.created_at)
         return records
 
+    async def count_without_owner(self) -> int:
+        """Number of records left out of a private bank because nobody owns them.
+
+        See ``MemoryBank.count_without_owner()``.
+        """
+        return sum(map(self._core.hides_for_want_of_an_owner, await self._every_db_record()))
+
     async def clear(self) -> None:
+        """Remove every record of the bank's owner."""
         for db_record in await self._db_records():
-            if db_record.storage_id is not None:
+            if db_record.storage_id is not None and self._core.owns(db_record):
                 await self._db.delete(db_record.storage_id)
 
     async def undo_to_checkpoint(self, checkpoint_node_id: str | None) -> int:
@@ -1212,7 +1442,10 @@ class AsyncMemoryBank:
         See that method for full documentation.
         """
         removed = 0
-        for record in await self.all():
+        for db_record in await self._db_records():
+            if not self._core.owns(db_record):
+                continue
+            record = _BankCore.to_bank_record(db_record)
             if record.source_node_id is None:
                 continue
             if not _BankCore.is_ancestor_or_equal(record.source_node_id, checkpoint_node_id):
@@ -1234,7 +1467,7 @@ class AsyncMemoryBank:
 
         query = Query(filters=[Filter(k, Operator.EQ, v) for k, v in field_values.items()])
         results = await self._db.search(query)
-        records = [_BankCore.to_bank_record(r) for r in (results or [])]
+        records = [_BankCore.to_bank_record(r) for r in (results or []) if self._core.reads(r)]
         records.sort(key=lambda r: r.created_at)
         return records
 
@@ -1243,10 +1476,19 @@ class AsyncMemoryBank:
     # -----------------------------------------------------------------
 
     async def _db_records(self) -> list[Record]:
+        """The raw ``Record`` objects this bank reads."""
+        return [r for r in await self._every_db_record() if self._core.reads(r)]
+
+    async def _every_db_record(self) -> list[Record]:
+        """Every raw ``Record`` in the backing database, whoever owns it."""
         from dataknobs_data import Query
 
-        result = await self._db.search(Query())
-        return list(result) if result else []
+        return list(await self._db.search(Query()) or [])
+
+    async def _read(self, record_id: str) -> Record | None:
+        """The raw ``Record`` with this ID, if this bank reads it."""
+        db_record = await self._db.read(record_id)
+        return db_record if db_record is not None and self._core.reads(db_record) else None
 
     # -----------------------------------------------------------------
     # Lifecycle hooks (AD-4)
@@ -1347,6 +1589,9 @@ class AsyncMemoryBank:
         db: AsyncDatabase | None = None,
         *,
         owns_db: bool | None = None,
+        storage_mode: str | None = None,
+        owner: str | None = None,
+        scope: str = PRIVATE_SCOPE,
     ) -> AsyncMemoryBank:
         """Deserialize a bank from a plain dict.
 
@@ -1366,6 +1611,13 @@ class AsyncMemoryBank:
                 ``owns_db=False`` is ignored in that case, since the caller
                 holds no reference to close it (passing both would otherwise
                 leak the db).
+            storage_mode: How the bank stores its records from now on, when
+                that is not what ``d`` says: a bank restored into another
+                kind of database. Records in ``d`` are put in ``db`` either
+                way.
+            owner: As for the constructor. Records in ``d`` become the
+                owner's, and one already in ``db`` is not added again.
+            scope: As for the constructor.
         """
         if db is None:
             from dataknobs_data.backends.memory import AsyncMemoryDatabase
@@ -1389,8 +1641,13 @@ class AsyncMemoryBank:
             # Caller-supplied db defaults to caller-owned.
             owns_db = False
         config = _BankCore.extract_config(d)
-        bank = cls(db=db, owns_db=owns_db, **config)
+        if storage_mode is not None:
+            config["storage_mode"] = storage_mode
+        bank = cls(db=db, owns_db=owns_db, owner=owner, scope=scope, **config)
         for rec_dict in d.get("records", []):
-            bank_record = BankRecord.from_dict(rec_dict)
-            await db.create(_BankCore.bank_record_to_db_record(bank_record))
+            stored = BankRecord.from_dict(rec_dict)
+            existing = None if owner is None else await db.read(stored.record_id)
+            record = bank._core.to_restore(stored, existing)
+            if record is not None:
+                await db.create(record)
         return bank

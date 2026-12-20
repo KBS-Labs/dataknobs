@@ -435,7 +435,7 @@ class TestCollectionModeThroughLoadedMetadata:
 
 
 class TestBankConfigParsing:
-    """Verify _init_banks handles both flat and nested duplicate config."""
+    """Verify a wizard handles both flat and nested duplicate config."""
 
     def test_flat_duplicate_strategy(self) -> None:
         """Top-level duplicate_strategy and match_fields are honoured."""

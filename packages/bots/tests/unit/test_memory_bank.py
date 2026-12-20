@@ -770,7 +770,7 @@ class TestMemoryBankClose:
         # Replace the memory db with an SQLite db so we can observe close
         sqlite_db = SyncSQLiteDatabase({"path": ":memory:", "table": "ingredients"})
         sqlite_db.connect()
-        # owns_db=True mirrors what _init_banks does for wizard-built banks:
+        # owns_db=True mirrors what open_bank does for wizard-built banks:
         # the wizard creates the db for the bank, so the bank owns it and
         # wizard.close() -> bank.close() tears the db down.
         reasoning._banks["ingredients"] = MemoryBank(
