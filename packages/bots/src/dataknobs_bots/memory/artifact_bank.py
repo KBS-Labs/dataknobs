@@ -42,6 +42,7 @@ from .bank import (
     EmptyBankProxy,
     MemoryBank,
     adding_for,
+    flush_banks,
     open_bank,
 )
 
@@ -201,6 +202,10 @@ class ArtifactBank:
         for bank in self._sections.values():
             bank.clear()
         self.populate_from_compiled(data, source_stage=source_stage)
+
+    async def flush(self) -> None:
+        """Flush every section, as :meth:`MemoryBank.flush` does."""
+        await flush_banks(self._sections.values())
 
     # -----------------------------------------------------------------
     # Compilation

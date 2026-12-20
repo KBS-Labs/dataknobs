@@ -167,7 +167,7 @@ class TestWizardMetadataPersistence:
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
         # Seed wizard state so _generate_stage_response finds it
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "astronomy"
         await reasoning._save_wizard_state(conversation_manager, state)
 
@@ -199,7 +199,7 @@ class TestWizardMetadataPersistence:
         fsm = WizardConfigLoader().load_from_dict(config)
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "biology"
         await reasoning._save_wizard_state(conversation_manager, state)
 
@@ -234,7 +234,7 @@ class TestWizardMetadataPersistence:
         fsm = WizardConfigLoader().load_from_dict(config)
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         await reasoning._save_wizard_state(conversation_manager, state)
 
         await conversation_manager.add_message(role="user", content="I want to learn about physics")
@@ -266,7 +266,7 @@ class TestWizardMetadataPersistence:
         fsm = WizardConfigLoader().load_from_dict(config)
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         await reasoning._save_wizard_state(conversation_manager, state)
 
         await conversation_manager.add_message(role="user", content="Look up astronomy for me")
@@ -306,7 +306,7 @@ class TestWizardMetadataPersistence:
         fsm.current_metadata["max_iterations"] = 1
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         await reasoning._save_wizard_state(conversation_manager, state)
 
         await conversation_manager.add_message(role="user", content="Look up everything")
@@ -343,7 +343,7 @@ class TestWizardMetadataPersistence:
         fsm = WizardConfigLoader().load_from_dict(config)
         reasoning = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "chemistry"
         await reasoning._save_wizard_state(conversation_manager, state)
 

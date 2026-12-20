@@ -931,7 +931,7 @@ class TestSkipExtractionSurvivesTheTurnBoundary:
         )
 
         await reasoning._save_wizard_state(conversation_manager, state)
-        restored = reasoning._get_wizard_state(conversation_manager)
+        restored = await reasoning._get_wizard_state(conversation_manager)
 
         assert restored.skip_extraction is True
 

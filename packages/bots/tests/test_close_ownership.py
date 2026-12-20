@@ -75,11 +75,16 @@ class CountingSyncDB(SyncMemoryDatabase):
 
 
 class CountingAsyncDB(AsyncMemoryDatabase):
-    """Async sibling of :class:`CountingSyncDB`."""
+    """Async sibling of :class:`CountingSyncDB`, which counts ``connect()`` too."""
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)
+        self.connect_count = 0
         self.close_count = 0
+
+    async def connect(self) -> None:
+        self.connect_count += 1
+        await super().connect()
 
     async def close(self) -> None:
         self.close_count += 1
@@ -801,208 +806,6 @@ class TestArtifactBankCatalogClose:
         assert created[0].close_count == 2
 
 
-# =====================================================================
-# WizardReasoning — artifact-catalog close cascade
-# =====================================================================
-
-
-class TestWizardCatalogCascade:
-    """``WizardReasoning.close()`` closes the catalog it creates, and the
-    banks loop still closes the section dbs.
-
-    Constructs ``WizardReasoning`` directly (a legitimate internal-lifecycle
-    unit test per the DynaBot testing mandate's exception) and drives the
-    real ``_init_artifact`` wiring, monkeypatching the database factory so
-    both the section db and the catalog db are observable ``CountingSyncDB``
-    instances.
-    """
-
-    @pytest.mark.asyncio
-    async def test_wizard_close_closes_catalog_and_sections(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import dataknobs_data
-        from dataknobs_bots.reasoning.wizard import WizardReasoning
-        from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
-
-        created: list[CountingSyncDB] = []
-
-        def fake_create(**kwargs: Any) -> CountingSyncDB:
-            db = CountingSyncDB()
-            created.append(db)
-            return db
-
-        monkeypatch.setattr(dataknobs_data.database_factory, "create", fake_create)
-
-        loader = WizardConfigLoader()
-        fsm = loader.load_from_dict(
-            {
-                "name": "w",
-                "version": "1.0",
-                "settings": {},
-                "stages": [
-                    {
-                        "name": "start",
-                        "is_start": True,
-                        "is_end": True,
-                        "prompt": "t",
-                    },
-                ],
-            }
-        )
-        strategy = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
-
-        # A non-memory section backend routes _create_bank_db through the
-        # (patched) factory; the catalog's from_config always does. Both
-        # dbs are owned (section owns_db=True, catalog owns_db=True).
-        strategy._init_artifact(
-            {
-                "name": "recipe",
-                "fields": {"recipe_name": {"required": True}},
-                "sections": {"ingredients": {"backend": "sqlite", "schema": {}}},
-                "catalog": {"backend": "memory"},
-            }
-        )
-
-        assert len(created) == 2, "one section db + one catalog db"
-        assert all(db.close_count == 0 for db in created)
-
-        await strategy.close()
-
-        assert all(db.close_count == 1 for db in created), (
-            "wizard close() must reach every owned db (section + catalog)"
-        )
-
-    @pytest.mark.asyncio
-    async def test_wizard_close_isolates_failing_section_still_closes_catalog(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A section db whose close() raises must not orphan the catalog db.
-
-        M1: the wizard close-cascade closes the section banks, then the
-        catalog. Without per-step error isolation, a section bank that
-        raises on close propagates out of the banks loop and the
-        ``catalog.close()`` beneath it never runs — leaking exactly the
-        owned db connection the cascade exists to release. The failing
-        section is isolated (logged) so the catalog is still closed.
-        """
-        import dataknobs_data
-        from dataknobs_bots.reasoning.wizard import WizardReasoning
-        from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
-
-        catalog_dbs: list[CountingSyncDB] = []
-
-        def fake_create(**kwargs: Any) -> SyncMemoryDatabase:
-            # The section routes through the factory with a ``table`` kwarg
-            # (set by ``_create_bank_db``); the catalog's from_config does
-            # not. So the section db raises on close and the catalog db is
-            # an observable CountingSyncDB.
-            if "table" in kwargs:
-                return RaisingSyncDB()
-            db = CountingSyncDB()
-            catalog_dbs.append(db)
-            return db
-
-        monkeypatch.setattr(dataknobs_data.database_factory, "create", fake_create)
-
-        loader = WizardConfigLoader()
-        fsm = loader.load_from_dict(
-            {
-                "name": "w",
-                "version": "1.0",
-                "settings": {},
-                "stages": [
-                    {
-                        "name": "start",
-                        "is_start": True,
-                        "is_end": True,
-                        "prompt": "t",
-                    },
-                ],
-            }
-        )
-        strategy = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
-
-        strategy._init_artifact(
-            {
-                "name": "recipe",
-                "fields": {"recipe_name": {"required": True}},
-                "sections": {"ingredients": {"backend": "sqlite", "schema": {}}},
-                "catalog": {"backend": "memory"},
-            }
-        )
-
-        assert len(catalog_dbs) == 1, "one catalog db created"
-
-        # Must not raise despite the section bank's close() failing.
-        await strategy.close()
-
-        assert catalog_dbs[0].close_count == 1, (
-            "catalog db must still be closed after a section close() raises"
-        )
-
-    @pytest.mark.asyncio
-    async def test_wizard_close_twice_is_safe(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Closing the wizard cascade twice does not raise.
-
-        ``close()`` clears the per-conversation bank-state map after tearing
-        down every resident conversation, so a second ``close()`` finds no
-        slots and is a clean idempotent no-op — each owned db is closed exactly
-        once (``close_count == 1``), not re-delegated.
-        """
-        import dataknobs_data
-        from dataknobs_bots.reasoning.wizard import WizardReasoning
-        from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
-
-        created: list[CountingSyncDB] = []
-
-        def fake_create(**kwargs: Any) -> CountingSyncDB:
-            db = CountingSyncDB()
-            created.append(db)
-            return db
-
-        monkeypatch.setattr(dataknobs_data.database_factory, "create", fake_create)
-
-        loader = WizardConfigLoader()
-        fsm = loader.load_from_dict(
-            {
-                "name": "w",
-                "version": "1.0",
-                "settings": {},
-                "stages": [
-                    {
-                        "name": "start",
-                        "is_start": True,
-                        "is_end": True,
-                        "prompt": "t",
-                    },
-                ],
-            }
-        )
-        strategy = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
-
-        strategy._init_artifact(
-            {
-                "name": "recipe",
-                "fields": {"recipe_name": {"required": True}},
-                "sections": {"ingredients": {"backend": "sqlite", "schema": {}}},
-                "catalog": {"backend": "memory"},
-            }
-        )
-
-        await strategy.close()
-        await strategy.close()  # must not raise
-
-        assert all(db.close_count == 1 for db in created), (
-            "close() clears the slot map, so a second close is a no-op"
-        )
-
-
-# =====================================================================
-# WizardReasoning restore — release prior-turn banks (no cross-turn leak)
-# =====================================================================
-
-
 async def _real_conversation_manager() -> Any:
     """Build a real ``ConversationManager`` for driving save→restore.
 
@@ -1033,46 +836,89 @@ async def _real_conversation_manager() -> Any:
     )
 
 
-class TestWizardRestoreReleasesPriorBanks:
-    """``WizardReasoning`` restore closes the prior turn's owned bank dbs
-    before rebuilding them, so a persistent-backend wizard does not orphan a
-    connection on every turn.
+class _RaisingAsyncDB(CountingAsyncDB):
+    """A database that fails to close, and counts the attempt."""
 
-    The strategy object outlives a single turn (``self._banks`` /
-    ``self._artifact`` are strategy-level, not per-conversation), so every
-    ``_get_wizard_state`` restore rebuilds them. A non-memory section/bank
-    backend opens a real connection each rebuild; without release-before-
-    rebuild the prior connection is orphaned. Constructs ``WizardReasoning``
-    directly (a legitimate internal-lifecycle unit test per the DynaBot
-    testing mandate's exception) and drives a real save→restore.
+    async def close(self) -> None:
+        self.close_count += 1
+        raise RuntimeError("close failed")
+
+
+def _patch_counting_factory(
+    monkeypatch: pytest.MonkeyPatch,
+    created: list[CountingAsyncDB],
+    *,
+    failing: str | None = None,
+) -> None:
+    """Have ``async_database_factory.create`` append a ``CountingAsyncDB``.
+
+    Every bank on a persistent backend gets its database from there.
+    ``failing`` is the table whose database fails to close.
+    """
+    import dataknobs_data
+
+    def fake_create(**kwargs: Any) -> CountingAsyncDB:
+        db = _RaisingAsyncDB() if kwargs["table"] == failing else CountingAsyncDB()
+        created.append(db)
+        return db
+
+    monkeypatch.setattr(dataknobs_data.async_database_factory, "create", fake_create)
+
+
+def _connected(created: list[CountingAsyncDB]) -> list[CountingAsyncDB]:
+    """Those a wizard connected to; it also makes one to check a bank's config."""
+    assert all(db.connect_count <= 1 for db in created)
+    return [db for db in created if db.connect_count]
+
+
+# =====================================================================
+# WizardReasoning — artifact-catalog close cascade
+# =====================================================================
+
+
+class TestWizardCatalogCascade:
+    """``WizardReasoning.close()`` closes the catalog it creates, and the
+    banks loop still closes the section dbs.
+
+    Constructs ``WizardReasoning`` directly (a legitimate internal-lifecycle
+    unit test per the DynaBot testing mandate's exception) and drives the
+    real construction and first turn, monkeypatching the database factories so
+    both the section db and the catalog db are observable ``CountingSyncDB``
+    instances.
     """
 
     @pytest.mark.asyncio
-    async def test_restore_closes_prior_artifact_section_db(
+    async def test_wizard_close_closes_catalog_and_sections(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A save→restore cycle closes the init-built section db before the
-        artifact rebuild opens a fresh one.
-        """
         import dataknobs_data
         from dataknobs_bots.reasoning.wizard import WizardReasoning
         from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 
-        created: list[CountingSyncDB] = []
+        catalogs: list[CountingSyncDB] = []
 
-        def fake_create(**kwargs: Any) -> CountingSyncDB:
+        def create_catalog(**kwargs: Any) -> CountingSyncDB:
             db = CountingSyncDB()
-            created.append(db)
+            catalogs.append(db)
             return db
 
-        monkeypatch.setattr(dataknobs_data.database_factory, "create", fake_create)
+        monkeypatch.setattr(dataknobs_data.database_factory, "create", create_catalog)
+        sections: list[CountingAsyncDB] = []
+        _patch_counting_factory(monkeypatch, sections)
 
         loader = WizardConfigLoader()
         fsm = loader.load_from_dict(
             {
                 "name": "w",
                 "version": "1.0",
-                "settings": {},
+                "settings": {
+                    "artifact": {
+                        "name": "recipe",
+                        "fields": {"recipe_name": {"required": True}},
+                        "sections": {"ingredients": {"backend": "sqlite", "schema": {}}},
+                        "catalog": {"backend": "memory"},
+                    }
+                },
                 "stages": [
                     {
                         "name": "start",
@@ -1084,65 +930,219 @@ class TestWizardRestoreReleasesPriorBanks:
             }
         )
         strategy = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
-        # A non-memory section routes _create_bank_db through the patched
-        # factory and opens a (fake) connection the section owns.
-        strategy._init_artifact(
-            {
-                "name": "recipe",
-                "fields": {"recipe_name": {"required": True}},
-                "sections": {"ingredients": {"backend": "sqlite", "schema": {}}},
-            }
-        )
 
-        assert len(created) == 1, "init built one owned section db"
-
-        manager = await _real_conversation_manager()
-        # First access: fresh state (no persisted fsm_state) — the conversation
-        # gets a section db of its own, and the one init opened is closed.
-        state = strategy._get_wizard_state(manager)
-        init_section_db, first_section_db = created
-        assert (init_section_db.close_count, first_section_db.close_count) == (1, 0)
-        # Persist banks + artifact + fsm_state to the manager's metadata.
-        await strategy._save_wizard_state(manager, state)
-
-        # Second access: restore branch rebuilds the artifact, opening a new
-        # section connection. The prior turn's section db must be closed first.
-        strategy._get_wizard_state(manager)
-
-        assert first_section_db.close_count == 1, (
-            "restore must close the prior turn's section db before rebuilding"
-        )
-        # The rebuild really did open a fresh connection (the leak window is
-        # real — the old db was not merely reused in place).
-        assert len(created) >= 3, "restore rebuilt the section with a new db"
+        # A bank's database is connected by the first turn, not by building it
+        await strategy._get_wizard_state(await _real_conversation_manager())
+        (section,) = _connected(sections)
+        assert section.close_count == 0
 
         await strategy.close()
 
+        assert section.close_count == 1
+        assert catalogs
+        assert [db.close_count for db in catalogs] == [1] * len(catalogs), (
+            "wizard close() must reach every owned db (section + catalog)"
+        )
+
     @pytest.mark.asyncio
-    async def test_restore_rebuilds_config_added_bank_open_not_closed(
+    async def test_wizard_close_isolates_failing_section_still_closes_catalog(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A bank added to config after the last save is rebuilt fresh and
-        OPEN on restore — not left referencing a just-closed connection.
+        """A section db whose close() raises must not orphan the catalog db.
 
-        The restore releases the prior turn's banks, then rebuilds. A bank the
-        persisted snapshot omits (config drift: added to the wizard config
-        after that save) must be self-healed into a fresh open bank; without
-        the fix it stayed in ``self._banks`` still referencing the connection
-        the release had just closed (closed-but-referenced → use-after-close).
+        Without per-step error isolation, a section's database that raises on
+        close would leave what the cascade closes after it open: the catalog,
+        and the databases of the other sections. The failing one is logged.
         """
         import dataknobs_data
         from dataknobs_bots.reasoning.wizard import WizardReasoning
         from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 
-        created: list[CountingSyncDB] = []
+        catalog_dbs: list[CountingSyncDB] = []
 
-        def fake_create(**kwargs: Any) -> CountingSyncDB:
+        def create_catalog(**kwargs: Any) -> CountingSyncDB:
             db = CountingSyncDB()
-            created.append(db)
+            catalog_dbs.append(db)
             return db
 
-        monkeypatch.setattr(dataknobs_data.database_factory, "create", fake_create)
+        monkeypatch.setattr(dataknobs_data.database_factory, "create", create_catalog)
+        sections: list[CountingAsyncDB] = []
+        _patch_counting_factory(monkeypatch, sections, failing="ingredients")
+
+        loader = WizardConfigLoader()
+        fsm = loader.load_from_dict(
+            {
+                "name": "w",
+                "version": "1.0",
+                "settings": {
+                    "artifact": {
+                        "name": "recipe",
+                        "fields": {"recipe_name": {"required": True}},
+                        "sections": {
+                            "ingredients": {"backend": "sqlite", "schema": {}},
+                            "steps": {"backend": "sqlite", "schema": {}},
+                        },
+                        "catalog": {"backend": "memory"},
+                    }
+                },
+                "stages": [
+                    {
+                        "name": "start",
+                        "is_start": True,
+                        "is_end": True,
+                        "prompt": "t",
+                    },
+                ],
+            }
+        )
+        strategy = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
+
+        # A bank's database is connected by the first turn, not by building it
+        await strategy._get_wizard_state(await _real_conversation_manager())
+        failing, other = _connected(sections)
+
+        # Must not raise despite the section database's close() failing.
+        await strategy.close()
+
+        assert (failing.close_count, other.close_count) == (1, 1)
+        assert catalog_dbs
+        assert [db.close_count for db in catalog_dbs] == [1] * len(catalog_dbs), (
+            "catalog db must still be closed after a section close() raises"
+        )
+
+    @pytest.mark.asyncio
+    async def test_wizard_close_twice_is_safe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Closing the wizard cascade twice does not raise.
+
+        ``close()`` clears the per-conversation bank-state map after tearing
+        down every resident conversation, so a second ``close()`` finds no
+        slots and is a clean idempotent no-op — each owned db is closed exactly
+        once (``close_count == 1``), not re-delegated.
+        """
+        from dataknobs_bots.reasoning.wizard import WizardReasoning
+        from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
+
+        created: list[CountingAsyncDB] = []
+        _patch_counting_factory(monkeypatch, created)
+
+        loader = WizardConfigLoader()
+        fsm = loader.load_from_dict(
+            {
+                "name": "w",
+                "version": "1.0",
+                "settings": {
+                    "artifact": {
+                        "name": "recipe",
+                        "fields": {"recipe_name": {"required": True}},
+                        "sections": {"ingredients": {"backend": "sqlite", "schema": {}}},
+                        "catalog": {"backend": "memory"},
+                    }
+                },
+                "stages": [
+                    {
+                        "name": "start",
+                        "is_start": True,
+                        "is_end": True,
+                        "prompt": "t",
+                    },
+                ],
+            }
+        )
+        strategy = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
+
+        # A bank's database is connected by the first turn, not by building it
+        await strategy._get_wizard_state(await _real_conversation_manager())
+        await strategy.close()
+        await strategy.close()  # must not raise
+
+        assert [db.close_count for db in _connected(created)] == [1], (
+            "close() forgets what it closed, so a second close is a no-op"
+        )
+
+
+# =====================================================================
+# WizardReasoning restore — release prior-turn banks (no cross-turn leak)
+# =====================================================================
+
+
+class TestWizardRestoreKeepsTheConnection:
+    """``WizardReasoning`` restore rebuilds a conversation's banks on the
+    connection the prior turn used, so a persistent-backend wizard neither
+    orphans a connection on every turn nor opens one.
+
+    Constructs ``WizardReasoning``
+    directly (a legitimate internal-lifecycle unit test per the DynaBot
+    testing mandate's exception) and drives a real save→restore.
+    """
+
+    @pytest.mark.asyncio
+    async def test_restore_reuses_the_artifact_sections_connection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A save→restore cycle rebuilds the section and not its connection."""
+        from dataknobs_bots.reasoning.wizard import WizardReasoning
+        from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
+
+        created: list[CountingAsyncDB] = []
+        _patch_counting_factory(monkeypatch, created)
+
+        loader = WizardConfigLoader()
+        fsm = loader.load_from_dict(
+            {
+                "name": "w",
+                "version": "1.0",
+                "settings": {
+                    "artifact": {
+                        "name": "recipe",
+                        "fields": {"recipe_name": {"required": True}},
+                        "sections": {"ingredients": {"backend": "sqlite", "schema": {}}},
+                    }
+                },
+                "stages": [
+                    {
+                        "name": "start",
+                        "is_start": True,
+                        "is_end": True,
+                        "prompt": "t",
+                    },
+                ],
+            }
+        )
+        strategy = WizardReasoning(wizard_fsm=fsm, strict_validation=False)
+
+        assert _connected(created) == [], "nothing is connected to before a turn"
+
+        manager = await _real_conversation_manager()
+        state = await strategy._get_wizard_state(manager)
+        first = strategy._banks["ingredients"]
+        first.add({"name": "flour"})
+        await strategy._save_wizard_state(manager, state)
+
+        await strategy._get_wizard_state(manager)
+
+        section = strategy._banks["ingredients"]
+        assert section is not first
+        assert section.count() == 1
+        (db,) = _connected(created)
+        assert db.close_count == 0
+
+        await strategy.close()
+        assert db.close_count == 1
+
+    @pytest.mark.asyncio
+    async def test_restore_rebuilds_a_config_added_bank(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A bank added to config after the last save is there on restore.
+
+        The persisted snapshot omits it (config drift: added to the wizard
+        config after that save), so it is built from the config.
+        """
+        from dataknobs_bots.reasoning.wizard import WizardReasoning
+        from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
+
+        created: list[CountingAsyncDB] = []
+        _patch_counting_factory(monkeypatch, created)
 
         loader = WizardConfigLoader()
         fsm = loader.load_from_dict(
@@ -1169,22 +1169,16 @@ class TestWizardRestoreReleasesPriorBanks:
         assert set(strategy._banks) == {"alpha", "beta"}
 
         manager = await _real_conversation_manager()
-        state = strategy._get_wizard_state(manager)
+        state = await strategy._get_wizard_state(manager)
         await strategy._save_wizard_state(manager, state)
 
         # Simulate config drift: 'beta' was added to the wizard config after
         # this conversation's last save, so the persisted snapshot omits it.
         del manager.metadata["wizard"]["banks"]["beta"]
 
-        strategy._get_wizard_state(manager)  # restore
+        await strategy._get_wizard_state(manager)  # restore
 
-        # 'beta' must be present and OPEN — rebuilt fresh, not left referencing
-        # the connection the restore's release just closed.
         assert "beta" in strategy._banks, "config-added bank must survive restore"
-        assert strategy._banks["beta"]._db.close_count == 0, (
-            "config-added bank must be rebuilt with a fresh open db, not left "
-            "referencing the closed connection"
-        )
         # It is genuinely usable after restore (write + read round-trips).
         strategy._banks["beta"].add({"v": 1})
         assert strategy._banks["beta"].count() == 1
@@ -1200,9 +1194,8 @@ class TestWizardRestoreReleasesPriorBanks:
 def _sqlite_bank_wizard(*, ephemeral_keys: list[str] | None = None) -> Any:
     """Build a ``WizardReasoning`` with one persistent (sqlite) memory bank.
 
-    A non-memory backend routes ``_create_bank_db`` through the (patched-in
-    each test) ``database_factory.create``, so the section's owned db is an
-    observable ``CountingSyncDB``. Constructs the strategy directly — a
+    Its database comes from ``async_database_factory.create``, which each test
+    patches to make it an observable ``CountingAsyncDB``. Constructs the strategy directly — a
     legitimate internal-lifecycle unit test per the DynaBot testing mandate's
     exception.
     """
@@ -1231,18 +1224,6 @@ def _sqlite_bank_wizard(*, ephemeral_keys: list[str] | None = None) -> Any:
     return WizardReasoning(wizard_fsm=fsm, strict_validation=False)
 
 
-def _patch_counting_factory(monkeypatch: pytest.MonkeyPatch, created: list[CountingSyncDB]) -> None:
-    """Route ``database_factory.create`` to append a ``CountingSyncDB``."""
-    import dataknobs_data
-
-    def fake_create(**kwargs: Any) -> CountingSyncDB:
-        db = CountingSyncDB()
-        created.append(db)
-        return db
-
-    monkeypatch.setattr(dataknobs_data.database_factory, "create", fake_create)
-
-
 class TestWizardPerConversationScoping:
     """``WizardReasoning`` scopes its live memory banks per conversation, so
     concurrent conversations served by one strategy neither clobber nor tear
@@ -1258,15 +1239,10 @@ class TestWizardPerConversationScoping:
     async def test_concurrent_restore_does_not_close_other_conversations_bank(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The post-#526 worsened mode: restoring conversation A must not
-        close conversation B's live bank db connection.
-
-        With a single shared slot, A's restore-path ``_close_banks()`` closes
-        whatever bank is in the slot — B's, if B touched it last (post-#526
-        loud-closed-connection). Per-conversation scoping re-scopes that
-        teardown to A's slot only.
+        """Restoring conversation A must not close the connection that
+        conversation B's bank is using, which is A's own too.
         """
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
@@ -1274,25 +1250,25 @@ class TestWizardPerConversationScoping:
         mgr_b = await _real_conversation_manager()
 
         # A: first turn (adopts the construction slot), persist so A restores.
-        state_a = strategy._get_wizard_state(mgr_a)
+        state_a = await strategy._get_wizard_state(mgr_a)
         await strategy._save_wizard_state(mgr_a, state_a)
 
         # B: first turn builds B's own bank. Capture B's live section db while
         # B is the active conversation in this task.
-        state_b = strategy._get_wizard_state(mgr_b)
+        state_b = await strategy._get_wizard_state(mgr_b)
         b_bank = strategy._banks["ledger"]
-        b_db = b_bank._db
         await strategy._save_wizard_state(mgr_b, state_b)
 
-        # A restore → re-scoped _close_banks closes only A's bank.
-        strategy._get_wizard_state(mgr_a)
+        await strategy._get_wizard_state(mgr_a)
 
-        assert b_db.close_count == 0, (
-            "restoring conversation A must not close conversation B's bank db"
+        (db,) = _connected(created)
+        assert db.close_count == 0, (
+            "restoring conversation A must not close the connection B is using"
         )
         # B's bank is still open and usable.
         b_bank.add({"v": 1})
-        assert b_bank.count() == 1
+        await b_bank.flush()
+        assert await db.count() == 1
 
         await strategy.close()
 
@@ -1301,20 +1277,20 @@ class TestWizardPerConversationScoping:
         """After A's restore, resolving B's banks (under B's key) still yields
         B's own bank objects — not A's rebuilt ones.
         """
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
         mgr_a = await _real_conversation_manager()
         mgr_b = await _real_conversation_manager()
 
-        state_a = strategy._get_wizard_state(mgr_a)
+        state_a = await strategy._get_wizard_state(mgr_a)
         await strategy._save_wizard_state(mgr_a, state_a)
-        strategy._get_wizard_state(mgr_b)
+        await strategy._get_wizard_state(mgr_b)
         b_bank = strategy._banks["ledger"]
 
         # A restore rebinds A's slot; B's slot must be untouched.
-        strategy._get_wizard_state(mgr_a)
+        await strategy._get_wizard_state(mgr_a)
 
         with strategy._serving(mgr_b.conversation_id):
             assert strategy._banks["ledger"] is b_bank, (
@@ -1328,17 +1304,17 @@ class TestWizardPerConversationScoping:
         """A fresh conversation builds its own banks rather than inheriting
         the previous conversation's shared-slot banks.
         """
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
         mgr_a = await _real_conversation_manager()
         mgr_b = await _real_conversation_manager()
 
-        strategy._get_wizard_state(mgr_a)
+        await strategy._get_wizard_state(mgr_a)
         a_bank = strategy._banks["ledger"]
 
-        strategy._get_wizard_state(mgr_b)
+        await strategy._get_wizard_state(mgr_b)
         b_bank = strategy._banks["ledger"]
 
         assert b_bank is not a_bank, "a fresh conversation must not inherit another's banks"
@@ -1346,31 +1322,31 @@ class TestWizardPerConversationScoping:
         await strategy.close()
 
     @pytest.mark.asyncio
-    async def test_eviction_closes_only_the_evicted_conversation(
+    async def test_eviction_leaves_the_connection_to_the_others(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """``on_conversation_evicted`` closes only the evicted conversation's
-        owned bank db; a concurrent conversation's bank stays open.
+        """``on_conversation_evicted`` drops the evicted conversation's banks
+        and leaves open the connection a concurrent conversation is using.
         """
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
         mgr_a = await _real_conversation_manager()
         mgr_b = await _real_conversation_manager()
 
-        strategy._get_wizard_state(mgr_a)
-        a_db = strategy._banks["ledger"]._db
-        strategy._get_wizard_state(mgr_b)
+        await strategy._get_wizard_state(mgr_a)
+        await strategy._get_wizard_state(mgr_b)
         b_bank = strategy._banks["ledger"]
-        b_db = b_bank._db
 
         strategy.on_conversation_evicted(mgr_a.conversation_id)
 
-        assert a_db.close_count == 1, "evicted conversation's db must close"
-        assert b_db.close_count == 0, "other conversation's db must stay open"
+        assert list(strategy._conv_state) == [mgr_b.conversation_id]
+        (db,) = _connected(created)
+        assert db.close_count == 0, "the other conversation is using it"
         b_bank.add({"v": 1})
-        assert b_bank.count() == 1
+        await b_bank.flush()
+        assert await db.count() == 1
 
         await strategy.close()
 
@@ -1378,25 +1354,27 @@ class TestWizardPerConversationScoping:
     async def test_close_tears_down_all_resident_conversations(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Strategy ``close()`` tears down every resident conversation's banks
-        — not merely the most recently accessed one — and clears the slot map.
+        """Strategy ``close()`` stores what every resident conversation's banks
+        have not yet — not merely the most recently accessed one's — then
+        closes the connection, once, and clears the slot map.
         """
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
         mgr_a = await _real_conversation_manager()
         mgr_b = await _real_conversation_manager()
 
-        strategy._get_wizard_state(mgr_a)
-        a_db = strategy._banks["ledger"]._db
-        strategy._get_wizard_state(mgr_b)
-        b_db = strategy._banks["ledger"]._db
+        await strategy._get_wizard_state(mgr_a)
+        strategy._banks["ledger"].add({"v": "a"})
+        await strategy._get_wizard_state(mgr_b)
+        strategy._banks["ledger"].add({"v": "b"})
 
         await strategy.close()
 
-        assert a_db.close_count == 1, "conversation A's db must be closed"
-        assert b_db.close_count == 1, "conversation B's db must be closed"
+        (db,) = _connected(created)
+        assert db.close_count == 1
+        assert await db.count() == 2, "both conversations' records must be stored"
         assert strategy._conv_state == {}, "slot map must be cleared on close"
 
     @pytest.mark.asyncio
@@ -1406,7 +1384,7 @@ class TestWizardPerConversationScoping:
         """``close()`` cancels pending ephemeral asyncio tasks for EVERY
         resident conversation, not just the last-accessed one.
         """
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard(ephemeral_keys=["_bg_task"])
         assert "_bg_task" in strategy._ephemeral_keys
@@ -1414,11 +1392,11 @@ class TestWizardPerConversationScoping:
         mgr_a = await _real_conversation_manager()
         mgr_b = await _real_conversation_manager()
 
-        state_a = strategy._get_wizard_state(mgr_a)
+        state_a = await strategy._get_wizard_state(mgr_a)
         task_a = asyncio.ensure_future(asyncio.sleep(3600))
         state_a.data["_bg_task"] = task_a
 
-        state_b = strategy._get_wizard_state(mgr_b)
+        state_b = await strategy._get_wizard_state(mgr_b)
         task_b = asyncio.ensure_future(asyncio.sleep(3600))
         state_b.data["_bg_task"] = task_b
 
@@ -1432,12 +1410,12 @@ class TestWizardPerConversationScoping:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A save moves an ephemeral task into ``transient``; close() still finds it."""
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard(ephemeral_keys=["_bg_task"])
 
         manager = await _real_conversation_manager()
-        state = strategy._get_wizard_state(manager)
+        state = await strategy._get_wizard_state(manager)
         task = asyncio.ensure_future(asyncio.sleep(3600))
         state.data["_bg_task"] = task
         await strategy._save_wizard_state(manager, state)
@@ -1451,22 +1429,17 @@ class TestWizardPerConversationScoping:
     async def test_single_conversation_uses_exactly_one_slot(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A single conversation takes the construction slot's place.
-
-        Its bank database is opened anew, since the records a persistent bank
-        adds before any conversation runs are no conversation's, and the one
-        construction opened is closed.
+        """A single conversation takes the construction slot's place, and has
+        the only connection.
         """
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
-
-        # Construction built exactly one owned bank db.
-        assert len(created) == 1
+        assert _connected(created) == []
 
         mgr = await _real_conversation_manager()
-        state = strategy._get_wizard_state(mgr)
-        assert [db.close_count for db in created] == [1, 0]
+        state = await strategy._get_wizard_state(mgr)
+        assert [db.close_count for db in _connected(created)] == [0]
         assert len(strategy._conv_state) == 1, "exactly one conversation slot"
 
         await strategy._save_wizard_state(mgr, state)
@@ -1480,7 +1453,7 @@ class TestWizardPerConversationScoping:
         copied per task, so one task's active conversation cannot leak into
         the other across the await).
         """
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
@@ -1488,7 +1461,7 @@ class TestWizardPerConversationScoping:
         mgr_b = await _real_conversation_manager()
 
         async def run_turn(manager: Any, hold: float) -> Any:
-            strategy._get_wizard_state(manager)  # sets the task-local key
+            await strategy._get_wizard_state(manager)  # sets the task-local key
             await asyncio.sleep(hold)  # yield so the other task interleaves
             return strategy._banks["ledger"]
 
@@ -1525,7 +1498,7 @@ class TestWizardPerConversationScoping:
         reused stale turn-1 records after an undo. GREEN: keying the revert off
         ``manager`` reverts this conversation's slot regardless of entry key.
         """
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
         mgr = await _real_conversation_manager()
@@ -1533,7 +1506,7 @@ class TestWizardPerConversationScoping:
         async def first_turn() -> None:
             # Own task, mirroring a chat request: its active-key .set() stays
             # local to this task and does not leak to the root test task.
-            state = strategy._get_wizard_state(mgr)
+            state = await strategy._get_wizard_state(mgr)
             strategy._banks["ledger"].add({"v": "turn-1"})
             await strategy._save_wizard_state(mgr, state)
 
@@ -1547,7 +1520,7 @@ class TestWizardPerConversationScoping:
         async def undo_first_turn() -> None:
             # Fresh request task: default active-conversation key (the chat
             # task's .set did not leak here). Empty-anchor undo → id None.
-            strategy.undo_to_checkpoint(mgr, None)
+            await strategy.undo_to_checkpoint(mgr, None)
 
         await asyncio.ensure_future(undo_first_turn())
 

@@ -169,12 +169,13 @@ class TestABankConfigThatNamesNoBackend:
 
     def test_a_bank_naming_a_real_backend_still_builds_one(self, tmp_path) -> None:
         """The other branch, so the predicate swap is covered both ways."""
-        db, _mode = _wizard()._create_bank_db(
-            "notes",
-            {"backend": "file", "backend_config": {"path": str(tmp_path / "notes.json")}},
-        )
+        cfg = {"backend": "file", "backend_config": {"path": str(tmp_path / "notes.json")}}
 
-        assert type(db).__name__ == "SyncFileDatabase"
+        _db, mode = _wizard()._create_bank_db("notes", cfg)
+
+        assert mode == "external"
+        db = _wizard()._persistent_bank_db("notes", cfg)
+        assert type(db).__name__ == "AsyncFileDatabase"
 
     def test_a_bank_naming_an_unusable_backend_says_so(self) -> None:
         """``.get("backend", "memory")`` let ``None`` through to a factory."""

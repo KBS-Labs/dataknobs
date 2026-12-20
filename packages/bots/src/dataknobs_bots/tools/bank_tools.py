@@ -47,7 +47,7 @@ from typing import Any
 from dataknobs_llm.tools.context import ToolExecutionContext
 from dataknobs_llm.tools.context_aware import ContextAwareTool
 
-from dataknobs_bots.memory.bank import BankRecord
+from dataknobs_bots.memory.bank import BankRecord, flush_banks, refresh_if_shared
 from dataknobs_bots.tools.response import error_response, success_response
 
 logger = logging.getLogger(__name__)
@@ -100,9 +100,10 @@ def _resolve_lookup_field(bank: Any, data: dict[str, Any]) -> str | None:
     Returns:
         The lookup field name, or ``None`` if undetermined.
     """
-    if bank.match_fields:
-        return bank.match_fields[0]
-    required = bank.schema.get("required", [])
+    match_fields: list[str] | None = bank.match_fields
+    if match_fields:
+        return match_fields[0]
+    required: list[str] = bank.schema.get("required", [])
     if required:
         return required[0]
     return None
@@ -389,6 +390,7 @@ class AddBankRecordTool(ContextAwareTool):
             catalog_override=self._catalog,
             artifact_override=self._artifact,
         )
+        await refresh_if_shared(bank)
 
         # Pre-check for duplicates using the bank's lookup field
         lookup_field = _resolve_lookup_field(bank, data)
@@ -423,6 +425,7 @@ class AddBankRecordTool(ContextAwareTool):
             source_stage = context.wizard_state.current_stage
 
         record_id = bank.add(data, source_stage=source_stage)
+        await flush_banks([bank])
 
         logger.debug(
             "Added record %s to bank '%s' (source_stage='%s')",
@@ -545,6 +548,7 @@ class UpdateBankRecordTool(ContextAwareTool):
             catalog_override=self._catalog,
             artifact_override=self._artifact,
         )
+        await refresh_if_shared(bank)
 
         record = bank.get(record_id)
         if record is None:
@@ -562,6 +566,7 @@ class UpdateBankRecordTool(ContextAwareTool):
             modified_in_stage = context.wizard_state.current_stage
 
         bank.update(record_id, updated_data, modified_in_stage=modified_in_stage)
+        await flush_banks([bank])
 
         logger.debug(
             "Updated record %s in bank '%s' (modified_in_stage='%s')",
@@ -673,6 +678,7 @@ class RemoveBankRecordTool(ContextAwareTool):
             catalog_override=self._catalog,
             artifact_override=self._artifact,
         )
+        await refresh_if_shared(bank)
 
         record = bank.get(record_id)
         if record is None:
@@ -683,6 +689,7 @@ class RemoveBankRecordTool(ContextAwareTool):
             )
 
         bank.remove(record_id)
+        await flush_banks([bank])
 
         logger.debug(
             "Removed record %s from bank '%s'",

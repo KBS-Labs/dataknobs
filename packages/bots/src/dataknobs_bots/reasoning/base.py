@@ -798,7 +798,7 @@ class ReasoningStrategy(ABC):
                 ignored.
         """
 
-    def undo_to_checkpoint(  # noqa: B027
+    async def undo_to_checkpoint(  # noqa: B027
         self,
         manager: ReasoningManagerProtocol,
         checkpoint_node_id: str | None,
@@ -832,8 +832,8 @@ class ReasoningStrategy(ABC):
         Called by the bot when a conversation's in-memory state is reclaimed
         (LRU eviction or explicit clear), via the bot's single
         ``_drop_conversation_cache`` choke point. Default no-op — strategies
-        that hold per-conversation resources (e.g. wizard memory-bank database
-        connections) override this to close that conversation's resources.
+        that hold per-conversation resources (e.g. a connection)
+        override this to close that conversation's resources.
         Strategy-level :meth:`close` still handles bot shutdown for any
         conversations still resident.
 

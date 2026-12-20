@@ -27,7 +27,7 @@ import logging
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -36,6 +36,8 @@ from typing import Any, Protocol, runtime_checkable
 from dataknobs_common.exceptions import ConfigurationError
 from dataknobs_common.lifecycle import close_if_owned, close_if_owned_sync
 from dataknobs_data import AsyncDatabase, Filter, Operator, Query, Record, SyncDatabase
+
+from .buffered import BufferedDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -686,7 +688,9 @@ class MemoryBank:
         name: Bank identifier (e.g. ``"ingredients"``).
         schema: JSON-Schema-like dict.  Only ``required`` is enforced
             (fields that must be present and non-None).
-        db: Sync database backend for record storage.
+        db: Sync database backend for record storage. A call to a persistent
+            one blocks, so where there is an event loop give the bank a
+            ``BufferedDatabase``, with ``refresh()`` and ``flush()``.
         max_records: Optional cap on the number of records.
         duplicate_strategy: How to handle duplicates:
             ``"allow"`` (default), ``"reject"``, or ``"merge"``.
@@ -916,7 +920,16 @@ class MemoryBank:
 
         Such records were stored before the bank had an owner. They can be
         read with ``scope="shared"``.
+
+        Raises:
+            RuntimeError: The bank has a ``BufferedDatabase``, which holds
+                only what the bank reads. Ask an ``AsyncMemoryBank``.
         """
+        if isinstance(self._db, BufferedDatabase):
+            raise RuntimeError(
+                f"Bank {self._core.name!r} holds only the records it reads; "
+                "ask an AsyncMemoryBank on its database for the others."
+            )
         query = self._core.unowned_query()
         return 0 if query is None else self._db.count(query)
 
@@ -1005,8 +1018,48 @@ class MemoryBank:
         return db_record if db_record is not None and self._core.reads(db_record) else None
 
     # -----------------------------------------------------------------
-    # Serialization
+    # A database held in memory
     # -----------------------------------------------------------------
+
+    async def refresh(self) -> None:
+        """Read the bank's records again from the database behind a ``BufferedDatabase``.
+
+        Changes not yet flushed are flushed first. Does nothing for a bank on
+        any other database, which has no second copy to bring up to date.
+        """
+        if isinstance(self._db, BufferedDatabase):
+            await self._db.load(self._core.read_query())
+
+    async def flush(self) -> None:
+        """Store what has been changed, in the database behind a ``BufferedDatabase``.
+
+        A change the database refuses is undone here, and its error raised.
+        Does nothing for a bank on any other database, which has stored it.
+        """
+        if isinstance(self._db, BufferedDatabase):
+            await self._db.flush()
+
+    def discard_changes(self) -> None:
+        """Undo what has been changed and not yet flushed."""
+        if isinstance(self._db, BufferedDatabase):
+            self._db.discard()
+
+    async def restore(self, records: Collection[dict[str, Any]]) -> None:
+        """Add serialized records to the bank, as ``from_dict()`` does.
+
+        For a bank on a ``BufferedDatabase``, which has to look them up first.
+        """
+        if isinstance(self._db, BufferedDatabase):
+            await self._db.fetch([record["record_id"] for record in records])
+        self._restore(records)
+
+    def _restore(self, records: Iterable[dict[str, Any]]) -> None:
+        for rec_dict in records:
+            stored = BankRecord.from_dict(rec_dict)
+            existing = None if self._core.owner is None else self._db.read(stored.record_id)
+            record = self._core.to_restore(stored, existing)
+            if record is not None:
+                self._db.create(record)
 
     # -----------------------------------------------------------------
     # Lifecycle hooks (AD-4)
@@ -1083,6 +1136,11 @@ class MemoryBank:
         (``from_dict(db=None)``, or an explicit ``owns_db=True``) is torn
         down here.
         """
+        if isinstance(self._db, BufferedDatabase) and self._db.has_changes:
+            logger.warning(
+                "Memory bank '%s' is closed with changes that were never flushed; they are lost",
+                self._core.name,
+            )
         close_if_owned_sync(self._db, self._owns_db)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1158,13 +1216,35 @@ class MemoryBank:
         if storage_mode is not None:
             config["storage_mode"] = storage_mode
         bank = cls(db=db, owns_db=owns_db, owner=owner, scope=scope, **config)
-        for rec_dict in d.get("records", []):
-            stored = BankRecord.from_dict(rec_dict)
-            existing = None if owner is None else db.read(stored.record_id)
-            record = bank._core.to_restore(stored, existing)
-            if record is not None:
-                db.create(record)
+        bank._restore(d.get("records", []))
         return bank
+
+
+async def flush_banks(banks: Iterable[SyncBankProtocol]) -> None:
+    """Flush each ``MemoryBank`` among these; another kind stores as it is called.
+
+    If one cannot be, what the rest have not flushed is undone too, so that
+    none of it is stored later, after its caller was told it had failed.
+    """
+    remaining = [bank for bank in banks if isinstance(bank, MemoryBank)]
+    try:
+        while remaining:
+            await remaining[0].flush()
+            remaining.pop(0)
+    except BaseException:
+        for bank in remaining:
+            bank.discard_changes()
+        raise
+
+
+async def refresh_if_shared(bank: SyncBankProtocol) -> None:
+    """Read a ``scope: shared`` bank again, before checking something against it.
+
+    Others add to it at any time, so what was read as the turn opened may no
+    longer say whether a record is a duplicate or whether there is room for it.
+    """
+    if isinstance(bank, MemoryBank) and bank.scope == SHARED_SCOPE:
+        await bank.refresh()
 
 
 def open_bank(
@@ -1295,6 +1375,12 @@ class EmptyBankProxy:
 
     def find(self, **field_values: Any) -> list[BankRecord]:
         return []
+
+    async def refresh(self) -> None:
+        pass
+
+    async def flush(self) -> None:
+        pass
 
     def to_dict(self) -> dict[str, Any]:
         return {

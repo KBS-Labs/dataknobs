@@ -151,7 +151,12 @@ class AsyncSQLiteDatabase(
 
         target, uri = self._connect_to
         with self._refusing_unopened(sqlite3.OperationalError):
-            self.db = await aiosqlite.connect(target, timeout=self.timeout, uri=uri)
+            connection: Any = aiosqlite.connect(target, timeout=self.timeout, uri=uri)
+            # A connection never closed must not keep the process from exiting,
+            # as its worker thread would. Before aiosqlite 0.22 the connection
+            # is that thread.
+            getattr(connection, "_thread", connection).daemon = True
+            self.db = await connection
         await self.db.create_function(*REGEXP_FUNCTION, sqlite_regexp, deterministic=True)
 
         # Enable row factory for dict-like access

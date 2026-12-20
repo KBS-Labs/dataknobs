@@ -297,7 +297,7 @@ async def test_a_shared_seed_outlives_the_conversation_that_added_it(
         else:
             await harness.bot.clear_conversation("a")
 
-        assert _seen(harness, "b") == ["Seeded", "Bob"]
+    assert _stored(tmp_path) == ["Bob", "Seeded"]
 
 
 # -- A bank whose backend changed -------------------------------------------

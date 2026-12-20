@@ -98,7 +98,7 @@ class WizardNavigator:
         get_banks: Callable[[], dict[str, Any]],
         get_artifact: Callable[[], Any | None],
         get_catalog: Callable[[], Any | None],
-        renew_artifact: Callable[[], None],
+        renew_artifact: Callable[[], Awaitable[None]],
         execute_fsm_step: Callable[..., Awaitable[tuple[str, Any]]],
         run_post_transition_lifecycle: Callable[..., Awaitable[list[str]]],
         generate_stage_response: Callable[..., Awaitable[Any]],
@@ -579,7 +579,7 @@ class WizardNavigator:
         # Clear all memory banks on restart (clean slate)
         for bank in self._get_banks().values():
             bank.clear()
-        self._renew_artifact()
+        await self._renew_artifact()
 
     async def detect_amendment(
         self,

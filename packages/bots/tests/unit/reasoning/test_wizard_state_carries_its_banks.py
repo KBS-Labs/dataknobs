@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from dataknobs_data.backends.sqlite import SyncSQLiteDatabase
+from dataknobs_data.backends.sqlite_async import AsyncSQLiteDatabase
 
 from dataknobs_bots import BotContext
 from dataknobs_bots.reasoning.wizard import WizardReasoning
@@ -234,19 +234,18 @@ async def test_an_artifact_is_seeded_once_for_each_state(tmp_path: Path) -> None
     assert _noted(state) == ["Seeded", "Alice", "Ann"]
 
 
-class _RecordingReasoning(WizardReasoning):
-    """Keeps each bank database it opens, so a test can see it closed."""
-
-    opened: list[SyncSQLiteDatabase]
-
-    def _create_bank_db(self, bank_name: str, cfg: dict[str, Any]) -> Any:
-        db, mode = super()._create_bank_db(bank_name, cfg)
-        self.__dict__.setdefault("opened", []).append(db)
-        return db, mode
-
-
 @pytest.mark.parametrize("kind", ["banks", "artifact"])
-async def test_a_call_closes_the_databases_it_opens(tmp_path: Path, kind: str) -> None:
+async def test_calls_share_one_connection_that_close_closes(
+    tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[AsyncSQLiteDatabase] = []
+    connect = AsyncSQLiteDatabase.connect
+
+    async def recorded(self: AsyncSQLiteDatabase) -> None:
+        opened.append(self)
+        await connect(self)
+
+    monkeypatch.setattr(AsyncSQLiteDatabase, "connect", recorded)
     bank = {
         "schema": NAME,
         "backend": "sqlite",
@@ -257,19 +256,16 @@ async def test_a_call_closes_the_databases_it_opens(tmp_path: Path, kind: str) -
         if kind == "banks"
         else {"artifact": {"name": "list", "fields": {}, "sections": {"notes": bank}}}
     )
-    built = _reasoning(settings)
-    reasoning = _RecordingReasoning(wizard_fsm=built._fsm)
-    at_construction = len(reasoning.opened)
+    reasoning = _reasoning(settings)
+    assert opened == []
     state = WizardState(current_stage="ask")
 
     await _add(reasoning, state, "Alice")
     await _add(reasoning, state, "Ann")
 
-    during_calls = reasoning.opened[at_construction:]
-    assert during_calls
-    assert [db._connected for db in during_calls] == [False] * len(during_calls)
+    assert [db._connected for db in opened] == [True]
     await reasoning.close()
-    await built.close()
+    assert [db._connected for db in opened] == [False]
 
 
 async def test_a_stored_artifact_does_not_choose_where_its_sections_live(tmp_path: Path) -> None:

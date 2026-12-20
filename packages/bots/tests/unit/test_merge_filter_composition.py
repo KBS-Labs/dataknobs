@@ -841,7 +841,7 @@ class TestTransformEndToEnd:
         )
         await reasoning.generate(manager, provider)
 
-        ws = reasoning._get_wizard_state(manager)
+        ws = await reasoning._get_wizard_state(manager)
         # All string values should be uppercased by the transform filter
         assert ws.data["intent"] == "QUIZ"
         assert ws.data["subject"] == "HISTORY"

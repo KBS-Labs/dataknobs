@@ -3359,7 +3359,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
 
         The reasoning strategy is also notified so it can release any
         per-conversation resources it holds (e.g. a wizard's per-conversation
-        memory-bank database connections). Error-isolated per the close-
+        memory banks). Error-isolated per the close-
         ownership convention: a failing strategy release must not break cache
         eviction. The ``on_conversation_evicted`` hook defaults to a no-op on
         ``ReasoningStrategy``, so non-wizard strategies need no wiring.
@@ -4250,7 +4250,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         self._restore_wizard_from_node(manager, checkpoint_node_id)
 
         # Revert banks via backend-managed checkpointing
-        self._undo_banks_to_checkpoint(manager, checkpoint_node_id)
+        await self._undo_banks_to_checkpoint(manager, checkpoint_node_id)
 
         # The strategy's two hooks write to the conversation's metadata, which
         # was last stored before they ran
@@ -4382,7 +4382,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
 
         self.reasoning_strategy.restore_from_checkpoint(manager, node_data.metadata)
 
-    def _undo_banks_to_checkpoint(
+    async def _undo_banks_to_checkpoint(
         self, manager: ConversationManager, checkpoint_node_id: str | None
     ) -> None:
         """Forward checkpoint-revert to the reasoning strategy.
@@ -4399,4 +4399,4 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         """
         if self.reasoning_strategy is None:
             return
-        self.reasoning_strategy.undo_to_checkpoint(manager, checkpoint_node_id)
+        await self.reasoning_strategy.undo_to_checkpoint(manager, checkpoint_node_id)

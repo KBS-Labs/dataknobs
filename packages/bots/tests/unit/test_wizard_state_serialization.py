@@ -121,7 +121,7 @@ class TestWizardStateSerialization:
         reasoning = _make_wizard()
 
         # Simulate what happens after initialize_bank stores _corpus in data
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "English grammar"
         state.data["_corpus_id"] = "corpus-abc"
         state.data["_corpus"] = NonSerializableObject("ArtifactCorpus")
@@ -143,7 +143,7 @@ class TestWizardStateSerialization:
         """Every quiz-style underscore-prefixed serializable key survives save."""
         reasoning = _make_wizard()
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "Biology"
         state.data["_corpus_id"] = "corpus-xyz"
         state.data["_bank_questions"] = [{"id": "q1"}, {"id": "q2"}]
@@ -175,7 +175,7 @@ class TestWizardStateSerialization:
         """DedupResult dataclass in data becomes a dict after save."""
         reasoning = _make_wizard()
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["_dedup_result"] = FakeDedupResult(
             is_exact_duplicate=False,
             content_hash="abc123",
@@ -196,7 +196,7 @@ class TestWizardStateSerialization:
         """data["_dedup_result"] = None remains None after save."""
         reasoning = _make_wizard()
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["_dedup_result"] = None
         state.data["_corpus_id"] = None
         state.data["topic"] = "test"
@@ -217,7 +217,7 @@ class TestWizardStateSerialization:
         """
         reasoning = _make_wizard()
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "English grammar"
         state.data["_corpus_id"] = "corpus-abc"
         state.data["_corpus"] = NonSerializableObject("live corpus")
@@ -248,7 +248,7 @@ class TestWizardStateSerialization:
         reasoning = _make_wizard()
 
         # Set up state with mixed data
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "Chemistry"
         state.data["_corpus_id"] = "corpus-chem"
         state.data["_corpus"] = NonSerializableObject("live")
@@ -260,7 +260,7 @@ class TestWizardStateSerialization:
         await reasoning._save_wizard_state(conversation_manager, state)
 
         # Restore
-        restored = reasoning._get_wizard_state(conversation_manager)
+        restored = await reasoning._get_wizard_state(conversation_manager)
 
         assert restored.data["topic"] == "Chemistry"
         assert restored.data["_corpus_id"] == "corpus-chem"
@@ -420,12 +420,12 @@ class TestWizardStateSharedReference:
         reasoning = _make_wizard()
 
         # Initial save with clean data
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "English grammar"
         await reasoning._save_wizard_state(conversation_manager, state)
 
         # Load state back — this is where the shared reference is created
-        loaded_state = reasoning._get_wizard_state(conversation_manager)
+        loaded_state = await reasoning._get_wizard_state(conversation_manager)
 
         # Simulate what transforms do: add non-serializable object
         loaded_state.data["_corpus"] = NonSerializableObject("live corpus")
@@ -454,12 +454,12 @@ class TestWizardStateSharedReference:
         reasoning = _make_wizard()
 
         # Save clean state
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "English grammar"
         await reasoning._save_wizard_state(conversation_manager, state)
 
         # Reload state (creates the shared reference)
-        reloaded = reasoning._get_wizard_state(conversation_manager)
+        reloaded = await reasoning._get_wizard_state(conversation_manager)
 
         # Simulate transform adding non-serializable object
         reloaded.data["_corpus"] = NonSerializableObject("ArtifactCorpus")
@@ -481,7 +481,7 @@ class TestWizardStateSharedReference:
 
         reasoning = _make_wizard()
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "Physics"
         state.data["_corpus"] = NonSerializableObject("live corpus")
         state.data["_corpus_id"] = "corpus-phys"
@@ -797,7 +797,7 @@ class TestPartitionData:
         """After partition + save, persisted metadata has no ephemeral keys."""
         reasoning = _make_wizard()
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "English grammar"
         state.data["_corpus_id"] = "corpus-abc"
         state.data["_corpus"] = NonSerializableObject("ArtifactCorpus")
@@ -832,7 +832,7 @@ class TestPartitionData:
         """
         reasoning = _make_wizard()
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["status"] = Status.ACTIVE
         state.data["score"] = math.nan
 
@@ -859,7 +859,7 @@ class TestPartitionData:
         """
         reasoning = _make_wizard()
         price = Priced()
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["price"] = price
 
         await reasoning._save_wizard_state(conversation_manager, state)
@@ -879,7 +879,7 @@ class TestPartitionData:
         every key as a string. The in-memory backend keeps the key as it was.
         """
         reasoning = _make_wizard()
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["status"] = Status.ACTIVE
         state.data["readings"] = [1.0, math.nan, 3.0]
         state.data["aisles"] = {1: "produce"}
@@ -887,7 +887,7 @@ class TestPartitionData:
         await reasoning._save_wizard_state(conversation_manager, state)
         stored = json.loads(json.dumps(conversation_manager.metadata, allow_nan=False))
         conversation_manager.metadata["wizard"] = stored["wizard"]
-        restored = reasoning._get_wizard_state(conversation_manager)
+        restored = await reasoning._get_wizard_state(conversation_manager)
 
         assert restored.data["status"] == "active"
         assert restored.data["readings"] == [1.0, None, 3.0]
@@ -905,7 +905,7 @@ class TestPartitionData:
         """
         reasoning = _make_wizard()
 
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["topic"] = "English grammar"
         state.data["_transform_error"] = "Generation failed"
 
@@ -1049,7 +1049,7 @@ class TestOnePersistenceRule:
         await reasoning._save_wizard_state(conversation_manager, state)
         stored = json.loads(json.dumps(conversation_manager.metadata, allow_nan=False))
         conversation_manager.metadata["wizard"] = stored["wizard"]
-        restored = reasoning._get_wizard_state(conversation_manager)
+        restored = await reasoning._get_wizard_state(conversation_manager)
         restored.data.pop("topic")
         reasoning._subflows.handle_pop(restored)
 
@@ -1229,7 +1229,7 @@ class TestPersistedConversationMetadata:
         reasoning = WizardReasoning(
             wizard_fsm=loader.load_from_dict(_CONFIGURED), strict_validation=False
         )
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data.update(_copy_of_live_data())
 
         await reasoning._save_wizard_state(conversation_manager, state)
@@ -1246,7 +1246,7 @@ class TestPersistedConversationMetadata:
         import uuid
 
         reasoning = _make_wizard()
-        state = reasoning._get_wizard_state(conversation_manager)
+        state = await reasoning._get_wizard_state(conversation_manager)
         state.data["when"] = datetime.datetime(2026, 1, 2, 3, 4)
         state.data["id"] = uuid.UUID(int=1)
         state.data["tags"] = {"b", "a"}
