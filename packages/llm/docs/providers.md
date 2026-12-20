@@ -189,6 +189,33 @@ provider = LLMProviderFactory().create(
 )
 ```
 
+### Settings as keywords
+
+Without a config, the keywords are the settings. `Config` and
+`ConfigBindingResolver` call every factory this way, so `LLMProviderFactory` can
+be registered with either:
+
+```python
+from dataknobs_config import Config
+from dataknobs_llm import LLMProviderFactory
+
+provider = LLMProviderFactory().create(provider="echo", model="test")
+
+config = Config({
+    "llm": [{
+        "name": "main",
+        "factory": "dataknobs_llm.LLMProviderFactory",
+        "provider": "echo",
+        "model": "test",
+    }]
+})
+provider = config.get_instance("llm", "main")
+```
+
+A keyword `LLMConfig` does not read is refused here, constructor arguments
+included: to pass `responses=` or `prompt_builder=`, give the config as the
+first argument.
+
 ## create_embedding_provider()
 
 Create and initialize an embedding provider from configuration. The provider is

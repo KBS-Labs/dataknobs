@@ -350,8 +350,9 @@ resolver.get_registered_types()  # ['llm_providers', 'databases', ...]
 ### Custom Factory Registration
 
 ```python
-from dataknobs_config import ConfigBindingResolver, EnvironmentConfig
+from dataknobs_config import EnvironmentConfig
 from dataknobs_bots.config import (
+    create_bot_resolver,
     register_llm_factory,
     register_database_factory,
 )

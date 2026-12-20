@@ -31,7 +31,11 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from dataknobs_common.locks import InProcessLock
+
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager
+
     from dataknobs_config import ConfigBindingResolver, EnvironmentConfig
 
 logger = logging.getLogger(__name__)
@@ -170,9 +174,8 @@ def register_vector_store_factory(resolver: ConfigBindingResolver) -> None:
 def register_embedding_factory(resolver: ConfigBindingResolver) -> None:
     """Register embedding provider factory with the resolver.
 
-    Embedding providers use the LLM provider factory since most LLM
-    providers (OpenAI, Ollama, etc.) support embedding via their
-    embed() method.
+    Embedding providers are LLM providers: the same factory builds both,
+    and the provider's ``embed()`` method does the embedding.
 
     Args:
         resolver: ConfigBindingResolver to register with
@@ -189,8 +192,9 @@ def register_embedding_factory(resolver: ConfigBindingResolver) -> None:
         ```
 
     Note:
-        The resolved provider should have an `embed()` method. Standard
-        LLM providers like OpenAI, Anthropic, and Ollama support this.
+        Name a provider that embeds, such as Ollama, OpenAI, Bedrock or
+        HuggingFace. Anthropic has no embedding models, so its ``embed()``
+        raises ``NotImplementedError``.
     """
     from dataknobs_llm.llm import LLMProviderFactory
 
@@ -241,6 +245,7 @@ class BotResourceResolver:
             resolve_env_vars=resolve_env_vars,
         )
         self._environment = environment
+        self._starting = InProcessLock()
 
     @property
     def environment(self) -> EnvironmentConfig:
@@ -268,9 +273,7 @@ class BotResourceResolver:
         Returns:
             Initialized AsyncLLMProvider instance
         """
-        llm = self._resolver.resolve("llm_providers", name, use_cache=use_cache, **overrides)
-        await llm.initialize()
-        return llm
+        return await self._get_provider("llm_providers", name, use_cache, overrides)
 
     async def get_database(
         self,
@@ -290,7 +293,8 @@ class BotResourceResolver:
         """
         db = self._resolver.resolve("databases", name, use_cache=use_cache, **overrides)
         if hasattr(db, "connect"):
-            await db.connect()
+            async with self._start_of(db):
+                await db.connect()
         return db
 
     async def get_vector_store(
@@ -311,7 +315,8 @@ class BotResourceResolver:
         """
         vs = self._resolver.resolve("vector_stores", name, use_cache=use_cache, **overrides)
         if hasattr(vs, "initialize"):
-            await vs.initialize()
+            async with self._start_of(vs):
+                await vs.initialize()
         return vs
 
     async def get_embedding_provider(
@@ -330,11 +335,35 @@ class BotResourceResolver:
         Returns:
             Initialized provider with embed() method
         """
-        provider = self._resolver.resolve(
-            "embedding_providers", name, use_cache=use_cache, **overrides
-        )
-        await provider.initialize()
+        return await self._get_provider("embedding_providers", name, use_cache, overrides)
+
+    async def _get_provider(
+        self,
+        resource_type: str,
+        name: str,
+        use_cache: bool,
+        overrides: dict[str, Any],
+    ) -> Any:
+        """Resolve a provider, and initialize it unless it already is.
+
+        A provider's ``initialize()`` opens a new client each time it is
+        called, so calling it on a cached provider would leave the client in
+        use open and unreachable.
+        """
+        provider = self._resolver.resolve(resource_type, name, use_cache=use_cache, **overrides)
+        async with self._start_of(provider):
+            if not provider.is_initialized:
+                await provider.initialize()
         return provider
+
+    def _start_of(self, resource: Any) -> AbstractAsyncContextManager[bool]:
+        """Hold off other callers while one of them starts ``resource``.
+
+        Callers share a cached resource, and a resource that checks whether it
+        is started and then waits on its server would start once per caller
+        that arrives meanwhile, each start replacing the last one's client.
+        """
+        return self._starting.hold(str(id(resource)))
 
     def clear_cache(self, resource_type: str | None = None) -> None:
         """Clear cached resource instances.
