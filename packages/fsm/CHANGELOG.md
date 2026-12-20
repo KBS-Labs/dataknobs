@@ -324,7 +324,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`resource_optimized` takes the arc that needs the fewest resources.** It
   counted an attribute no arc has, so every arc counted as needing none and the
-  first was taken. It now counts `ArcDefinition.required_resources`.
+  first was taken. It now counts `ArcDefinition.required_resources`. Priority
+  only settles a tie, so a low-priority arc that needs nothing is taken over a
+  high-priority one that needs a resource.
 - **`FSM.get_async_engine(strategy=...)` sets the strategy.** The argument was
   ignored.
 - **`ArcExecution` keeps a function's own text out of its errors.**
@@ -852,12 +854,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   It also assigned each configuration's `parallelism`, `batch_size` and
   `strategy` and never restored them, leaving the executor holding the last
-  configuration's settings. `strategy` is the half that reaches furthest: it is
+  configuration's settings. `strategy` is the half that reaches furthest: it was
   set on `self.engine`, the FSM's *one* async engine, so a benchmark silently
   re-strategised every other executor, `SimpleFSM` and `FSM.execute` over that
-  FSM — and with the raw value from the configuration dict, a `str` where a
-  `TraversalStrategy` belongs. All three are restored on the way out, including
-  on the timeout path.
+  FSM. `parallelism` and `batch_size` are restored on the way out, including on
+  the timeout path, and strategies are set on the benchmark's own copy of the
+  engine, so a run that overlaps a benchmark keeps its own. A benchmark's runs
+  no longer count in the shared engine's execution statistics.
 
 - **Released resources are marked released.** `BatchExecutor._release_resources`
   tested `allocation.status` against the string `"allocated"` rather than the

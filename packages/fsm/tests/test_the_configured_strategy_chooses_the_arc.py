@@ -121,6 +121,34 @@ async def test_resource_optimized_takes_the_arc_that_needs_the_fewest() -> None:
     assert await _path(fsm.get_async_engine()) == ["s", "b", "e"]
 
 
+def test_a_benchmark_does_not_change_the_arcs_another_run_takes() -> None:
+    """A benchmark set its strategies on the engine every surface shares.
+
+    It put the old one back afterwards, so only a run that overlapped it saw
+    the difference. The hook is that run: it starts while the benchmark is
+    still going, on the engine ``SimpleFSM`` and ``FSM.execute`` use.
+    """
+    fsm = build_fsm(_config())
+    overlapping: list[list[str]] = []
+    started = False
+
+    async def run_alongside(*_: Any) -> None:
+        nonlocal started
+        if not started:
+            started = True
+            overlapping.append(await _path(fsm.get_async_engine()))
+
+    fsm.get_async_engine().add_pre_transition_hook(run_alongside)
+
+    results = BatchExecutor(fsm, parallelism=1).create_benchmark(
+        [{"x": 1}], [{"name": "wide", "strategy": "breadth_first"}]
+    )
+
+    assert overlapping == [["s", "a", "s", "a", "s", "a", "s"]]
+    # The benchmark did use its own strategy: depth-first never finishes here.
+    assert results["wide"]["success_rate"] == 1.0
+
+
 def test_a_strategy_nothing_defines_is_refused_where_it_is_set() -> None:
     """An unknown value used to be stored, and chose arcs depth-first."""
     fsm = build_fsm(_config())

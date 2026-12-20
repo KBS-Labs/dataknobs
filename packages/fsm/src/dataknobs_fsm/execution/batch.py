@@ -3,6 +3,7 @@
 
 """Batch executor for parallel record processing."""
 
+import copy
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -662,16 +663,19 @@ class BatchExecutor:
         """
         benchmark_results = {}
 
-        # A measurement must not reconfigure what it measured. ``strategy`` is
-        # the half that reaches furthest: it is set on the FSM's *one* async
-        # engine, shared with every other executor, ``SimpleFSM`` and
-        # ``FSM.execute`` over that FSM, so leaving it set re-strategised all
-        # of them.
+        # A measurement must not reconfigure what it measured. The engine is
+        # the FSM's *one* async engine, shared with every other executor,
+        # ``SimpleFSM`` and ``FSM.execute``, so a strategy set on it would
+        # choose the arcs of any run that overlapped this one. The benchmark
+        # sets its strategies on a copy, which keeps the engine's hooks and
+        # settings and counts its own runs.
         saved_parallelism = self.parallelism
         saved_batch_size = self.batch_size
-        saved_strategy = self.engine.strategy
+        shared_engine = self.engine
 
         try:
+            self.engine = copy.copy(shared_engine)
+
             # One operation for the whole benchmark, for the same reason
             # ``execute_batches`` holds one across its batches.
             with self._operation() as op:
@@ -703,6 +707,6 @@ class BatchExecutor:
         finally:
             self.parallelism = saved_parallelism
             self.batch_size = saved_batch_size
-            self.engine.strategy = saved_strategy
+            self.engine = shared_engine
 
         return benchmark_results

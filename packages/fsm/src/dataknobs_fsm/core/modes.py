@@ -37,6 +37,9 @@ class TraversalStrategy(str, Enum):
     RESOURCE_OPTIMIZED = "resource_optimized"
     """Take the arc that declares the fewest resources of its own.
 
+    Priority only settles a tie: a low-priority arc that needs nothing is taken
+    over a high-priority one that needs a resource.
+
     This counts ``ArcDefinition.required_resources``. The resources declared by
     the state an arc leads to are not counted.
     """
