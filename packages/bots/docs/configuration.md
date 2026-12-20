@@ -1453,6 +1453,12 @@ Each record object in templates has these properties:
 By default, memory banks use an in-memory backend and data is lost when the process
 exits. For persistent storage, configure a database backend per bank.
 
+> **A bank with a persistent backend is shared.** Its records are stored under
+> the bank's name with nothing to say whose they are, so every conversation that
+> uses the bank reads all of them, a restart clears all of them, and an undo can
+> remove another conversation's. A bank on the default backend belongs to its
+> conversation.
+
 ```yaml
 settings:
   banks:
