@@ -43,11 +43,10 @@ def _renders_nothing(_stage: dict[str, Any], _state: WizardState) -> str | None:
 
 
 class SubflowManager:
-    """Manages the subflow stack and active FSM switching.
+    """Manages the subflow stack and resolves which FSM a state is in.
 
-    Owns the ``_active_subflow_fsm`` reference and provides the
-    ``get_active_fsm()`` method that returns either the current
-    subflow FSM or the main FSM.
+    Holds no per-conversation state: the stack belongs to each
+    :class:`WizardState`, and :meth:`fsm_for_state` reads it from there.
 
     Args:
         fsm: The main (top-level) :class:`WizardFSM`.
@@ -63,7 +62,6 @@ class SubflowManager:
         self._fsm = fsm
         self._evaluate_condition = evaluate_condition
         self._render_departing_stage: RenderDepartingStage = _renders_nothing
-        self._active_subflow_fsm: WizardFSM | None = None
 
     def set_render_departing_stage(self, render: RenderDepartingStage) -> None:
         """Supply the renderer :meth:`pop_if_ended` gives the end stage.
@@ -90,42 +88,15 @@ class SubflowManager:
         """
         self._evaluate_condition = evaluate_condition
 
-    # -- Active FSM access ---------------------------------------------------
-
-    def get_active_fsm(self) -> WizardFSM:
-        """Get the currently active FSM (subflow or main), per the turn.
-
-        Reads ``_active_subflow_fsm``, which a turn maintains. Callers
-        holding a :class:`WizardState` should prefer
-        :meth:`fsm_for_state`, which derives the same answer from the
-        stack and is therefore also correct outside a turn.
-
-        Returns:
-            The active WizardFSM instance.
-        """
-        return self._active_subflow_fsm if self._active_subflow_fsm else self._fsm
+    # -- Which FSM, and which stage ------------------------------------------
 
     def fsm_for_state(self, state: WizardState) -> WizardFSM:
-        """The FSM *state* says is active, asked of the state rather than the turn.
+        """The FSM that owns the stage *state* is at.
 
-        The canonical answer to "which FSM owns the stage in play", and
-        the reason it lives here rather than on either caller: this class
-        owns the stack, and both the strategy and the navigator were
-        answering the question for themselves.
-
-        :meth:`get_active_fsm` answers the same question from
-        ``_active_subflow_fsm``, an attribute a *turn* maintains. That is
-        correct during a turn and stale outside one -- after an undo it
-        still names the FSM of the turn being undone, and a snapshot is
-        taken outside a turn by definition. The rule here is the one
-        every writer of that attribute already applies (a restore, a push
-        and a pop all set it from ``subflow_stack``), so this agrees with
-        it whenever the attribute is fresh and beats it when it is not.
-
-        Prefer this wherever a ``WizardState`` is in hand.
-        :meth:`get_active_fsm` remains for the two places inside this
-        class's own push/pop that have already updated the attribute and
-        not yet the stack, or vice versa.
+        The one answer to "which FSM is active", derived from the state's
+        own subflow stack. This class is shared by every conversation of a
+        bot, so it keeps no active FSM: an attribute would name whichever
+        conversation's turn wrote it last.
 
         Args:
             state: Wizard state naming the subflow stack, if any.
@@ -140,14 +111,17 @@ class SubflowManager:
                 return subflow
         return self._fsm
 
-    @property
-    def active_subflow_fsm(self) -> WizardFSM | None:
-        """The currently active subflow FSM, or ``None`` if in main flow."""
-        return self._active_subflow_fsm
+    def stage_for_state(self, state: WizardState) -> dict[str, Any]:
+        """Metadata of the stage *state* is at, from the FSM that owns it.
 
-    @active_subflow_fsm.setter
-    def active_subflow_fsm(self, value: WizardFSM | None) -> None:
-        self._active_subflow_fsm = value
+        Args:
+            state: Wizard state naming the stage.
+
+        Returns:
+            The live stage dict, or ``{}`` for a stage that FSM does not
+            define; see :meth:`WizardFSM.stage_metadata_for`.
+        """
+        return self.fsm_for_state(state).stage_metadata_for(state.current_stage)
 
     # -- Push / pop ----------------------------------------------------------
 
@@ -173,8 +147,7 @@ class SubflowManager:
         if wizard_state.is_in_subflow:
             return None
 
-        active_fsm = self.get_active_fsm()
-        stage_meta = active_fsm.current_metadata
+        stage_meta = self.stage_for_state(wizard_state)
         stage_name = stage_meta.get("name", "?")
 
         # Check each transition for subflow marker
@@ -263,20 +236,8 @@ class SubflowManager:
         # Push subflow context
         wizard_state.subflow_stack.append(subflow_context)
 
-        # Reset subflow FSM and set initial data
-        subflow_fsm.restart()
-        subflow_fsm.restore(
-            {
-                "current_stage": subflow_fsm.current_stage,
-                "data": subflow_data,
-            }
-        )
-
-        # Switch to subflow
-        self._active_subflow_fsm = subflow_fsm
-
-        # Update wizard state for subflow
-        to_stage = subflow_fsm.current_stage
+        # A subflow is entered at its start stage
+        to_stage = subflow_fsm.start_stage
         duration_ms = (time.time() - wizard_state.stage_entry_time) * 1000
 
         # Record the push transition
@@ -294,6 +255,7 @@ class SubflowManager:
 
         # Update wizard state
         wizard_state.current_stage = to_stage
+        wizard_state.fsm_position = None
         wizard_state.replace_data(subflow_data)
         wizard_state.history = [to_stage]
         wizard_state.stage_entry_time = time.time()
@@ -353,27 +315,12 @@ class SubflowManager:
 
         # Update wizard state
         wizard_state.current_stage = return_stage
+        wizard_state.fsm_position = None
         wizard_state.replace_data(parent_data)
         wizard_state.history = subflow_context.parent_history
         if return_stage not in wizard_state.history:
             wizard_state.history.append(return_stage)
         wizard_state.stage_entry_time = time.time()
-
-        # Switch back to parent FSM (or next subflow if nested)
-        if wizard_state.subflow_stack:
-            parent_subflow = wizard_state.subflow_stack[-1].subflow_network
-            self._active_subflow_fsm = self._fsm.get_subflow(parent_subflow)
-        else:
-            self._active_subflow_fsm = None
-
-        # Restore parent FSM state
-        active_fsm = self.get_active_fsm()
-        active_fsm.restore(
-            {
-                "current_stage": return_stage,
-                "data": parent_data,
-            }
-        )
 
         logger.info(
             "Popped subflow '%s': %s -> %s (depth=%d)",
@@ -400,7 +347,7 @@ class SubflowManager:
         restores no parent data: the callers replace the data wholesale
         (restart empties it, an amendment keeps the completed flow's).
         What it guarantees is the part that wedged the wizard -- an empty
-        stack and no active subflow FSM -- plus the record of it.
+        stack, so no subflow FSM is active -- plus the record of it.
 
         Args:
             state: Wizard state (mutated in place).
@@ -434,7 +381,7 @@ class SubflowManager:
             from_stage = context.return_stage
             duration_ms = 0.0
 
-        self._active_subflow_fsm = None
+        state.fsm_position = None
         logger.info("Unwound subflow stack: %s", ", ".join(unwound))
         return unwound
 
@@ -450,8 +397,7 @@ class SubflowManager:
         if not wizard_state.is_in_subflow:
             return False
 
-        active_fsm = self.get_active_fsm()
-        return active_fsm.is_end_stage(wizard_state.current_stage)
+        return self.fsm_for_state(wizard_state).is_end_stage(wizard_state.current_stage)
 
     def pop_if_ended(self, wizard_state: WizardState) -> str | None:
         """Pop a finished subflow, returning what its end stage had to say.
@@ -489,10 +435,7 @@ class SubflowManager:
         if not self.should_pop(wizard_state):
             return None
 
-        # Asked of the state's stage, because that is the stage
-        # ``should_pop`` just approved -- ``current_metadata`` would ask
-        # the FSM's, and the two need not agree outside a turn.
-        departing = self.get_active_fsm().stage_metadata_for(wizard_state.current_stage)
+        departing = self.stage_for_state(wizard_state)
         message = self._render_departing_stage(departing, wizard_state)
         # ``handle_pop``'s bool is unread on purpose: its only ``False`` is
         # an empty stack, which ``should_pop`` has already ruled out.

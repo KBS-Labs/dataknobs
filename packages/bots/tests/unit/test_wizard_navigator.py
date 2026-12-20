@@ -120,9 +120,9 @@ def _build_navigator(
     ) -> tuple[str, Any]:
         """Stub: step the FSM forward and update state."""
         from_stage = state.current_stage
-        active = subflows.get_active_fsm()
-        result = active.step(state.data)
-        new_stage = active.current_stage
+        position = subflows.fsm_for_state(state).position_at(state.current_stage, state.data)
+        result = await position.step_async(state.data)
+        new_stage = position.stage
         if new_stage != from_stage:
             state.current_stage = new_stage
             if new_stage not in state.history:
@@ -168,7 +168,7 @@ def _make_state(
     current_stage: str | None = None,
 ) -> WizardState:
     """Create a WizardState at the navigator's initial or given stage."""
-    stage = current_stage or nav._fsm.current_stage
+    stage = current_stage or nav._fsm.start_stage
     return WizardState(
         current_stage=stage,
         data={},
@@ -308,7 +308,6 @@ class TestHandleNavigation:
         # Advance to middle first so back has somewhere to go
         state.current_stage = "middle"
         state.history = ["start", "middle"]
-        nav._fsm.restore({"current_stage": "middle", "data": {}})
 
         result = await nav.handle_navigation("back", state, None, None, None)
         assert result is not None  # Got a response
@@ -333,7 +332,6 @@ class TestHandleNavigation:
         # Advance to middle first
         state.current_stage = "middle"
         state.history = ["start", "middle"]
-        nav._fsm.restore({"current_stage": "middle", "data": {}})
 
         result = await nav.handle_navigation("restart", state, None, None, None)
         assert result is not None
@@ -376,7 +374,6 @@ class TestNavigateBack:
         state = _make_state(nav)
         state.current_stage = "middle"
         state.history = ["start", "middle"]
-        nav._fsm.restore({"current_stage": "middle", "data": {}})
 
         result = await nav.navigate_back(state)
         assert result is True
@@ -398,7 +395,6 @@ class TestNavigateBack:
         state = _make_state(nav)
         state.current_stage = "middle"
         state.history = ["start", "middle"]
-        nav._fsm.restore({"current_stage": "middle", "data": {}})
 
         await nav.navigate_back(state, user_message="back")
         assert len(state.transitions) == 1
@@ -423,7 +419,6 @@ class TestNavigateBack:
         state = _make_state(nav)
         state.current_stage = "middle"
         state.history = ["start", "middle"]
-        nav._fsm.restore({"current_stage": "middle", "data": {}})
 
         await nav.navigate_back(state)
         assert enter_calls == ["start"]
@@ -445,7 +440,6 @@ class TestNavigateBack:
         state = _make_state(nav)
         state.current_stage = "middle"
         state.history = ["start", "middle"]
-        nav._fsm.restore({"current_stage": "middle", "data": {}})
 
         await nav.navigate_back(state)
         assert enter_calls == []
@@ -503,7 +497,6 @@ class TestRestartCleanup:
         state.current_stage = "middle"
         state.history = ["start", "middle"]
         state.data = {"name": "test", "age": 25}
-        nav._fsm.restore({"current_stage": "middle", "data": state.data})
 
         await nav.restart_cleanup(state, "restart")
         assert state.data == {}

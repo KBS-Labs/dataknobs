@@ -12,7 +12,6 @@ logic, condition evaluation, and strategy delegation.
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -23,11 +22,9 @@ from dataknobs_llm import LLMStreamResponse
 from jinja2 import TemplateError
 
 from .base import ReasoningStrategy, StreamStageContext, ToolCallRunner
-from .observability import create_transition_record
 from .wizard_derivations import DerivationRule
 from .wizard_types import (
     StageSchema,
-    TurnContext,
     WizardState,
     field_is_present,
     stage_tool_refusal,
@@ -893,7 +890,6 @@ class WizardResponder:
     async def run_auto_advance_loop(
         self,
         wizard_state: WizardState,
-        active_fsm: WizardFSM,
         initial_stage: dict[str, Any],
         *,
         skip_first_render: bool = False,
@@ -910,14 +906,11 @@ class WizardResponder:
         that stage renders too -- it is left by the same iteration, so
         this loop is one of its only two chances to speak.
 
-        A per-call closure is installed as the ``transform_context_factory``
-        before each ``step_async`` call, mirroring the pattern in
-        ``_execute_fsm_step``, so that auto-advance transforms have
-        access to the LLM and a ``TurnContext``.
+        Each advance is an ordinary step, taken by the orchestrator's
+        ``_execute_fsm_step`` with no user message.
 
         Args:
             wizard_state: Current wizard state (mutated in place)
-            active_fsm: The currently active FSM instance
             initial_stage: Stage metadata to start advancing from
             skip_first_render: If True, skip the template render on
                 the first iteration (used by greet when the start
@@ -934,8 +927,6 @@ class WizardResponder:
             the order it left them -- each stage stepped past, and a
             subflow end stage popped on the way
         """
-        from ..artifacts.transforms import TransformContext
-
         messages: list[str] = []
         count = 0
         max_advances = 10
@@ -957,67 +948,13 @@ class WizardResponder:
                     messages.append(rendered)
 
             count += 1
-            old_stage_name = wizard_state.current_stage
-            duration_ms = (time.time() - wizard_state.stage_entry_time) * 1000
-
-            # Install per-step closure so auto-advance transforms see
-            # the LLM and a TurnContext, matching _execute_fsm_step.
-            turn = TurnContext(
-                message=None,
-                bank_fn=self._make_bank_accessor(),
-                intent=wizard_state.data.get("_intent"),
+            old_stage_name, _ = await self._execute_fsm_step(
+                wizard_state, trigger="auto_advance", llm=llm
             )
-
-            def _scoped_factory(
-                func_context: Any,
-                *,
-                _turn: TurnContext = turn,
-                _llm: Any | None = llm,
-            ) -> Any:
-                return TransformContext(
-                    fsm_context=func_context,
-                    turn=_turn,
-                    artifact_registry=self._get_artifact_registry(),
-                    rubric_executor=self._get_review_executor(),
-                    config={"llm": _llm} if _llm else {},
-                    banks=self._get_banks(),
-                )
-
-            original_factory = active_fsm.get_transform_context_factory()
-            active_fsm.set_transform_context_factory(_scoped_factory)
-            try:
-                auto_step_result = await active_fsm.step_async(wizard_state.data)
-            finally:
-                # Restore the previous factory (the orchestrator's
-                # fallback, installed by WizardReasoning at construction).
-                if original_factory is not None:
-                    active_fsm.set_transform_context_factory(original_factory)
-            new_stage_name = active_fsm.current_stage
+            new_stage_name = wizard_state.current_stage
 
             if new_stage_name == old_stage_name:
                 break
-
-            condition_expr = active_fsm.get_transition_condition(
-                old_stage_name, new_stage_name, arc_name=auto_step_result.transition
-            )
-            transition = create_transition_record(
-                from_stage=old_stage_name,
-                to_stage=new_stage_name,
-                trigger="auto_advance",
-                duration_in_stage_ms=duration_ms,
-                data_snapshot=wizard_state.data.copy(),
-                condition_evaluated=condition_expr,
-                condition_result=True if condition_expr else None,
-                subflow_depth=wizard_state.subflow_depth,
-                transition_name=auto_step_result.transition,
-            )
-            wizard_state.transitions.append(transition)
-
-            wizard_state.current_stage = new_stage_name
-            if new_stage_name not in wizard_state.history:
-                wizard_state.history.append(new_stage_name)
-            wizard_state.completed = auto_step_result.is_complete
-            wizard_state.stage_entry_time = time.time()
 
             logger.info(
                 "Auto-advanced from %s to %s",
@@ -1034,11 +971,7 @@ class WizardResponder:
             if ended_message:
                 messages.append(ended_message)
 
-            # Unconditional because a pop changes the answer and every
-            # caller passes ``get_active_fsm()`` in to begin with, so this
-            # is the same object whenever no pop happened.
-            active_fsm = self._subflows.get_active_fsm()
-            stage = active_fsm.current_metadata
+            stage = self._subflows.stage_for_state(wizard_state)
 
         # If we advanced through any stages, mark the landing stage so the
         # next generate() call skips extraction — the user hasn't had a

@@ -593,9 +593,8 @@ async def test_on_turn_end_fires_from_finalize_turn_subflow_push() -> None:
             "the subflow branch."
         )
         # Active FSM after the push is the subflow's; current_stage is
-        # the subflow's start. The helper resolves via
-        # `SubflowManager.get_active_fsm()` and must report the subflow
-        # stage, not the parent's.
+        # the subflow's start, which the event must report rather than the
+        # parent's stage.
         assert fire_log[-1] == "sub_only", (
             f"Expected subflow start stage 'sub_only'; got {fire_log!r}. "
             "If this reports the parent stage, the helper's active-FSM "

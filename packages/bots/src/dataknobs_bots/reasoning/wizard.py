@@ -776,9 +776,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             prepend_messages_to_response=WizardResponder.prepend_messages_to_response,
         )
 
-        # Register the fallback factory via set_transform_context_factory.
-        # The primary factory is a per-call closure installed by
-        # _execute_fsm_step; this fallback handles initial-state entry.
+        # The factory for stepping this FSM directly. A turn's steps are
+        # given one of their own by _execute_fsm_step.
         self._wizard_fsm = wizard_fsm
         self._wizard_fsm.set_transform_context_factory(self._build_transform_context)
 
@@ -874,10 +873,9 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     def _build_transform_context(self, func_context: Any) -> Any:
         """Fallback transform context factory.
 
-        The primary factory is a per-call closure installed by
-        ``_execute_fsm_step``.  This fallback provides a safe default
-        if ``step_async`` is ever called outside that method (e.g.
-        during initial-state entry before any turn begins).
+        ``_execute_fsm_step`` gives each of a turn's steps a factory of its
+        own.  This one serves the FSM's ``step`` / ``step_async`` called
+        directly, outside any turn.
 
         Args:
             func_context: The :class:`FunctionContext` built by the FSM.
@@ -2188,8 +2186,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         )
 
         # Get start stage metadata and generate the response
-        active_fsm = self._subflows.get_active_fsm()
-        stage = active_fsm.current_metadata
+        stage = self._subflows.stage_for_state(wizard_state)
         # The strategy-level ``greeting_template`` is the start stage's
         # *default*: a start stage carrying its own wins, and this one
         # otherwise becomes the stage's greeting rather than a value
@@ -2199,7 +2196,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # greeting is followed by auto-advance, revisit branching and wizard
         # metadata exactly as a stage-level greeting is.
         #
-        # Applied to a copy because ``current_metadata`` is the FSM's own
+        # Applied to a copy because ``stage_for_state`` gives the FSM's own
         # stage dict, which outlives this turn and is shared with every other
         # reader of the stage.
         if self.greeting_template and not stage.get("greeting_template"):
@@ -2221,19 +2218,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             auto_advance_messages = [response.content]
             loop_messages = await self._response.run_auto_advance_loop(
                 wizard_state,
-                active_fsm,
                 stage,
                 skip_first_render=True,
                 llm=llm,
             )
             auto_advance_messages.extend(loop_messages)
 
-            # Re-fetch active_fsm in case a subflow pop occurred
-            active_fsm = self._subflows.get_active_fsm()
-
             # Generate the landing stage's response and prepend
             # the collected messages from auto-advanced stages.
-            landing_stage = active_fsm.current_metadata
+            landing_stage = self._subflows.stage_for_state(wizard_state)
             if landing_stage.get("name") != stage.get("name"):
                 await self._navigator.branch_for_revisited_stage(
                     manager, landing_stage.get("name", "")
@@ -2438,8 +2431,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         user_message = handle.user_message
 
         # Get current stage context from active FSM (subflow or main)
-        active_fsm = self._subflows.get_active_fsm()
-        stage = active_fsm.current_metadata
+        stage = self._subflows.stage_for_state(wizard_state)
         is_conversation = stage.get("mode") == "conversation"
 
         # ── Skip extraction on auto-advance landing stage ──
@@ -2862,8 +2854,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                     wizard_state.data[first_state_key] = result_data
 
         # Get current stage for transition derivations and routing
-        active_fsm = self._subflows.get_active_fsm()
-        stage = active_fsm.current_metadata
+        stage = self._subflows.stage_for_state(wizard_state)
 
         # Pre-transition preparation, then the subflow guard: one shared
         # sequence, also run by advance().  See _prepare_and_route for why
@@ -2872,8 +2863,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         if subflow_config and self._subflows.handle_push(
             wizard_state, subflow_config, user_message
         ):
-            active_fsm = self._subflows.get_active_fsm()
-            new_stage = active_fsm.current_metadata
+            new_stage = self._subflows.stage_for_state(wizard_state)
             await self._navigator.branch_for_revisited_stage(manager, new_stage.get("name", ""))
             return FinalizePreambleResult(
                 wizard_state=wizard_state,
@@ -2912,9 +2902,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             manager=manager,
         )
 
-        # Re-fetch active FSM for response generation
-        active_fsm = self._subflows.get_active_fsm()
-        new_stage = active_fsm.current_metadata
+        new_stage = self._subflows.stage_for_state(wizard_state)
         if new_stage.get("name") != from_stage:
             await self._navigator.branch_for_revisited_stage(manager, new_stage.get("name", ""))
 
@@ -3189,11 +3177,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         Useful for initial page renders or status checks.
 
-        The FSM is restored to match ``state`` first.  That is no longer
-        what makes the metadata accurate — :meth:`_build_wizard_metadata`
-        passes every stage explicitly and never reads the live position —
-        but this is a public entry point, and leaving the FSM positioned
-        where the caller's state says it is remains part of what it does.
+        Reads ``state`` alone and changes nothing, so it is safe to call
+        while a turn is in progress.
 
         Args:
             state: Current wizard state.
@@ -3201,8 +3186,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         Returns:
             Wizard metadata dict with progress, stage info, etc.
         """
-        # Restore FSM (and subflow FSM if applicable) to match state
-        self._restore_fsm_state(state)
         return self._build_wizard_metadata(state)
 
     async def advance(
@@ -3300,8 +3283,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         self._clear_per_turn_keys(state)
 
-        # Restore FSM (and subflow FSM if applicable) to match state
-        self._restore_fsm_state(state)
+        # The caller keeps one state across calls, and each call is a turn
+        state.fsm_position = None
 
         from_stage = state.current_stage
         pipeline_result: ExtractionPipelineResult | None = None
@@ -3318,8 +3301,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             await self._navigator.navigate_restart(state)
             transitioned = state.current_stage != from_stage
         else:
-            active_fsm = self._subflows.get_active_fsm()
-            stage = active_fsm.current_metadata
+            stage = self._subflows.stage_for_state(state)
 
             # The string/dict distinction *is* the mode: a string is raw
             # user text to extract from, a dict is data to merge directly.
@@ -3382,7 +3364,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # position where the builder reads the state, which is the pair that
         # drifted everywhere else it was written twice.
         metadata = self._build_wizard_metadata(state)
-        stage_meta = self._fsm_for_state(state).stage_metadata_for(state.current_stage)
+        stage_meta = self._subflows.stage_for_state(state)
 
         advance_result = WizardAdvanceResult(
             state=state,
@@ -3529,13 +3511,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         """
         if self._hooks is None:
             return
-        active_fsm = self._subflows.get_active_fsm()
         event: dict[str, Any] = {
             "reason": reason,
             "manager": manager,
             "state": wizard_state,
             **extra,
-            "stage": active_fsm.current_stage,
+            "stage": wizard_state.current_stage,
             "phase": "start",
         }
         await self._hooks.trigger_turn_start(event)
@@ -3695,13 +3676,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         wizard_state.tool_runner = None
         if self._hooks is None:
             return
-        active_fsm = self._subflows.get_active_fsm()
         event: dict[str, Any] = {
             "reason": reason,
             "manager": manager,
             "state": wizard_state,
             **extra,
-            "stage": active_fsm.current_stage,
+            "stage": wizard_state.current_stage,
             "phase": "end",
         }
         await self._hooks.trigger_turn_end(event)
@@ -3796,15 +3776,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         if state is None:
             return
 
-        active_fsm = self._subflows.get_active_fsm()
-        stage_metadata = active_fsm.current_metadata if active_fsm else None
-
         state.live_wizard_state = ToolWizardState(
             current_stage=wizard_state.current_stage,
             collected_data=wizard_state.data,
             history=wizard_state.history,
             completed=wizard_state.completed,
-            stage_metadata=dict(stage_metadata or {}),
+            stage_metadata=dict(self._subflows.stage_for_state(wizard_state)),
         )
 
     def _get_wizard_state(self, manager: Any) -> WizardState:
@@ -3845,7 +3822,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 SubflowContext.from_dict(s) for s in fsm_state.get("subflow_stack", [])
             ]
             state = WizardState(
-                current_stage=fsm_state.get("current_stage", self._fsm.current_stage),
+                current_stage=fsm_state.get("current_stage", self._fsm.start_stage),
                 data=copy.deepcopy(fsm_state.get("data", {})),
                 history=list(fsm_state.get("history", [])),
                 completed=fsm_state.get("completed", False),
@@ -3856,8 +3833,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 subflow_stack=subflow_stack,
                 skip_extraction=fsm_state.get("skip_extraction", False),
             )
-            # Restore FSM state (and subflow FSM if applicable)
-            self._restore_fsm_state(state)
 
             # Release the prior turn's banks before rebuilding them. The
             # strategy object outlives a single turn, so self._banks /
@@ -3897,12 +3872,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             return state
 
         # Initialize new wizard state with tasks from config
-        # Reset FSM context to ensure we start at the beginning, not at a
-        # stale stage from a previous conversation (if bot instance is cached)
-        self._fsm.restart()
-        start_stage = self._fsm.current_stage
+        start_stage = self._fsm.start_stage
         initial_tasks = build_initial_tasks(self._fsm.stages)
-        self._subflows.active_subflow_fsm = None  # Ensure we start in main flow
 
         # Inject initial data from reasoning config (e.g., quiz_bank_ids).
         # These are set at bot creation time and available to all transforms.
@@ -3958,15 +3929,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         )
 
     def _fsm_for_state(self, state: WizardState) -> WizardFSM:
-        """The FSM ``state`` says is active, asked of the state rather than the turn.
-
-        ``_subflows.get_active_fsm()`` answers the same question from a
-        strategy attribute that a turn maintains, which is correct *during*
-        a turn and stale outside one — after an undo it still names the FSM
-        of the turn being undone.  The rule here is the one every writer of
-        that attribute already applies (``_restore_fsm_state`` and the
-        subflow push/pop both set it from ``subflow_stack``), so this agrees
-        with it whenever the attribute is fresh and beats it when it is not.
+        """The FSM that owns the stage ``state`` is at.
 
         The rule itself lives on :class:`SubflowManager`, which owns the
         stack: this class and ``WizardNavigator`` both need it, and two
@@ -4010,10 +3973,9 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
           method declines to emit.  A conditional key also makes absence
           ambiguous between "not in a subflow" and "nobody wrote this",
           which is a distinction the reader cannot make and so gets wrong.
-        * **Every lookup passes its stage explicitly.**  The FSM's live
-          position is never consulted: it is maintained by a *turn*, so it
-          names the right stage only while one is running, and a restore is
-          exactly the case that runs outside one.
+        * **Every lookup passes its stage explicitly.**  The FSM is shared
+          by every conversation and keeps no turn's position, so only the
+          state can say which stage is meant.
 
         A field that must *not* follow the stage does not belong here — but
         there is no such field today, and adding one means answering what a
@@ -4148,34 +4110,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             await manager._save_state()
 
     # =========================================================================
-    # Subflow Management Methods
-    # =========================================================================
-
-    def _restore_fsm_state(self, state: WizardState) -> None:
-        """Restore the FSM (and subflow FSM if applicable) from state.
-
-        Sets ``_subflows.active_subflow_fsm`` when ``state.subflow_stack``
-        is non-empty so that subsequent calls to
-        ``self._subflows.get_active_fsm()`` return the correct FSM.
-
-        Args:
-            state: Wizard state to restore from.
-        """
-        fsm_state = {
-            "current_stage": state.current_stage,
-            "data": state.data,
-        }
-        self._fsm.restore(fsm_state)
-
-        if state.subflow_stack:
-            subflow_name = state.subflow_stack[-1].subflow_network
-            self._subflows.active_subflow_fsm = self._fsm.get_subflow(subflow_name)
-            if self._subflows.active_subflow_fsm:
-                self._subflows.active_subflow_fsm.restore(fsm_state)
-        else:
-            self._subflows.active_subflow_fsm = None
-
-    # =========================================================================
     # Shared Wizard Lifecycle Methods
     # =========================================================================
     # These methods consolidate the core wizard lifecycle operations used by
@@ -4198,13 +4132,14 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         (``current_stage``, ``history``, ``completed``).  Records the
         transition if the stage changed.
 
-        A per-call closure is installed as the ``transform_context_factory``
-        so that each FSM step captures its own ``llm`` and ``TurnContext``
-        on the stack — eliminating the concurrency hazard of instance-level
-        ``_current_llm`` / ``_current_turn`` attributes.
+        Every conversation of a bot shares this strategy and its FSM, and a
+        step awaits. So nothing about the step is kept on either: the
+        position is the state's own (``state.fsm_position``), and the
+        transform context is built by a closure over this call's ``llm`` and
+        ``TurnContext``.
 
         This is the shared core used by ``generate()``, ``advance()``,
-        and ``WizardNavigator.navigate_skip()``.
+        ``WizardNavigator.navigate_skip()`` and the auto-advance loop.
 
         Args:
             state: Wizard state (mutated in place).
@@ -4216,7 +4151,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         Returns:
             Tuple of (from_stage, step_result).
         """
-        active_fsm = self._subflows.get_active_fsm()
+        active_fsm = self._fsm_for_state(state)
         from_stage = state.current_stage
         duration_ms = (time.time() - state.stage_entry_time) * 1000
 
@@ -4252,24 +4187,21 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 banks=self._banks,
             )
 
-        active_fsm.set_transform_context_factory(_scoped_factory)
-        try:
-            # Execute FSM step
-            step_result = await active_fsm.step_async(state.data)
-        finally:
-            # Restore the fallback factory on the *current* active FSM.
-            # step_async may have triggered a subflow push, changing which
-            # FSM is active — restore on the post-step FSM, not the
-            # pre-step local reference.
-            self._subflows.get_active_fsm().set_transform_context_factory(
-                self._build_transform_context
-            )
+        # Go on from where this turn's last step landed, so that a stage it
+        # entered does not run its own transforms a second time.
+        position = state.fsm_position
+        if position is None or not position.is_at(active_fsm, from_stage):
+            position = active_fsm.position_at(from_stage, state.data)
+            state.fsm_position = position
+        step_result = await position.step_async(
+            state.data, transform_context_factory=_scoped_factory
+        )
 
         # Clean up runtime keys
         state.data.pop("_message", None)
         state.data.pop("_bank_fn", None)
 
-        to_stage = active_fsm.current_stage
+        to_stage = position.stage
 
         # Log transition result
         if to_stage != from_stage:
@@ -4438,13 +4370,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             messages.append(ended_message)
 
         # Auto-advance through stages with all required fields filled
-        active_fsm = self._subflows.get_active_fsm()
-        stage = active_fsm.current_metadata
         messages.extend(
             await self._response.run_auto_advance_loop(
                 state,
-                active_fsm,
-                stage,
+                self._subflows.stage_for_state(state),
                 llm=llm,
                 after_re_extraction=after_re_extraction,
             )
@@ -4520,8 +4449,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # Accepts ``True`` (extract + relax auto-advance gates) or
         # ``"capture_only"`` (extract but do NOT relax gates).
         # None (absent) and False both skip re-extraction.
-        active_fsm = self._subflows.get_active_fsm()
-        stage = active_fsm.current_metadata
+        stage = self._subflows.stage_for_state(state)
         re_extract_mode = stage.get("re_extract_on_entry")
         if re_extract_mode is not True and re_extract_mode != "capture_only":
             return False
@@ -4838,7 +4766,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         if not transform_names:
             return
 
-        active_fsm = self._subflows.get_active_fsm()
+        active_fsm = self._fsm_for_state(state)
         for name in transform_names:
             func = active_fsm.resolve_function(name)
             if func is None:
@@ -4967,14 +4895,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     async def _run_auto_advance_loop(
         self,
         wizard_state: WizardState,
-        active_fsm: Any,
         initial_stage: dict[str, Any],
         **kwargs: Any,
     ) -> list[str]:
         """Delegate to responder.  See :meth:`WizardResponder.run_auto_advance_loop`."""
         return await self._response.run_auto_advance_loop(
             wizard_state,
-            active_fsm,
             initial_stage,
             **kwargs,
         )
@@ -5014,7 +4940,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         live position, so the delegate is correct outside a turn for the same
         reason :meth:`_build_wizard_metadata` is.
         """
-        stage_meta = self._fsm_for_state(state).stage_metadata_for(state.current_stage)
+        stage_meta = self._subflows.stage_for_state(state)
         return self._response.render_suggestions(suggestions, state, stage_meta)
 
     def _build_default_context(
@@ -5092,10 +5018,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # the stage belongs to the subflow's FSM, and asking the main FSM
         # about a stage it does not have returns ``{}`` -- surfaced here
         # as a stage that cannot be skipped and offers no quick replies,
-        # which is what a UI would then render.  ``_fsm_for_state`` reads
-        # the stack off the *state* rather than off the per-turn
-        # attribute, which is what a snapshot needs: it is taken outside
-        # a turn by definition.
+        # which is what a UI would then render.
         active_fsm = self._fsm_for_state(wizard_state)
         stage = active_fsm.stage_metadata_for(stage_name)
 
@@ -5154,13 +5077,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             # ``stage``, resolved above from the stage name the *state*
             # reports -- the same dict ``suggestions`` is rendered
             # against, and the subflow's inside a push.
-            # ``active_fsm.current_metadata`` answers the same today, but
-            # only because it reads the FSM's *per-turn* ``current_stage``
-            # and ``_fsm_for_state`` has already synced it: asked of an
-            # instance that has not run a turn it reports the **start**
-            # stage instead.  Sourcing a snapshot from a per-turn
-            # attribute is the coupling this method avoids everywhere
-            # else, so it is avoided here too.
             # Copied: ``stage_metadata_for`` documents that it hands back
             # the FSM's live stage dict, and this object is read-only.
             # ``copy_structure`` rather than ``dict``: a shallow copy

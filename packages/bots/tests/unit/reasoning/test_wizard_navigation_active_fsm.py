@@ -498,10 +498,10 @@ def _restartable_config() -> dict[str, Any]:
 async def test_restart_inside_a_subflow_leaves_the_subflow() -> None:
     """Restart reset the main FSM and left the subflow stack loaded.
 
-    Afterwards the wizard reported ``current_stage == "gather"`` while
-    ``get_active_fsm()`` still returned the subflow's FSM -- so the user
-    was told they were back at the start and shown the subflow's prompt,
-    schema and template.
+    Afterwards the wizard reported ``current_stage == "gather"`` while its
+    stages were still read from the subflow's FSM -- so the user was told
+    they were back at the start and shown the subflow's prompt, schema and
+    template.
     """
     async with await BotTestHarness.create(
         wizard_config=_restartable_config(),
@@ -516,12 +516,6 @@ async def test_restart_inside_a_subflow_leaves_the_subflow() -> None:
         assert harness.wizard_stage == "gather"
         assert (harness.wizard_state or {}).get("subflow_depth") == 0, (
             "restart returned to the main flow's start stage with the subflow stack still loaded"
-        )
-
-        subflows = _strategy(harness)._subflows
-        assert subflows.active_subflow_fsm is None, (
-            "the active subflow FSM outlived the restart, so the wizard "
-            "renders the subflow's stage under the main stage's name"
         )
 
 

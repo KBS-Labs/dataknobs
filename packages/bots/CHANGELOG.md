@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`WizardFSM.position_at(stage, data)`** returns an `FSMPosition`, a place in
+  the FSM that is stepped (`await position.step_async(data)`) without moving the
+  FSM's own `current_stage`. Use it to step one `WizardFSM` for several
+  conversations at once. `SubflowManager.stage_for_state(state)` returns the
+  metadata of the stage a state is at.
+
 - **A knowledge base's and a vector memory's flat embedding keys take
   `allowed_destinations`**, the hosts the embedder may send text to, as
   `build_embedding_config()` does. Every other section of a bot's config that
@@ -76,6 +82,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declared columns.
 
 ### Fixed
+
+- **Conversations that share a wizard bot no longer move each other.** When two
+  conversations' turns overlapped, one could be saved at the stage the other
+  had reached, with its own data, or have its answer read against a stage or
+  subflow the other was in. Nothing was raised or logged. The wizard's position
+  was kept on the FSM, which all of a bot's conversations share; it is now read
+  from each conversation's own state. `get_wizard_metadata()` no longer moves a
+  turn in progress either.
+
+- **A key a wizard transition's transform removes is gone.** `data.pop("key")`
+  in a transform took effect on a conversation's first turn, and on later turns
+  the key came back. It now takes effect on every turn. A transform that
+  *returns* a dict still removes nothing by leaving keys out of it.
+
+- **An auto-advance step is an ordinary step.** `bank()` works in the conditions
+  it evaluates when the greeting auto-advances, a transform that fails sets
+  `_transform_error` and is logged, and `_message` and `_bank_fn` no longer stay
+  in the wizard data after it.
 
 - **`BotResourceResolver` builds LLM and embedding providers.** `get_llm()` and
   `get_embedding_provider()`, and `create_bot_resolver(env).resolve()` for
@@ -443,6 +467,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package that lives in.
 
 ### Changed
+
+- **Breaking: `SubflowManager.get_active_fsm()` and `active_subflow_fsm` are
+  removed**, since one manager serves every conversation and has no active FSM.
+  Call `fsm_for_state(state)`. `WizardResponder.run_auto_advance_loop()` no
+  longer takes `active_fsm`. The `WizardFSM` inside a `WizardReasoning` stays at
+  its start stage; read the stage from the `WizardState` instead.
 
 - **BREAKING: a wizard transition's `priority` decides which is taken.** It was
   documented as lowest first and ignored: the first transition written whose

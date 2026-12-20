@@ -54,7 +54,7 @@ from .wizard_utils import word_in_text
 
 if TYPE_CHECKING:
     from .base import ToolCallRunner
-    from .wizard_fsm import WizardFSM
+    from .wizard_fsm import FSMPosition, WizardFSM
 
 logger = logging.getLogger(__name__)
 
@@ -561,6 +561,11 @@ class WizardState:
             this turn, recorded by any of its stage replies and applied
             once when the turn ends. Fresh at each
             :meth:`WizardReasoning.begin_turn`; never persisted.
+        fsm_position: Where this turn last stepped the FSM to, so that a
+            further step continues from there. ``None`` until the turn's
+            first step, and whenever the wizard moves by any means but a
+            step. It is here, and not on the FSM, because every conversation
+            of a bot shares the FSM. Never persisted.
     """
 
     current_stage: str
@@ -577,6 +582,7 @@ class WizardState:
     call_settings: dict[str, Any] = field(default_factory=dict)
     tool_runner: ToolCallRunner | None = None
     lifecycle_signals: LifecycleSignals = field(default_factory=LifecycleSignals)
+    fsm_position: FSMPosition | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Seed history with current_stage when constructed with empty history.
