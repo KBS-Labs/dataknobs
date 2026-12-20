@@ -1944,10 +1944,18 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
             self.restore_from_checkpoint(manager, saved)
             if self._artifact:
-                data = saved["wizard_fsm_state"].get("data", {})
+                fsm_state = saved["wizard_fsm_state"]
+                data = fsm_state.get("data", {})
+                # Without a description: the message after an artifact is
+                # finalized starts an uncompleted wizard again, so one still
+                # finalized was finalized since
+                finalized = described.get(
+                    "finalized",
+                    bool(fsm_state.get("completed")) and self._artifact.is_finalized,
+                )
                 self._reopen_artifact(
                     copy_structure({name: data.get(name) for name in self._artifact.field_defs}),
-                    finalized=described.get("finalized", self._artifact.is_finalized),
+                    finalized=finalized,
                 )
             self._store_banks(manager.metadata["wizard"])
 

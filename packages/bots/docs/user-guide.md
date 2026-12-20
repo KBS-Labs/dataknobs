@@ -636,6 +636,7 @@ Undo coordinates rollback across all DynaBot subsystems:
 #### Limitations
 
 - **Memory banks** do not get back a record that was changed or removed since the checkpoint
+- **A turn that failed before its reply** has no saved wizard state, so undoing to it restores the wizard, its banks and its artifact as the last turn before it that was saved left them
 - **VectorMemory** does not support undo (`pop_messages` raises `NotImplementedError`)
 - **SummaryMemory** can only undo messages still in its recent window; summarized messages cannot be individually undone
 - Undo does not reverse external side effects (tool calls that wrote to a database, sent emails, etc.)

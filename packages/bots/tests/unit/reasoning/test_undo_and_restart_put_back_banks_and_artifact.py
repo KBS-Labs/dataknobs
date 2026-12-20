@@ -314,6 +314,34 @@ async def test_an_undo_puts_back_whether_the_artifact_is_finalized(
         assert _finalized(harness) is (finalizing_turn == 0)
 
 
+async def test_an_undo_to_a_turn_saved_without_it_does_not_leave_the_artifact_finalized(
+    tmp_path: Path,
+) -> None:
+    """As a conversation saved by an earlier version has.
+
+    Left finalized, the next message would start the wizard again.
+    """
+    async with await _bot(
+        _artifact(tmp_path, title="Stew", notes=[{"name": "Seeded"}]),
+        _with_tool("finalize_artifact"),
+        [],
+        responses=[
+            text_response("ok"),
+            tool_call_response("finalize_artifact", {}),
+            text_response("ok"),
+        ],
+        tools=[FinalizeArtifactTool()],
+    ) as harness:
+        await harness.bot.chat("One", CONTEXT)
+        node = harness.bot._conversation_managers["a"].state.get_current_nodes()[-1]
+        del node.metadata["wizard_banks"]
+        await harness.bot.chat("Two", CONTEXT)
+        assert _finalized(harness)
+
+        await harness.bot.undo_last_turn(CONTEXT)
+        assert not _finalized(harness)
+
+
 # -- Starting again: the seed -----------------------------------------------
 
 
