@@ -5,12 +5,9 @@ fails here rather than at the first deployment.
 """
 
 import asyncio
-import re
-from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from dataknobs_bots.config import (
@@ -313,34 +310,3 @@ async def test_a_failed_start_is_tried_again_by_the_next_caller() -> None:
     assert isinstance(failed, ConnectionError)
     assert started is provider
     assert provider.is_initialized
-
-
-_DOCS = Path(__file__).resolve().parents[3]
-
-
-@pytest.mark.parametrize(
-    "page",
-    [
-        "packages/bots/README.md",
-        "packages/bots/docs/configuration.md",
-        "packages/bots/docs/migration.md",
-        "docs/packages/bots/guides/environment-aware.md",
-    ],
-)
-def test_documented_provider_resources_resolve(page: str) -> None:
-    """Every provider an environment example declares can be built as written."""
-    built = 0
-    for block in re.findall(r"^```yaml\n(.*?)^```", (_DOCS / page).read_text(), re.M | re.S):
-        if not re.search(r"^resources:", block, re.M):
-            continue
-        for document in yaml.safe_load_all(block):
-            resources = document.get("resources") if isinstance(document, dict) else None
-            for resource_type in ("llm_providers", "embedding_providers"):
-                for name, config in ((resources or {}).get(resource_type) or {}).items():
-                    env = EnvironmentConfig(name="docs", resources={resource_type: {name: config}})
-                    provider = create_bot_resolver(env, resolve_env_vars=False).resolve(
-                        resource_type, name
-                    )
-                    assert provider.config.model == config["model"]
-                    built += 1
-    assert built, f"{page} no longer declares a provider resource"

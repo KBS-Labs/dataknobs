@@ -824,6 +824,7 @@ llm:
 llm_providers:
   default:
     provider: openai              # Infrastructure
+    model: gpt-4o                 # Infrastructure
     api_key: ${KEY}               # Infrastructure
     capabilities: [chat, function_calling, streaming]  # What it provides
 ```
