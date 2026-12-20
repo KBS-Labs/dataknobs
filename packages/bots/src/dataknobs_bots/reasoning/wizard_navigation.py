@@ -65,9 +65,12 @@ class WizardNavigator:
             conversation's banks (they are scoped per conversation on the
             strategy and rebound wholesale on restore).
         get_artifact: Getter returning the active conversation's ArtifactBank
-            (cleared on restart, may return None).
+            for auto-save before restart (may return None).
         get_catalog: Getter returning the active conversation's artifact
             catalog for auto-save before restart (may return None).
+        renew_artifact: Callback that makes the active conversation's artifact,
+            if it has one, what a new conversation's is. Called on restart,
+            once the banks are cleared.
         execute_fsm_step: Callback to execute an FSM step with runtime
             context injection.  Signature:
             ``(state, *, user_message, trigger, llm) -> (from_stage, step_result)``
@@ -95,6 +98,7 @@ class WizardNavigator:
         get_banks: Callable[[], dict[str, Any]],
         get_artifact: Callable[[], Any | None],
         get_catalog: Callable[[], Any | None],
+        renew_artifact: Callable[[], None],
         execute_fsm_step: Callable[..., Awaitable[tuple[str, Any]]],
         run_post_transition_lifecycle: Callable[..., Awaitable[list[str]]],
         generate_stage_response: Callable[..., Awaitable[Any]],
@@ -111,6 +115,7 @@ class WizardNavigator:
         self._get_banks = get_banks
         self._get_artifact = get_artifact
         self._get_catalog = get_catalog
+        self._renew_artifact = renew_artifact
         self._execute_fsm_step = execute_fsm_step
         self._run_post_transition_lifecycle = run_post_transition_lifecycle
         self._generate_stage_response = generate_stage_response
@@ -574,11 +579,7 @@ class WizardNavigator:
         # Clear all memory banks on restart (clean slate)
         for bank in self._get_banks().values():
             bank.clear()
-        artifact = self._get_artifact()
-        if artifact:
-            artifact.clear_fields()
-            if artifact.is_finalized:
-                artifact.unfinalize()
+        self._renew_artifact()
 
     async def detect_amendment(
         self,

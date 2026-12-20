@@ -27,7 +27,7 @@ import logging
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -569,6 +569,17 @@ class _BankCore:
             return True
         return checkpoint_id.startswith(node_id + ".")
 
+    @staticmethod
+    def is_after_checkpoint(
+        record: BankRecord, checkpoint_id: str | None, kept: Collection[str] | None
+    ) -> bool:
+        """Whether an undo to the checkpoint removes ``record``."""
+        if record.source_node_id is None:
+            return False
+        if kept is not None:
+            return record.record_id not in kept
+        return not _BankCore.is_ancestor_or_equal(record.source_node_id, checkpoint_id)
+
     # -- Serialization helpers (pure) --
 
     def to_config_dict(self) -> dict[str, Any]:
@@ -852,13 +863,18 @@ class MemoryBank:
                 self._db.delete(db_record.storage_id)
         logger.debug("Cleared bank '%s'", self._core.name)
 
-    def undo_to_checkpoint(self, checkpoint_node_id: str | None) -> int:
+    def undo_to_checkpoint(
+        self, checkpoint_node_id: str | None, *, kept: Collection[str] | None = None
+    ) -> int:
         """Remove records added after the checkpoint node.
 
-        Identifies records whose ``source_node_id`` is NOT an ancestor of
-        (or equal to) the checkpoint node, and removes them. Only the bank
-        owner's records: node IDs are positions in one conversation's tree,
-        so they say nothing about another's.
+        Removes the records not in ``kept``. Without it, removes those whose
+        ``source_node_id`` is NOT an ancestor of (or equal to) the checkpoint
+        node, which is right only while the conversation has not branched: a
+        record added on a branch the checkpoint is beside, not below, is
+        removed although it came first. Only the bank owner's records: node
+        IDs are positions in one conversation's tree, so they say nothing
+        about another's.
 
         v1 scope: append-only undo. Records that were MODIFIED after
         the checkpoint are NOT reverted to their pre-modification state.
@@ -876,6 +892,8 @@ class MemoryBank:
                 empty "before any message" anchor (undoing back through the
                 first turn), which removes every anchored record (including
                 root-node records) — reverting the bank to empty.
+            kept: IDs of the records the bank had at the checkpoint, when the
+                caller knows them.
 
         Returns:
             Number of records removed.
@@ -885,9 +903,7 @@ class MemoryBank:
             if not self._core.owns(db_record):
                 continue
             record = _BankCore.to_bank_record(db_record)
-            if record.source_node_id is None:
-                continue
-            if not _BankCore.is_ancestor_or_equal(record.source_node_id, checkpoint_node_id):
+            if _BankCore.is_after_checkpoint(record, checkpoint_node_id, kept):
                 self._db.delete(record.record_id)
                 removed += 1
         if removed:
@@ -1454,7 +1470,9 @@ class AsyncMemoryBank:
             if db_record.storage_id is not None and self._core.owns(db_record):
                 await self._db.delete(db_record.storage_id)
 
-    async def undo_to_checkpoint(self, checkpoint_node_id: str | None) -> int:
+    async def undo_to_checkpoint(
+        self, checkpoint_node_id: str | None, *, kept: Collection[str] | None = None
+    ) -> int:
         """Remove records added after the checkpoint node.
 
         Async version of ``MemoryBank.undo_to_checkpoint()``.
@@ -1465,9 +1483,7 @@ class AsyncMemoryBank:
             if not self._core.owns(db_record):
                 continue
             record = _BankCore.to_bank_record(db_record)
-            if record.source_node_id is None:
-                continue
-            if not _BankCore.is_ancestor_or_equal(record.source_node_id, checkpoint_node_id):
+            if _BankCore.is_after_checkpoint(record, checkpoint_node_id, kept):
                 await self._db.delete(record.record_id)
                 removed += 1
         if removed:

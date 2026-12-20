@@ -270,11 +270,13 @@ async def test_a_seeded_record_a_conversation_removed_stays_removed(tmp_path: Pa
     settings = _settings("artifact", _notes(tmp_path), seed={"source": str(seed)})
     async with await _bot(settings, "Alice", storage=tmp_path / "c.db") as harness:
         await harness.bot.chat("Alice", _context("a"))
-        await harness.bot.chat("restart", _context("a"))
+        notes = harness.bot.reasoning_strategy._conv_state["a"].banks["notes"]
+        for record in notes.find(name="Seeded"):
+            notes.remove(record.record_id)
     async with await _bot(settings, "Ann", storage=tmp_path / "c.db") as harness:
         await harness.bot.chat("Ann", _context("a"))
 
-        assert _seen(harness, "a") == ["Ann"]
+        assert _seen(harness, "a") == ["Alice", "Ann"]
 
 
 @pytest.mark.parametrize("leaves_by", ["restart", "undo", "clear"])
@@ -451,6 +453,25 @@ async def test_a_state_restarted_removes_only_its_own_records(tmp_path: Path) ->
     await reasoning.advance({}, bob, navigation="restart")
 
     assert _stored(tmp_path) == ["Alice"]
+    await reasoning.close()
+
+
+@KINDS
+async def test_a_discarded_state_leaves_no_records(tmp_path: Path, kind: str) -> None:
+    seed = tmp_path / "seed.json"
+    seed.write_text(json.dumps({"notes": [{"name": "Seeded"}]}))
+    reasoning = _reasoning(_settings(kind, _notes(tmp_path), seed={"source": str(seed)}))
+    _empty(tmp_path)  # what the new wizard itself seeded
+    alice, bob = WizardState(current_stage="ask"), WizardState(current_stage="ask")
+    await _add(reasoning, alice, "Alice")
+    bobs = await _add(reasoning, bob, "Bob")
+
+    with assert_no_blocking():
+        await reasoning.discard_state(alice)
+
+    assert _stored(tmp_path) == sorted(bobs)
+    await reasoning.discard_state(WizardState(current_stage="ask"))  # never stepped
+    assert _stored(tmp_path) == sorted(bobs)
     await reasoning.close()
 
 

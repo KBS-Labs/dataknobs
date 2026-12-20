@@ -176,8 +176,8 @@ transform. Afterwards read the state.
   `state.bank_owner`. The state reads only its own records, unless the bank has
   `scope: shared`. Store the ID with the state (`serialize_state` does): without
   it the records are not found again. A copy of a state has the same ID, so the
-  two share their records. Discarding a state leaves its records behind; step it
-  with `navigation="restart"` first to remove them.
+  two share their records. Discarding a state leaves its records behind; call
+  `await reasoning.discard_state(state)` first to remove them.
 - An artifact catalog without a persistent backend is empty at the start of each
   call, since a catalog is not part of the state.
 

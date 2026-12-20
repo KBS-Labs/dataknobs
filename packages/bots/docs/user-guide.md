@@ -581,7 +581,8 @@ conversation) resets the conversation to genuinely empty: the conversation tree,
 memory, memory banks, and any per-turn reasoning-strategy state (e.g. a wizard's
 current stage and collected data) are all cleared in lock-step, and the next
 `chat()` starts a fresh single-turn conversation reusing the same
-`conversation_id`.
+`conversation_id`. An artifact with a
+[seed](configuration.md#artifact-seeding) is seeded again.
 
 Unlike a later-turn undo — which preserves the undone turn as a sibling branch
 you can return to — the first turn's branch is **discarded**, because nothing
@@ -629,10 +630,13 @@ Undo coordinates rollback across all DynaBot subsystems:
 | Conversation tree | Navigates to checkpoint node; next message branches |
 | Memory (Buffer/Summary) | Pops messages added since checkpoint |
 | Wizard FSM state | Restores from per-node metadata |
-| Memory banks | Removes the conversation's records whose `source_node_id` is not an ancestor of the checkpoint |
+| Memory banks | Removes the records the conversation added since the checkpoint |
+| Artifact | Restores its fields, and whether it was finalized, as they were at the checkpoint; its sections are memory banks |
 
 #### Limitations
 
+- **Memory banks** do not get back a record that was changed or removed since the checkpoint
+- **A turn that failed before its reply** has no saved wizard state, so undoing to it restores the wizard, its banks and its artifact as the last turn before it that was saved left them
 - **VectorMemory** does not support undo (`pop_messages` raises `NotImplementedError`)
 - **SummaryMemory** can only undo messages still in its recent window; summarized messages cannot be individually undone
 - Undo does not reverse external side effects (tool calls that wrote to a database, sent emails, etc.)
