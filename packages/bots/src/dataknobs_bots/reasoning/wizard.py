@@ -18,14 +18,24 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import functools
 import inspect
 import logging
 import time
-from collections.abc import AsyncIterator, Mapping
+import weakref
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, ParamSpec, TypeVar
 
 from dataknobs_common.copying import copy_structure
 from dataknobs_common.lifecycle import aclose_if_owned
@@ -158,9 +168,9 @@ class _DefaultConvKey:
 
 
 #: Reserved key for the construction-time / no-active-turn bank slot.
-#: A wizard builds its banks at construction (so non-turn readers — the
-#: ``advance()`` API, the ``_build_transform_context`` fallback, direct
-#: introspection — see banks before any conversation runs) into this slot.
+#: A wizard builds its banks at construction (so non-turn readers -- the
+#: ``_build_transform_context`` fallback, direct introspection -- see banks
+#: before any conversation runs) into this slot.
 #: The first real conversation *adopts* this pristine slot (re-keying it to
 #: that conversation's id) so the common single-conversation case builds its
 #: banks exactly once, byte-identical to the pre-per-conversation behavior.
@@ -169,17 +179,6 @@ _DEFAULT_CONV_KEY: _DefaultConvKey = _DefaultConvKey()
 #: A per-conversation bank-slot key: a real ``conversation_id`` string, or the
 #: :data:`_DEFAULT_CONV_KEY` sentinel for the construction-time slot.
 _ConvKey = str | _DefaultConvKey
-
-#: Task-local key of the conversation the current turn is serving. ``asyncio``
-#: copies the context into each ``Task``, so two concurrently running turns
-#: (each in its own task) see their own value across ``await`` boundaries —
-#: the precise, minimal isolation for "which conversation is *this task*
-#: serving." Set at every turn / checkpoint entry (``_get_wizard_state`` /
-#: ``advance`` / ``restore_from_checkpoint`` / ``undo_to_checkpoint``);
-#: defaults to :data:`_DEFAULT_CONV_KEY` outside a turn.
-_active_conversation: contextvars.ContextVar[_ConvKey] = contextvars.ContextVar(
-    "wizard_active_conversation", default=_DEFAULT_CONV_KEY
-)
 
 
 def _conversation_key(manager: Any) -> _ConvKey:
@@ -203,6 +202,13 @@ class _ConvBankState:
     concurrent conversations served by one strategy do not clobber or tear
     down each other's live banks. ``initialized`` records whether this
     conversation's banks have been built from the templates yet.
+
+    An :meth:`WizardReasoning.advance` call has one of its own, opened from
+    the banks its ``WizardState`` carries and closed when the call ends.
+
+    ``synced_fields`` is the artifact's field values when they last agreed
+    with the wizard's data, which is how a sync tells a field the artifact
+    changed from one the user did.
     """
 
     banks: dict[str, Any] = field(default_factory=dict)
@@ -210,6 +216,93 @@ class _ConvBankState:
     catalog: Any = None
     last_wizard_state: WizardState | None = None
     initialized: bool = False
+    synced_fields: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Serving:
+    """Whose banks one wizard is using, in one task.
+
+    ``banks_of`` is a conversation's key, or the slot of an ``advance()``
+    call. ``running`` is true while one of the wizard's entry points runs, so
+    an entry point called inside it knows to put this back.
+    """
+
+    banks_of: _ConvKey | _ConvBankState = _DEFAULT_CONV_KEY
+    running: bool = False
+
+
+#: What each wizard is serving in this task. ``asyncio`` copies the context
+#: into each ``Task``, so concurrent turns in tasks of their own do not see
+#: each other's. One entry per wizard, because a turn of one wizard may call
+#: another (from a hook, a transform or a tool) in the same task. Keyed
+#: weakly: a context can outlive the wizards it has served. The mapping is
+#: replaced and never changed, since contexts share it.
+_serving_by_wizard: contextvars.ContextVar[
+    Mapping[weakref.ref[WizardReasoning], _Serving] | None
+] = contextvars.ContextVar("wizard_serving", default=None)
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _entered(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[WizardReasoning, _ConvKey]:
+    """The wizard an entry point was called on, and the conversation it serves.
+
+    Its first argument after ``self``, by position or by name, is the turn's
+    ``manager`` or the ``handle`` that holds it.
+    """
+    turn = args[1] if len(args) > 1 else kwargs.get("handle", kwargs.get("manager"))
+    return args[0], _conversation_key(turn.manager if isinstance(turn, TurnHandle) else turn)
+
+
+def _serves_conversation(
+    method: Callable[_P, Awaitable[_T]],
+) -> Callable[_P, Coroutine[Any, Any, _T]]:
+    """Run an entry point on the banks of its manager's (or handle's) conversation.
+
+    A subclass that overrides one is served from where it calls ``super()``;
+    to use the banks before that, decorate the override too.
+    """
+
+    @functools.wraps(method)
+    async def serve(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        wizard, key = _entered(args, kwargs)
+        with wizard._serving(key):
+            return await method(*args, **kwargs)
+
+    return serve
+
+
+def _streams_conversation(
+    method: Callable[_P, AsyncIterator[_T]],
+) -> Callable[_P, AsyncIterator[_T]]:
+    """:func:`_serves_conversation` for a streaming entry point.
+
+    The consumer's code runs between chunks, in the same task, and may hold
+    another conversation there, so each chunk is produced under its own
+    :meth:`WizardReasoning._serving` rather than all of them under one.
+    """
+
+    @functools.wraps(method)
+    async def serve(*args: _P.args, **kwargs: _P.kwargs) -> AsyncIterator[_T]:
+        wizard, key = _entered(args, kwargs)
+        stream = method(*args, **kwargs)
+        try:
+            while True:
+                with wizard._serving(key):
+                    try:
+                        chunk = await anext(stream)
+                    except StopAsyncIteration:
+                        return
+                yield chunk
+        finally:
+            # Closing it runs the turn's own clean-up, on the turn's banks.
+            if isinstance(stream, AsyncGenerator):
+                with wizard._serving(key):
+                    await stream.aclose()
+
+    return serve
 
 
 class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], ReasoningStrategy):
@@ -785,17 +878,55 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     # Per-conversation bank-state resolution
     # -----------------------------------------------------------------
 
-    def _current_slot(self) -> _ConvBankState:
-        """Return the active conversation's bank-state slot, creating it.
+    @property
+    def _served(self) -> _Serving:
+        """Whose banks this wizard is using in the current task."""
+        return (_serving_by_wizard.get() or {}).get(weakref.ref(self), _Serving())
 
-        Resolves the task-local :data:`_active_conversation` key (set at
-        every turn entry; :data:`_DEFAULT_CONV_KEY` outside a turn). A fresh
-        key gets an empty, uninitialized slot — the getter/setter properties
-        below read and write through this slot so all existing
-        ``self._banks`` / ``self._artifact`` / ``self._catalog`` access sites
-        resolve to the active conversation without change.
+    @_served.setter
+    def _served(self, value: _Serving) -> None:
+        others = {
+            wizard: serving
+            for wizard, serving in (_serving_by_wizard.get() or {}).items()
+            if wizard() is not None
+        }
+        _serving_by_wizard.set({**others, weakref.ref(self): value})
+
+    @contextlib.contextmanager
+    def _serving(self, banks_of: _ConvKey | _ConvBankState) -> Iterator[None]:
+        """Use the given banks for the length of one entry point.
+
+        Every entry point that reaches banks runs inside this. A turn can
+        reach another one before it finishes -- a hook that advances a
+        wizard, a tool that chats with a bot -- and in the same task, so the
+        inner one gives the outer its banks back as it leaves.
+
+        An outermost conversational entry point leaves its conversation in
+        place, so :attr:`banks` read after a turn is that conversation's.
         """
-        return self._conv_state.setdefault(_active_conversation.get(), _ConvBankState())
+        outer = self._served
+        self._served = _Serving(banks_of, running=True)
+        try:
+            yield
+        finally:
+            if outer.running or isinstance(banks_of, _ConvBankState):
+                self._served = outer
+            else:
+                self._served = _Serving(banks_of)
+
+    def _current_slot(self) -> _ConvBankState:
+        """Return the bank-state slot in use, creating it.
+
+        A conversation's is found by its key (:data:`_DEFAULT_CONV_KEY`
+        outside a turn), and a fresh key gets an empty, uninitialized slot.
+        The getter/setter properties below read and write through this, so
+        every ``self._banks`` / ``self._artifact`` / ``self._catalog`` access
+        site resolves to whatever :meth:`_serving` put in use.
+        """
+        banks_of = self._served.banks_of
+        if isinstance(banks_of, _ConvBankState):
+            return banks_of
+        return self._conv_state.setdefault(banks_of, _ConvBankState())
 
     @property
     def _banks(self) -> dict[str, Any]:
@@ -836,7 +967,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     def _ensure_slot_built(self) -> None:
         """Ensure the active conversation's banks/artifact are built.
 
-        Called at turn entry after the active-conversation key is set.
+        Called at turn entry, once the conversation is the one served.
         Runs synchronously (no ``await``), so it is atomic with respect to
         other tasks — the adopt/build decision below cannot interleave with a
         concurrent turn.
@@ -848,7 +979,9 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         subsequent fresh conversation builds its own banks from the templates
         so it never inherits another conversation's live banks.
         """
-        key = _active_conversation.get()
+        key = self._served.banks_of
+        if isinstance(key, _ConvBankState):
+            return
         existing = self._conv_state.get(key)
         if existing is not None and existing.initialized:
             return
@@ -869,6 +1002,78 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         else:
             self._init_banks()
         self._current_slot().initialized = True
+
+    def _load_banks(self, banks_data: dict[str, Any], artifact_data: dict[str, Any] | None) -> None:
+        """Open the slot in use from what was stored of it.
+
+        A wizard is either artifact-based or plain-banks -- never both
+        (:meth:`_setup_artifact_static` rejects the combination) -- so one of
+        the two is restored: the artifact, whose sections ARE the banks, or
+        the standalone banks.
+
+        What an artifact is called and which fields and sections it has come
+        from the config, as they do for a new one: the stored values may have
+        been written under an earlier version of it.
+        """
+        if artifact_data and self._artifact_config is not None:
+            from ..memory.artifact_bank import ArtifactBank
+
+            stored_configs = artifact_data.get("section_configs", {})
+            self._artifact = ArtifactBank.from_dict(
+                {
+                    **artifact_data,
+                    "name": self._artifact_config.get("name", "artifact"),
+                    "field_defs": self._artifact_config.get("fields", {}),
+                    "section_configs": {**self._bank_configs, **stored_configs},
+                },
+                db_factory=self._create_bank_db,
+            )
+            self._banks = dict(self._artifact.sections)
+            self._note_synced_fields()
+        else:
+            # Start from an empty dict: _restore_banks rebuilds each stored
+            # bank and self-heals any configured bank the snapshot omits, so
+            # none is left referencing a connection the caller has closed.
+            self._banks = {}
+            self._restore_banks(banks_data)
+
+    @contextlib.contextmanager
+    def _state_banks(self, state: WizardState) -> Iterator[None]:
+        """Open the banks *state* carries, and give it them back as it leaves.
+
+        A call that fails, or is cancelled, still writes them back: ``state``
+        is stepped in place, so its banks have to match where it got to.
+        Every database opened here is closed here.
+        """
+        slot = _ConvBankState(initialized=True)
+        with self._serving(slot):
+            try:
+                if self._artifact_config is None:
+                    self._load_banks(state.banks, None)
+                elif state.artifact is None:
+                    self._build_artifact_instance()
+                else:
+                    # The caller may have had the state back from a client,
+                    # so where a section is stored comes from the config.
+                    self._load_banks({}, {**state.artifact, "section_configs": self._bank_configs})
+                    self._build_catalog()
+                try:
+                    yield
+                finally:
+                    try:
+                        self._sync_artifact(state)
+                    finally:
+                        # Copies, because a stored form shares its nested
+                        # values with the state's data, and an artifact's
+                        # definitions with the wizard's own config.
+                        if self._artifact is not None:
+                            state.artifact = copy_structure(self._artifact.to_dict())
+                        else:
+                            state.banks = copy_structure(
+                                {name: bank.to_dict() for name, bank in self._banks.items()}
+                            )
+            finally:
+                self._close_conversation_slot(_DEFAULT_CONV_KEY, slot)
 
     def _build_transform_context(self, func_context: Any) -> Any:
         """Fallback transform context factory.
@@ -1153,21 +1358,25 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         artifact_config = self._artifact_config
         self._artifact = ArtifactBank.from_config(artifact_config, db_factory=self._create_bank_db)
         self._banks = dict(self._artifact.sections)
-
-        # Optionally create a catalog for storing/loading artifacts.
-        if self._catalog_config:
-            from ..memory.catalog import ArtifactBankCatalog
-
-            self._catalog = ArtifactBankCatalog.from_config(
-                {
-                    **self._catalog_config,
-                    "artifact_config": artifact_config,
-                }
-            )
+        self._build_catalog()
 
         # Optionally seed the artifact from a file.
         if self._seed_config:
             self._seed_artifact(self._seed_config)
+        self._note_synced_fields()
+
+    def _build_catalog(self) -> None:
+        """Open the catalog that stores and loads artifacts, if one is configured."""
+        if not self._catalog_config:
+            return
+        from ..memory.catalog import ArtifactBankCatalog
+
+        self._catalog = ArtifactBankCatalog.from_config(
+            {
+                **self._catalog_config,
+                "artifact_config": self._artifact_config,
+            }
+        )
 
     def _seed_artifact(self, seed_config: dict[str, Any]) -> None:
         """Populate the artifact from a seed file.
@@ -1321,18 +1530,42 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         """Sync artifact field values back into wizard state data.
 
         Called before the forward sync (``_sync_artifact_fields``) so that
-        tool-driven changes to the artifact (e.g. ``LoadFromCatalogTool``
-        replacing all fields) are reflected in ``state.data``.
+        changes made to the artifact itself (e.g. ``LoadFromCatalogTool``
+        replacing all fields) are reflected in ``state.data``. Clearing a field
+        is one of them.
+
+        Only those changes are. A field the artifact has not changed since
+        the two last agreed is left to the forward sync, or the artifact
+        would put back the value a user has just corrected. Its value still
+        fills a key the data does not have, which is how a seeded field
+        arrives; and a finalized artifact, which takes no more changes, is
+        the authority for every field.
 
         Args:
             state: Current wizard state.
         """
         if not self._artifact:
             return
+        synced = self._current_slot().synced_fields
         for field_name in self._artifact.field_defs:
             artifact_value = self._artifact.field(field_name)
-            if artifact_value is not None:
+            if artifact_value != synced.get(field_name) or (
+                artifact_value is not None
+                and (self._artifact.is_finalized or state.data.get(field_name) is None)
+            ):
                 state.data[field_name] = artifact_value
+
+    def _note_synced_fields(self) -> None:
+        """Record the artifact's field values as ones the wizard's data has."""
+        self._current_slot().synced_fields = copy_structure(self._artifact.fields)
+
+    def _sync_artifact(self, state: WizardState) -> None:
+        """Make the artifact's fields and the wizard's data agree, before a save."""
+        if not self._artifact:
+            return
+        self._reverse_sync_artifact_to_state(state)
+        self._sync_artifact_fields(state)
+        self._note_synced_fields()
 
     # -----------------------------------------------------------------
     # Collection mode helpers
@@ -1453,7 +1686,12 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
     @property
     def banks(self) -> Mapping[str, Any]:
-        """Read-only view of this wizard's memory banks, keyed by name.
+        """Read-only view of the memory banks in use, keyed by name.
+
+        During a turn, and after it in the same task, they are that
+        conversation's. During :meth:`advance` they are the ones its state
+        carries; afterwards read ``state.banks`` (or ``state.artifact``),
+        since the call has closed them.
 
         Returns a ``MappingProxyType`` over the internal bank dict so
         callers can iterate, look up, and inspect banks without being
@@ -1560,14 +1798,14 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     ) -> None:
         """Revert *this conversation's* wizard memory banks to the checkpoint.
 
-        Sets the active-conversation key from ``manager`` before resolving
-        banks, so it reverts the undoing conversation's slot regardless of the
-        task-local key on entry. This is load-bearing: the bot's undo/rewind
+        Serves the conversation of ``manager`` while it resolves the
+        banks, so it reverts the undoing conversation's slot regardless of what
+        the task was serving on entry. This is load-bearing: the bot's undo/rewind
         flow reaches this method on paths where :meth:`restore_from_checkpoint`
         did NOT run (the empty-anchor ``checkpoint_node_id is None`` case —
         undoing back through the first turn — and the missing/invalid-node
-        early returns), and each request runs in its own task whose key
-        defaults to :data:`_DEFAULT_CONV_KEY`. Keying off ``manager`` here
+        early returns), and each request runs in its own task, which serves
+        :data:`_DEFAULT_CONV_KEY` until told otherwise. Keying off ``manager`` here
         makes bank reverting self-sufficient rather than dependent on a sibling
         hook having set the key first.
 
@@ -1577,10 +1815,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         today, but the existing bot-side guard is retained to match the prior
         behaviour exactly).
         """
-        _active_conversation.set(_conversation_key(manager))
-        for bank in self._banks.values():
-            if hasattr(bank, "undo_to_checkpoint"):
-                bank.undo_to_checkpoint(checkpoint_node_id)
+        with self._serving(_conversation_key(manager)):
+            for bank in self._banks.values():
+                if hasattr(bank, "undo_to_checkpoint"):
+                    bank.undo_to_checkpoint(checkpoint_node_id)
 
     def _close_conversation_slot(self, conversation_id: _ConvKey, state: _ConvBankState) -> None:
         """Close one conversation's memory banks and artifact catalog.
@@ -1727,9 +1965,10 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         transition snapshot. *state* is not changed; restore it with
         ``WizardState.from_dict``.
 
-        Memory banks and the artifact are not part of it. A conversational
-        save persists them beside ``fsm_state``, and :meth:`advance` keeps
-        them in the strategy's default slot rather than in the state.
+        A state :meth:`advance` has stepped also stores its memory banks, or
+        its artifact, under ``banks`` / ``artifact``, where a conversational
+        save puts them beside ``fsm_state``. A bank on a persistent backend
+        stores its settings there and keeps its records in the backend.
 
         Args:
             state: The state to serialize.
@@ -2123,6 +2362,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             _forwarded_components=kwargs,
         )
 
+    @_serves_conversation
     async def greet(
         self,
         manager: Any,
@@ -2266,6 +2506,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     #
     # generate() is retained as a backward-compatible wrapper.
 
+    @_serves_conversation
     async def begin_turn(
         self,
         manager: Any,
@@ -2396,6 +2637,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         return handle
 
+    @_serves_conversation
     async def process_input(
         self,
         handle: TurnHandle,
@@ -2917,6 +3159,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             auto_advance_messages=auto_advance_messages,
         )
 
+    @_serves_conversation
     async def finalize_turn(
         self,
         handle: TurnHandle,
@@ -3007,6 +3250,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         return response
 
+    @_streams_conversation
     async def stream_finalize_turn(
         self,
         handle: TurnHandle,
@@ -3204,7 +3448,13 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         The caller manages state persistence — pass in the current state,
         receive the updated state in the result, and persist it however
-        you choose.
+        you choose (:meth:`serialize_state`).
+
+        Memory banks and the artifact belong to the state: the call opens the
+        ones it carries, or fresh ones for a state that has none yet, and
+        writes them back to ``state.banks`` / ``state.artifact`` before it
+        returns. One strategy can therefore step many users' states, at the
+        same time or one after another.
 
         Args:
             user_input: Either a ``dict`` of pre-extracted structured data
@@ -3274,13 +3524,18 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 "and no navigation command is provided"
             )
 
-        # The non-conversational API has no ConversationManager (and thus no
-        # conversation id), so its banks live in the construction-time default
-        # slot. Set the active key and ensure that slot is built (rebuilding
-        # it if a conversational turn adopted it away) before any bank access.
-        _active_conversation.set(_DEFAULT_CONV_KEY)
-        self._ensure_slot_built()
+        with self._state_banks(state):
+            return await self._advance(user_input, state, navigation=navigation, llm=llm)
 
+    async def _advance(
+        self,
+        user_input: dict[str, Any] | str,
+        state: WizardState,
+        *,
+        navigation: str | None,
+        llm: Any | None,
+    ) -> WizardAdvanceResult:
+        """:meth:`advance`, with the banks *state* carries in use."""
         self._clear_per_turn_keys(state)
 
         # The caller keeps one state across calls, and each call is a turn
@@ -3787,9 +4042,9 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     def _get_wizard_state(self, manager: Any) -> WizardState:
         """Get or create wizard state from conversation manager.
 
-        Sets the task-local active-conversation key to this manager's
-        conversation id so every downstream ``self._banks`` / ``self._artifact``
-        / ``self._catalog`` access resolves *this* conversation's slot — the
+        Makes this manager's conversation the one served, so every downstream
+        ``self._banks`` / ``self._artifact`` / ``self._catalog`` access
+        resolves *this* conversation's slot — the
         primary entry every per-turn path funnels through. Ensures the
         conversation's banks are built (adopting the construction slot for the
         first conversation, building fresh otherwise). Stores the returned
@@ -3797,9 +4052,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         cancel any dangling asyncio tasks stored in ephemeral keys.
 
         Runs synchronously (no ``await``), so it is atomic with respect to a
-        concurrently running turn for another conversation; the ContextVar
-        keeps each task's active conversation isolated across ``await``
-        boundaries once set here.
+        concurrently running turn for another conversation; what a task
+        serves is its own across ``await`` boundaries (:meth:`_serving`).
 
         Args:
             manager: ConversationManager instance
@@ -3807,8 +4061,34 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         Returns:
             WizardState instance
         """
-        _active_conversation.set(_conversation_key(manager))
+        self._served = _Serving(_conversation_key(manager), running=self._served.running)
         self._ensure_slot_built()
+        state = self._read_wizard_state(manager)
+        wizard_data = manager.metadata.get("wizard", {})
+        if wizard_data.get("fsm_state"):
+            # Release the prior turn's banks before rebuilding them. The
+            # strategy object outlives a single turn, so self._banks /
+            # self._artifact still hold the last turn's banks; a persistent
+            # (non-memory) backend opened a real connection for each, and
+            # rebuilding below without closing them first would orphan those
+            # connections on every restore.
+            self._close_banks()
+            self._load_banks(wizard_data.get("banks", {}), wizard_data.get("artifact"))
+        self._last_wizard_state = state
+        return state
+
+    def _read_wizard_state(self, manager: Any) -> WizardState:
+        """The conversation's state as last saved, or a new one.
+
+        Reads only: the banks and the turn in progress are left as they are,
+        so :meth:`get_state_snapshot` can be called during one.
+
+        Args:
+            manager: ConversationManager instance
+
+        Returns:
+            A ``WizardState`` of its own, sharing nothing with the metadata.
+        """
         wizard_data = manager.metadata.get("wizard", {})
         if wizard_data.get("fsm_state"):
             fsm_state = wizard_data["fsm_state"]
@@ -3821,7 +4101,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             subflow_stack = [
                 SubflowContext.from_dict(s) for s in fsm_state.get("subflow_stack", [])
             ]
-            state = WizardState(
+            return WizardState(
                 current_stage=fsm_state.get("current_stage", self._fsm.start_stage),
                 data=copy.deepcopy(fsm_state.get("data", {})),
                 history=list(fsm_state.get("history", [])),
@@ -3833,43 +4113,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 subflow_stack=subflow_stack,
                 skip_extraction=fsm_state.get("skip_extraction", False),
             )
-
-            # Release the prior turn's banks before rebuilding them. The
-            # strategy object outlives a single turn, so self._banks /
-            # self._artifact still hold the last turn's banks; a persistent
-            # (non-memory) backend opened a real connection for each, and
-            # rebuilding below without closing them first would orphan those
-            # connections on every restore.
-            self._close_banks()
-
-            # Rebuild banks from persisted data. A wizard is either
-            # artifact-based or plain-banks — never both (``_init_artifact``
-            # rejects the combination) — so restore exactly one: the artifact
-            # (whose sections ARE the banks) or the standalone banks. This
-            # also drops the redundant double-build the prior
-            # always-restore-then-maybe-artifact shape performed for an
-            # artifact wizard — it built the section banks in _restore_banks
-            # (opening a connection per non-memory section) only to discard
-            # them the moment the artifact rebuilt.
-            artifact_data = wizard_data.get("artifact")
-            if artifact_data and self._artifact is not None:
-                from ..memory.artifact_bank import ArtifactBank
-
-                self._artifact = ArtifactBank.from_dict(
-                    artifact_data, db_factory=self._create_bank_db
-                )
-                self._banks = dict(self._artifact.sections)
-            else:
-                # Drop the closed banks before repopulating: _restore_banks
-                # rebuilds each persisted bank and self-heals any configured
-                # bank the snapshot omits, so starting from an empty dict
-                # ensures a bank absent from a stale snapshot is rebuilt fresh
-                # rather than left referencing the connection just closed.
-                self._banks = {}
-                self._restore_banks(wizard_data.get("banks", {}))
-
-            self._last_wizard_state = state
-            return state
 
         # Initialize new wizard state with tasks from config
         start_stage = self._fsm.start_stage
@@ -3885,15 +4128,13 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         if output_paths:
             initial_data["_output_paths"] = dict(output_paths)
 
-        state = WizardState(
+        return WizardState(
             current_stage=start_stage,
             data=initial_data,
             history=[start_stage],
             stage_entry_time=time.time(),
             tasks=initial_tasks,
         )
-        self._last_wizard_state = state
-        return state
 
     @staticmethod
     def _state_for_snapshot(fsm_state: Mapping[str, Any]) -> WizardState:
@@ -4060,11 +4301,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # response builds its own, which keeps transient keys for the UI.
         wizard_meta = self._build_wizard_metadata(state)
 
-        # Reverse sync: artifact → state.data (picks up tool-driven changes
-        # like LoadFromCatalogTool replacing fields).
-        self._reverse_sync_artifact_to_state(state)
-        # Forward sync: state.data → artifact fields before serialization
-        self._sync_artifact_fields(state)
+        self._sync_artifact(state)
 
         # Partition and serialize in one walk: what the save does not keep
         # moves to `state.transient`, and `fsm_state` is the stored form
@@ -4172,7 +4409,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # Note: _artifact_registry and _review_executor are accessed via self
         # (not captured by value) — set once at construction, stable during FSM
         # execution. _banks is read via self as well, but resolves the active
-        # conversation's slot through the task-local ``_active_conversation``
+        # conversation's slot through the task-local ``_serving_by_wizard``
         # key set at turn entry — so reading it via ``self`` (never a captured
         # local) is what keeps concurrent turns' banks isolated.
         from ..artifacts.transforms import TransformContext
@@ -5016,7 +5253,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         Returns:
             WizardStateSnapshot with complete state information
         """
-        wizard_state = self._get_wizard_state(manager)
+        wizard_state = self._read_wizard_state(manager)
         stage_name = wizard_state.current_stage
 
         # Which FSM answers: the one that owns the stage.  Inside a push

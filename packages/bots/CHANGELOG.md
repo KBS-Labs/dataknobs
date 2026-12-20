@@ -66,8 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must be rebuilt.
 - **`WizardReasoning.serialize_state(state)` returns the `fsm_state` a
   conversation's save writes for a state**, for a caller of `advance()`, which
-  leaves persistence to its caller. Memory banks and the artifact, which a
-  conversation's save persists beside `fsm_state`, are not part of it. It is
+  leaves persistence to its caller. The state's memory banks, or its artifact,
+  which a conversation's save persists beside `fsm_state`, are in it under
+  `banks` / `artifact`. It is
   `state.to_dict(reasoning.ephemeral_keys)`;
   `WizardReasoning.ephemeral_keys` is the set the wizard never stores (the
   framework's, `settings.ephemeral_keys` and `settings.per_turn_keys`). The
@@ -82,6 +83,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declared columns.
 
 ### Fixed
+
+- **Users stepped through one wizard with `advance()` no longer share memory
+  banks.** A `WizardReasoning` kept one set of banks, and one artifact, for every
+  `WizardState` it was given, so one user's step read and wrote another's
+  records, and they were lost when the process ended. Each state now carries its
+  own: see `WizardState.banks` and `WizardState.artifact`, and "Memory banks and
+  artifacts" in `docs/wizard-advance-api.md`. A bank with a persistent `backend`
+  is still shared by everyone who uses it.
+
+- **A wizard called during another wizard's turn no longer takes its banks.** A
+  hook, transform or tool that advanced a wizard, or chatted with a bot, in the
+  same task left the turn around it without its memory banks and artifact, and
+  the conversation was saved without them.
+
+- **A corrected answer is kept when the wizard has an artifact.** The artifact's
+  field was written back over the collected data on every save, so a value a
+  user changed returned to the first one given. Only a field the artifact itself
+  changed is written back now, and one it cleared stays cleared.
+
+- **A stored artifact takes up fields and sections added to the wizard's config.**
+  A conversation saved before they were added went on without them, and a tool or
+  transform that used a new section lost what it added.
+
+- **`WizardReasoning.get_state_snapshot()` changes nothing.** Called during a
+  turn, from a hook for example, it reopened the conversation's memory banks
+  from the last save and dropped what the turn had added.
 
 - **Conversations that share a wizard bot no longer move each other.** When two
   conversations' turns overlapped, one could be saved at the stage the other
@@ -471,6 +498,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package that lives in.
 
 ### Changed
+
+- **Breaking: after `advance()`, read memory banks from the state.**
+  `state.banks["<name>"]["records"]` holds them, or `state.artifact` for a wizard
+  with an artifact; `reasoning.banks` shows them only during the call.
+  `serialize_state()` and `WizardState.to_dict()` write them, so a stored state
+  is larger. A state stored by an earlier version has none and starts with new
+  ones. `advance()` also fills an artifact's fields from the collected data, as a
+  conversation does.
 
 - **Breaking: `SubflowManager.get_active_fsm()` and `active_subflow_fsm` are
   removed**, since one manager serves every conversation and has no active FSM.

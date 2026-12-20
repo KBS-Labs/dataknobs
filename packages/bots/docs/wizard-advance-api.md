@@ -107,7 +107,7 @@ Build wizard metadata from state without advancing. Useful for initial page rend
 
 ### `WizardReasoning.serialize_state(state)`
 
-The stored form of a state: the `fsm_state` a conversational save writes for it, as a dict `json.dumps(..., allow_nan=False)` can write. Memory banks and the artifact are not part of it. See [State Persistence](#state-persistence).
+The stored form of a state: the `fsm_state` a conversational save writes for it, as a dict `json.dumps(..., allow_nan=False)` can write. The state's memory banks, or its artifact, are in it under `banks` / `artifact`. See [State Persistence](#state-persistence).
 
 ### `WizardReasoning.ephemeral_keys`
 
@@ -148,11 +148,34 @@ holding a live object is left out whole, and the rest is written converted (an
 `Enum` as its value, a `datetime` as its ISO text, a set as a sorted list, a NaN
 as `None`). The same applies to the subflow stack's saved parent data and to each
 transition's data snapshot. It does not change `state`, and shares no container
-with it. Memory banks and the artifact, which a conversational save persists
-beside `fsm_state`, are not included.
+with it. The state's memory banks, or its artifact, are included under `banks` /
+`artifact`, which a conversational save stores beside `fsm_state` instead.
 
 `state.to_dict()` applies the same rule, but knows only the framework's ephemeral
 keys; `serialize_state(state)` is `state.to_dict(reasoning.ephemeral_keys)`.
+
+### Memory banks and artifacts
+
+Each state carries its own. `advance()` opens the banks the state holds, or new
+ones for a state that has none yet, and writes them back before it returns, also
+when the call raises. Between calls they are plain data:
+
+```python
+state.banks["notes"]["records"]      # a wizard with settings.banks
+state.artifact["sections"]["notes"]  # a wizard with settings.artifact
+```
+
+`reasoning.banks` shows a state's banks only during the call, to a hook or a
+transform. Afterwards read the state.
+
+- The stored state grows with the records in its banks.
+- An artifact's fields and sections come from the wizard's config, so a state
+  stored before one was added has it, empty, at the next call.
+- A bank with a persistent `backend` stores its settings in the state and its
+  records in the backend. **Those records are not separated by state**: every
+  state and every conversation using that bank reads the same ones.
+- An artifact catalog without a persistent backend is empty at the start of each
+  call, since a catalog is not part of the state.
 
 ## Hooks
 
@@ -259,6 +282,9 @@ async def advance_wizard(
 ```
 
 One `WizardReasoning` can step many states at the same time: each call moves
-only the `WizardState` it was given. Memory banks and artifacts are the
-exception. `advance()` has no conversation to keep them under, so every state
-advanced through one instance shares them.
+only the `WizardState` it was given, and reads and writes only that state's
+memory banks and artifact.
+
+The example hands the whole state to the client and trusts what comes back, so
+a client can change anything in it, collected data and bank records included.
+Keep the state on the server, or sign it, if that matters to your application.

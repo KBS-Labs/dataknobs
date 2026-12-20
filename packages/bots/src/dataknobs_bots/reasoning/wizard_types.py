@@ -561,6 +561,14 @@ class WizardState:
             this turn, recorded by any of its stage replies and applied
             once when the turn ends. Fresh at each
             :meth:`WizardReasoning.begin_turn`; never persisted.
+        banks: The memory banks this state carries between
+            :meth:`WizardReasoning.advance` calls, each in its stored form
+            (``MemoryBank.to_dict()``) by name. As of the end of the last
+            call. Empty in a conversation, which stores its banks beside the
+            wizard state.
+        artifact: The artifact this state carries, in its stored form
+            (``ArtifactBank.to_dict()``), for a wizard that has one; its
+            sections are then the banks. Otherwise as ``banks``.
         fsm_position: Where this turn last stepped the FSM to, so that a
             further step continues from there. ``None`` until the turn's
             first step, and whenever the wizard moves by any means but a
@@ -583,6 +591,8 @@ class WizardState:
     call_settings: dict[str, Any] = field(default_factory=dict)
     tool_runner: ToolCallRunner | None = None
     lifecycle_signals: LifecycleSignals = field(default_factory=LifecycleSignals)
+    banks: dict[str, Any] = field(default_factory=dict)
+    artifact: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         """Start with no FSM position, and seed an empty history.
@@ -735,7 +745,9 @@ class WizardState:
         by :func:`partition_wizard_data`: ephemeral keys are left out, a
         value holding something JSON cannot represent is left out whole,
         and the rest is written converted (a NaN as ``None``). ``transient``
-        is never stored. The state itself is not changed.
+        is never stored. The state itself is not changed. ``banks`` and
+        ``artifact`` are converted the same way, and are keys of the result
+        only when the state carries them.
 
         Args:
             ephemeral_keys: Keys never stored. The default is the
@@ -780,7 +792,7 @@ class WizardState:
 
         It shares no container with the state, so a caller may change it.
         """
-        return {
+        stored: dict[str, Any] = {
             "current_stage": self.current_stage,
             "data": saved,
             "history": list(self.history),
@@ -796,6 +808,11 @@ class WizardState:
             ],
             "skip_extraction": self.skip_extraction,
         }
+        if self.banks:
+            stored["banks"] = sanitize_for_json(self.banks, on_drop="warn")
+        if self.artifact is not None:
+            stored["artifact"] = sanitize_for_json(self.artifact, on_drop="warn")
+        return stored
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WizardState:
@@ -819,6 +836,8 @@ class WizardState:
             tasks=(WizardTaskList.from_dict(tasks_data) if tasks_data else WizardTaskList()),
             subflow_stack=[SubflowContext.from_dict(s) for s in data.get("subflow_stack", [])],
             skip_extraction=data.get("skip_extraction", False),
+            banks=data.get("banks", {}),
+            artifact=data.get("artifact"),
         )
 
 

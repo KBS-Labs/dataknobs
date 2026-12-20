@@ -1301,8 +1301,6 @@ class TestWizardPerConversationScoping:
         """After A's restore, resolving B's banks (under B's key) still yields
         B's own bank objects — not A's rebuilt ones.
         """
-        from dataknobs_bots.reasoning.wizard import _active_conversation
-
         created: list[CountingSyncDB] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
@@ -1318,8 +1316,10 @@ class TestWizardPerConversationScoping:
         # A restore rebinds A's slot; B's slot must be untouched.
         strategy._get_wizard_state(mgr_a)
 
-        _active_conversation.set(mgr_b.conversation_id)
-        assert strategy._banks["ledger"] is b_bank, "B's banks must be isolated from A's restore"
+        with strategy._serving(mgr_b.conversation_id):
+            assert strategy._banks["ledger"] is b_bank, (
+                "B's banks must be isolated from A's restore"
+            )
 
         await strategy.close()
 
@@ -1510,7 +1510,7 @@ class TestWizardPerConversationScoping:
 
         A server runs each request in its own asyncio task: the chat that
         populated the banks ran in one task, a later ``undo_last_turn`` runs in
-        another. The chat task's ``_active_conversation.set(<conv>)`` does NOT
+        another. What the chat task was serving does NOT
         leak into the undo task (context is copied per task), so the undo
         starts at the default key. Undoing through the *first* turn is the
         empty-anchor sentinel (``checkpoint_node_id`` = ``None``) — the path
