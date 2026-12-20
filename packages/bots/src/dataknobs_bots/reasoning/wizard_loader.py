@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,7 @@ __all__ = [
     "StageSynthesizer",
     "WizardConfigLoader",
     "arc_identity",
+    "transitions_in_priority_order",
     "load_wizard_config",
     "register_stage_synthesizer",
     "unregister_stage_synthesizer",
@@ -53,6 +54,39 @@ logger = logging.getLogger(__name__)
 
 # Sentinel target for subflow transitions
 SUBFLOW_TARGET = "_subflow"
+
+
+def _transition_priority(transition: Mapping[str, Any], idx: int) -> Any:
+    """A wizard transition's priority, lower first; its position when unset."""
+    priority = transition.get("priority")
+    return idx if priority is None else priority
+
+
+def transitions_in_priority_order(
+    transitions: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Put a stage's transitions in the order the wizard considers them.
+
+    Lowest ``priority`` first. A transition without one counts as its position
+    in the list, so a stage that sets none keeps the order it was written in,
+    and equal priorities do too.
+
+    The FSM orders the compiled arcs itself. This is for code that chooses
+    between transitions before the FSM steps, such as a subflow push.
+
+    Args:
+        transitions: A stage's ``transitions`` list, as configured or as
+            recorded in the stage metadata.
+
+    Returns:
+        The transitions, as a new list.
+    """
+    ordered = sorted(
+        enumerate(transitions),
+        # ``int``: the arc's own check reads ``"3"`` as 3, so this does too.
+        key=lambda item: int(_transition_priority(item[1], item[0])),
+    )
+    return [transition for _, transition in ordered]
 
 
 def arc_identity(source_stage: str, transition: Mapping[str, Any], idx: int) -> tuple[str, str]:
@@ -969,9 +1003,12 @@ class WizardConfigLoader:
             target=actual_target,
             condition=condition,
             transform=transform,
-            priority=transition.get("priority", idx),
+            priority=_transition_priority(transition, idx),
             metadata=arc_metadata,
         )
+        # A wizard takes its lowest number first and an FSM its highest.
+        # Negated here, after ``ArcConfig`` has checked it is a number.
+        arc.priority = -arc.priority
 
         return arc
 

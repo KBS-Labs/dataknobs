@@ -461,7 +461,7 @@ that holds. Set it with `execution_strategy` in the configuration:
 | `resource_optimized` | The arc that declares the fewest resources of its own | Resource-constrained environments |
 
 Arcs are offered in priority order, so priority settles whatever the strategy
-does not. Stepping an FSM through `AdvancedFSM` does not use the strategy.
+does not. Stepping an FSM through `AdvancedFSM` chooses the same way.
 
 ### Function Types
 

@@ -828,8 +828,8 @@ Control which arc the engine takes when more than one has a condition that holds
   to are not counted.
 
 The strategy applies wherever the engine runs the FSM: `SimpleFSM`,
-`AsyncSimpleFSM`, and the batch and stream executors. Stepping an FSM through
-`AdvancedFSM` does not use it.
+`AsyncSimpleFSM`, the batch and stream executors, and each step taken through
+`AdvancedFSM`.
 
 ## Complete Examples
 

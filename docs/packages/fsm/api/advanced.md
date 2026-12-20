@@ -633,7 +633,7 @@ Inspect FSM structure and state:
 ### Get Available Transitions
 
 ```python
-# Get transitions from a state
+# Get transitions from a state, highest priority first
 transitions = advanced_fsm.get_available_transitions("process_data")
 
 for trans in transitions:
@@ -807,10 +807,9 @@ advanced_fsm.set_execution_strategy(TraversalStrategy.DEPTH_FIRST)
 The value `"depth_first"` is accepted in place of the member, and anything that
 is not a strategy raises `ValueError`.
 
-Every run through `AdvancedFSM` is made of steps, and a step takes the first arc
-whose condition holds without consulting the strategy. To choose a strategy for a
-full run, set [`execution_strategy`](../index.md#execution-strategies) in the
-configuration and run the FSM with `SimpleFSM` or `AsyncSimpleFSM`.
+A step chooses between arcs as a full run does: by priority, highest first, and
+by this strategy. Without a call, it uses the
+[`execution_strategy`](../index.md#execution-strategies) in the configuration.
 
 ## Data Handlers
 

@@ -308,9 +308,23 @@ Transitions are stored separately and attached to their source stage at build ti
 | `to_stage` | `str` | Target stage name |
 | `condition` | `str \| None` | Python expression evaluated with `data` in scope |
 | `transform` | `str \| list[str] \| None` | Transform function name(s) |
-| `priority` | `int \| None` | Evaluation priority |
+| `priority` | `int \| None` | Evaluation priority, lowest first — see [Transition order](#transition-order) |
 | `derive` | `dict \| None` | Data derivation rules |
 | `metadata` | `dict \| None` | Custom metadata copied onto the compiled arc — see [Naming an arc](#naming-an-arc) |
+
+#### Transition order
+
+When more than one transition's condition holds, the wizard takes the one with
+the **lowest** `priority`. A transition without a priority counts as its position
+in the stage's list, starting from 0, so a stage that sets none takes the first
+one written. Equal priorities keep the written order too.
+
+The same rule picks between subflow transitions. A subflow transition whose
+condition holds is pushed before the stage's other transitions are considered,
+whatever their priority.
+
+An FSM arc's `priority` runs the other way: the highest is taken first. The
+wizard loader converts the number, so write wizard priorities lowest first.
 
 ### Intent Detection
 
@@ -565,7 +579,7 @@ Key points:
 | `target` | `str` | (required) | Target stage name |
 | `condition` | `str \| None` | `None` | Python expression with `data` in scope |
 | `transform` | `str \| list[str] \| None` | `None` | Transform function name(s) |
-| `priority` | `int \| None` | `None` | Evaluation priority |
+| `priority` | `int \| None` | `None` | Evaluation priority, lowest first — see [Transition order](#transition-order) |
 | `derive` | `dict \| None` | `None` | Data derivation rules |
 | `metadata` | `dict \| None` | `None` | Custom metadata copied onto the compiled arc. A `name` key names the arc explicitly — see [Naming an arc](#naming-an-arc) |
 | `subflow` | `dict \| None` | `None` | Subflow configuration |

@@ -286,7 +286,7 @@ from ..core.fsm import FSM
 from ..core.modes import ProcessingMode
 from ..core.state import StateInstance
 from ..execution.async_engine import AsyncExecutionEngine
-from ..execution.common import TraversalStrategy
+from ..execution.common import TraversalStrategy, in_priority_order
 from ..execution.context import ExecutionContext
 from ..execution.history import ExecutionHistory
 from ..functions.base import RegisteredFunction, as_state_test_callable, state_step_args
@@ -406,9 +406,7 @@ class AdvancedFSM(ResourceSurface):
         """Set the strategy the engine chooses between arcs with.
 
         Replaces the FSM's configured ``execution_strategy`` on this instance's
-        engine. Every run through this class is made of steps, and a step takes
-        the first arc whose condition holds without asking the engine to
-        choose, so this does not yet change which arc a step takes.
+        engine, from the next step on.
 
         Args:
             strategy: Traversal strategy to use.
@@ -743,9 +741,9 @@ class AdvancedFSM(ResourceSurface):
             state_name: Name of state
 
         Returns:
-            List of available transition information
+            List of available transition information, highest priority first
         """
-        arcs = self.fsm.get_outgoing_arcs(state_name)
+        arcs = in_priority_order(self.fsm.get_outgoing_arcs(state_name))
         return [
             {
                 "name": arc.name,
@@ -1037,7 +1035,7 @@ class AdvancedFSM(ResourceSurface):
     def _get_available_transitions(
         self, context: ExecutionContext, arc_name: str | None = None
     ) -> list:
-        """Get available transitions from current state (sync)."""
+        """Get available transitions from current state, in priority order (sync)."""
         early = self._get_candidate_arcs(context)
         if early is not None:
             return early
@@ -1071,7 +1069,7 @@ class AdvancedFSM(ResourceSurface):
                         transitions.append(arc)
             else:
                 transitions.append(arc)
-        return transitions
+        return in_priority_order(transitions)
 
     @staticmethod
     def _normalize_transform_names(
@@ -1308,7 +1306,7 @@ class AdvancedFSM(ResourceSurface):
     async def _get_available_transitions_async(
         self, context: ExecutionContext, arc_name: str | None = None
     ) -> list:
-        """Get available transitions, awaiting async pre-tests."""
+        """Get available transitions, in priority order, awaiting async pre-tests."""
         early = self._get_candidate_arcs(context)
         if early is not None:
             return early
@@ -1344,7 +1342,7 @@ class AdvancedFSM(ResourceSurface):
                         transitions.append(arc)
             else:
                 transitions.append(arc)
-        return transitions
+        return in_priority_order(transitions)
 
     async def _execute_arc_transform_async(
         self,
@@ -1492,7 +1490,8 @@ class AdvancedFSM(ResourceSurface):
             from_state = context.current_state or from_state
 
             transitions = await self._get_available_transitions_async(context, arc_name)
-            if not transitions:
+            arc = self._engine.choose_transition(transitions, context)
+            if arc is None:
                 return StepResult(
                     from_state=from_state,
                     to_state=from_state,
@@ -1504,7 +1503,6 @@ class AdvancedFSM(ResourceSurface):
                     is_complete=self._is_at_end_state(context),
                 )
 
-            arc = transitions[0]
             success, result = await self._execute_arc_transform_async(arc, context)
             if success:
                 context.data = result

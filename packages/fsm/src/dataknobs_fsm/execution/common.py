@@ -13,6 +13,7 @@ and is importable from here.
 """
 
 import math
+from collections.abc import Iterable
 from typing import Any, Dict, List
 from enum import Enum
 
@@ -144,6 +145,21 @@ class ArcScorer:
         """
         usage_key = f"arc_{source_state}_{arc.target_state}_usage"
         context.metadata[usage_key] = context.metadata.get(usage_key, 0) + 1
+
+
+def in_priority_order(arcs: Iterable[ArcDefinition]) -> List[ArcDefinition]:
+    """Put arcs in the order a :class:`TransitionSelector` is offered them.
+
+    Highest ``priority`` first. Arcs of equal priority keep the order they came
+    in, which is the order they were defined.
+
+    Args:
+        arcs: Arcs leaving one state.
+
+    Returns:
+        The arcs, as a new list.
+    """
+    return sorted(arcs, key=lambda arc: arc.priority, reverse=True)
 
 
 class TransitionSelector:
