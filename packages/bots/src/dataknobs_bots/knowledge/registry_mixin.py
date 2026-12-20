@@ -175,8 +175,8 @@ class AutoIngestionMixin:
         added to ``RAGKnowledgeBaseConfig`` later arrives here on its
         own.
 
-        Unknown keys are safe to forward: ``StructuredConfig.from_dict``
-        ignores what matches no field.
+        A key ``RAGKnowledgeBaseConfig`` does not read is forwarded too, and
+        refused there, as it is when the bot builds its own knowledge base.
 
         Args:
             kb_config: The knowledge_base section of bot config

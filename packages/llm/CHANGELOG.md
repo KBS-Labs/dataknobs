@@ -560,6 +560,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names, which had no effect.
   **A renamed key starts working**, so check the value it holds.
 
+- **Breaking: `LLMResource` and `AsyncLLMResource` refuse a setting they do not
+  read.** They took any keyword argument, so a misspelt `allowed_destinations`
+  was no limit, `api_base` left requests going to the default server (the
+  setting here is `endpoint`), and `temperature` did nothing. Each now raises
+  `ConfigFieldError`. Read settings are `dimensions` and `allowed_destinations`,
+  and `requests_per_minute` on the async one. To migrate: delete the key the
+  error names, and give `temperature` or `max_tokens` with the call. **A
+  subclass that reads settings of its own adds them to its
+  parent's `CONFIG_KEYS`.**
+
 - **Breaking: `SchemaExtractor.from_config` passes on every setting, and
   refuses a key that is neither `extraction_prompt` nor an `LLMConfig` field.**
   It read six and dropped the rest, so `max_tokens`, `timeout` or `options` in

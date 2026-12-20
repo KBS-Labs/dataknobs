@@ -13,11 +13,12 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field as dataclass_field
-from typing import TYPE_CHECKING, Any, Dict, List, Union, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, List, Union, cast
 from enum import Enum
 
 from dataknobs_common.lifecycle import aclose_if_owned, close_if_owned_sync
 from dataknobs_common.ratelimit import InMemoryRateLimiter, RateLimit, RateLimiterConfig
+from dataknobs_common.structured_config import unknown_keys_error
 from dataknobs_fsm.functions.base import ResourceError
 from dataknobs_fsm.resources.base import (
     BaseResourceProvider,
@@ -108,7 +109,15 @@ class LLMResource(BaseResourceProvider):
     - Anthropic: Claude models via Anthropic API
     - Ollama: Local models via Ollama
     - HuggingFace: Local transformers or Inference API
+
+    Attributes:
+        CONFIG_KEYS: The settings read from ``**config``. Any other is
+            refused, since a misspelt ``allowed_destinations`` would be no
+            limit. A subclass that reads more adds them to its parent's, such as
+            ``CONFIG_KEYS = AsyncLLMResource.CONFIG_KEYS | {"my_setting"}``.
     """
+
+    CONFIG_KEYS: ClassVar[frozenset[str]] = frozenset({"dimensions", "allowed_destinations"})
 
     def __init__(
         self,
@@ -127,9 +136,13 @@ class LLMResource(BaseResourceProvider):
             model: Model name/identifier.
             api_key: API key for commercial providers.
             endpoint: Custom endpoint URL.
-            **config: Additional configuration. ``dimensions`` and
+            **config: The settings in :attr:`CONFIG_KEYS`. ``dimensions`` and
                 ``allowed_destinations`` reach the provider's ``LLMConfig``.
+
+        Raises:
+            ConfigFieldError: A setting is not one this resource reads.
         """
+        self._refuse_unknown_settings(config)
         super().__init__(name, config)
 
         self._set_provider_identity(provider)
@@ -145,6 +158,17 @@ class LLMResource(BaseResourceProvider):
 
         self._sessions: Dict[int, LLMSession] = {}
         self.status = ResourceStatus.IDLE
+
+    def _refuse_unknown_settings(self, config: Dict[str, Any]) -> None:
+        """Refuse a keyword argument that nothing here would read."""
+        unknown = config.keys() - self.CONFIG_KEYS
+        if unknown:
+            raise unknown_keys_error(
+                type(self).__name__,
+                unknown,
+                self.CONFIG_KEYS | {"provider", "model", "api_key", "endpoint"},
+                hints={"api_base": "endpoint", "base_url": "endpoint"},
+            )
 
     def _set_provider_identity(self, provider: Union[str, LLMProvider]) -> None:
         """Record both spellings of the provider this resource speaks to.
@@ -702,6 +726,8 @@ class AsyncLLMResource(LLMResource):
         await resource.aclose()
     """
 
+    CONFIG_KEYS: ClassVar[frozenset[str]] = LLMResource.CONFIG_KEYS | {"requests_per_minute"}
+
     def __init__(
         self,
         name: str,
@@ -730,11 +756,15 @@ class AsyncLLMResource(LLMResource):
                 provided, ``ainitialize()`` is skipped and this provider is
                 used directly. Useful for testing (with ``EchoProvider``) or
                 when the caller manages provider lifecycle externally.
-            **config: Additional configuration (``requests_per_minute``, etc).
-                ``dimensions`` and ``allowed_destinations`` reach the
-                ``LLMConfig`` of the provider this builds. An
-                ``async_provider`` keeps its own.
+            **config: The settings in :attr:`CONFIG_KEYS`.
+                ``requests_per_minute`` sets the rate limit. ``dimensions``
+                and ``allowed_destinations`` reach the ``LLMConfig`` of the
+                provider this builds. An ``async_provider`` keeps its own.
+
+        Raises:
+            ConfigFieldError: A setting is not one this resource reads.
         """
+        self._refuse_unknown_settings(config)
         # Call BaseResourceProvider directly (skip LLMResource._initialize_client)
         BaseResourceProvider.__init__(self, name, config)
 

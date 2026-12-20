@@ -21,7 +21,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from types import MappingProxyType
+from typing import Any, ClassVar, Literal
 
 from dataknobs_common.structured_config import StructuredConfig
 from dataknobs_llm import EmbeddingOverflow
@@ -101,6 +102,16 @@ class RAGKnowledgeBaseConfig(StructuredConfig):
         "embedding": "embedding",
     }
 
+    # A misspelt ``allowed_destinations`` must not be no limit. An application
+    # that keeps settings of its own in this section removes them before the
+    # bot is built.
+    _UNKNOWN_KEYS: ClassVar[Literal["ignore", "raise"]] = "raise"
+    # The bot reads these from the section itself and passes it on whole.
+    _INPUT_KEYS: ClassVar[frozenset[str]] = frozenset({"enabled", "auto_context"})
+    _KEY_HINTS: ClassVar[Mapping[str, str]] = MappingProxyType(
+        {"base_url": "api_base", "endpoint": "api_base"}
+    )
+
     vector_store: dict[str, Any] = field(default_factory=dict)
     embedding: dict[str, Any] | None = None
     embedding_provider: str | None = None
@@ -142,15 +153,13 @@ class RAGKnowledgeBaseConfig(StructuredConfig):
     def _normalize_dict(cls, raw: dict[str, Any]) -> dict[str, Any]:
         """Accept ``embedding_base_url`` as a legacy alias for ``api_base``.
 
-        The key is documented nowhere and matches no field, so it used
-        to reach ``from_dict`` and be discarded in silence — a consumer
-        who set it got the default endpoint and no indication why.
-        Aliasing costs three lines and turns that into working
-        behaviour. ``api_base`` wins when both are present, so the
+        ``api_base`` wins when both are present, so the
         canonical key is never shadowed by the legacy one.
         """
-        if "embedding_base_url" in raw and raw.get("api_base") is None:
-            raw["api_base"] = raw.pop("embedding_base_url")
+        if "embedding_base_url" in raw:
+            legacy = raw.pop("embedding_base_url")
+            if raw.get("api_base") is None:
+                raw["api_base"] = legacy
         return raw
 
     # Redacted from ``repr`` by the StructuredConfig base. A secret nested

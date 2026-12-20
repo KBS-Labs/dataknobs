@@ -876,7 +876,8 @@ middleware (`"module.path:ClassName"` or `"module.path.ClassName"`).
 
 ## Memory Configuration
 
-Configure conversation context memory.
+Configure conversation context memory. A key the chosen type does not read is
+[refused](#a-key-that-is-not-a-setting-is-refused).
 
 ### Buffer Memory
 
@@ -1019,12 +1020,13 @@ Semantic search over conversation history:
 ```yaml
 memory:
   type: vector
-  max_messages: 100
+  max_results: 5      # Similar messages returned per turn
   embedding_provider: ollama
   embedding_model: nomic-embed-text
   backend: faiss
   dimension: 768      # The width nomic-embed-text produces
-  metric: cosine      # Optional: cosine, l2, ip
+  store_params:       # Optional: anything else the store takes
+    metric: cosine    # cosine, l2, ip
 ```
 
 **Embedding Models:**
@@ -1578,6 +1580,21 @@ knowledge_base:
   embedding_model: nomic-embed-text
 ```
 
+### A key that is not a setting is refused
+
+A `knowledge_base` section may hold only the settings on this page. Any other
+key stops the bot with an error that names the key and the likely setting:
+
+```
+RAGKnowledgeBaseConfig does not accept 'allowed_destination' (did you mean 'allowed_destinations'?).
+```
+
+The same goes for the built-in [memory types](#memory-configuration). An
+application that keeps settings of its own in either section must remove them
+before it builds the bot. A backend you register yourself decides for itself:
+one with a `CONFIG_CLS` refuses unknown keys only if that class sets
+`_UNKNOWN_KEYS = "raise"`.
+
 ### Identity Bindings
 
 `tenant_id` and `domain_id` bind the knowledge base to one scope.
@@ -1709,18 +1726,8 @@ knowledge_base:
       - merge_small:
           min_size: 200
 
-  # File processing
-  file_types:
-    - txt
-    - md
-    - pdf                  # Requires pdfplumber
-    - docx                 # Requires python-docx
-
-  # Metadata
-  metadata_fields:
-    - filename
-    - created_at
-    - source
+  # Which files under documents_path to load
+  document_pattern: "**/*.md"
 ```
 
 ### Custom Chunkers
@@ -1835,27 +1842,19 @@ vector_store:
 ```yaml
 knowledge_base:
   enabled: true
+
+  # Loaded when the bot is built
   documents_path: ./docs
+  document_pattern: "**/*.md"    # The default
 
-  # Process on startup
-  auto_index: true
-
-  # File filtering
-  include_patterns:
-    - "**/*.md"
-    - "**/*.txt"
-    - "docs/**/*.pdf"
-
-  exclude_patterns:
-    - "**/draft/*"
-    - "**/_archive/*"
-    - "**/README.md"
-
-  # Chunking strategy
   chunking:
-    strategy: recursive    # recursive, character, token
     max_chunk_size: 500
 ```
+
+Every file the pattern matches is read as markdown. To load JSON, or to
+exclude files, leave `documents_path` out and call `load_from_directory()`,
+which takes its patterns from a `knowledge_base.yaml` in the directory: see
+[RAG ingestion](rag-ingestion.md).
 
 ---
 

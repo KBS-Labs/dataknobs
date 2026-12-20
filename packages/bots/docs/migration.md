@@ -174,13 +174,9 @@ bot:
     vector_store:
       $resource: knowledge
       type: vector_stores
-    embedding_provider:
+    embedding:
       $resource: default
       type: embedding_providers
-    # Behavioral settings (portable)
-    retrieval:
-      top_k: 5
-      score_threshold: 0.6
 
   system_prompt: |
     You are a helpful assistant...

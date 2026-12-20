@@ -21,6 +21,7 @@ Usage:
 
 import asyncio
 import os
+import textwrap
 
 from dataknobs_bots import BotContext, DynaBot
 
@@ -116,11 +117,13 @@ async def main():
         "conversation_storage": storage_config,
         "knowledge_base": {
             "enabled": True,
-            "provider": "vector",  # Use vector-based knowledge base
-            "embedding_model": "nomic-embed-text",
+            "vector_store": {
+                "backend": "memory",
+                "dimensions": 768,  # The width nomic-embed-text produces
+            },
             "embedding_provider": "ollama",
-            "chunk_size": 200,
-            "top_k": 3,  # Retrieve top 3 relevant documents
+            "embedding_model": "nomic-embed-text",
+            "chunking": {"max_chunk_size": 500},
         },
         "prompts": {
             "rag_assistant": "You are a knowledgeable AI assistant. "
@@ -142,9 +145,10 @@ async def main():
     # Index documents into knowledge base
     print("Indexing sample documents...")
     for doc in SAMPLE_DOCUMENTS:
-        await bot.knowledge_base.add_document(
-            doc_id=doc["id"],
-            text=doc["text"],
+        await bot.knowledge_base.load_markdown_text(
+            # An indented line would be read as a markdown code block
+            textwrap.dedent(doc["text"]).strip(),
+            source=doc["id"],
             metadata=doc["metadata"],
         )
     print(f"✓ Indexed {len(SAMPLE_DOCUMENTS)} documents")

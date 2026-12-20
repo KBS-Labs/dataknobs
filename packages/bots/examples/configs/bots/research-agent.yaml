@@ -23,11 +23,12 @@ bot:
   # Vector memory for long research sessions
   memory:
     type: vector
-    max_messages: 100
-    vector_store:
+    max_results: 10
+    # Merged into the vector store's own config
+    store_params:
       $resource: default
       type: vector_stores
-    embedding_provider:
+    embedding:
       $resource: default
       type: embedding_providers
 
@@ -37,12 +38,9 @@ bot:
     vector_store:
       $resource: knowledge
       type: vector_stores
-    embedding_provider:
+    embedding:
       $resource: default
       type: embedding_providers
-    retrieval:
-      top_k: 10
-      score_threshold: 0.5
 
   # System prompt for research tasks
   system_prompt: |

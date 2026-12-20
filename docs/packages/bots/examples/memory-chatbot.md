@@ -142,8 +142,9 @@ Semantic search over conversation history:
 ```python
 "memory": {
     "type": "vector",
-    "max_messages": 100,
-    "top_k": 5,  # Retrieve 5 most relevant messages
+    "backend": "memory",
+    "dimension": 768,    # The width nomic-embed-text produces
+    "max_results": 5,    # Retrieve 5 most relevant messages
     "embedding_provider": "ollama",
     "embedding_model": "nomic-embed-text"
 }
@@ -182,7 +183,7 @@ Combine multiple strategies for best-of-both-worlds context:
         {
             "type": "vector",
             "backend": "memory",
-            "dimension": 384,
+            "dimension": 768,
             "embedding_provider": "ollama",
             "embedding_model": "nomic-embed-text"
         }
@@ -240,7 +241,9 @@ continues with the remaining ones.
 ```python
 "memory": {
     "type": "vector",
-    "max_messages": 100,
+    "backend": "memory",
+    "dimension": 768,
+    "max_results": 5,
     "embedding_provider": "ollama",
     "embedding_model": "nomic-embed-text"
 }
@@ -256,7 +259,7 @@ continues with the remaining ones.
         {
             "type": "vector",
             "backend": "memory",
-            "dimension": 384,
+            "dimension": 768,
             "embedding_provider": "ollama",
             "embedding_model": "nomic-embed-text"
         }

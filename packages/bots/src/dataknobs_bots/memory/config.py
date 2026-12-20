@@ -7,7 +7,9 @@ Each concrete memory backend documents a small set of configuration keys.
 These :class:`~dataknobs_common.structured_config.StructuredConfig`
 subclasses capture those keys with defaults so the backend factories can
 project a raw config dict onto a typed, validated, round-trippable object
-before constructing the concrete memory instance.
+before constructing the concrete memory instance. Each refuses a key it does
+not read: ``allowed_destinations`` misspelt, or set where no embedder or LLM
+reads it, would otherwise be no limit at all.
 
 The composite backend keeps its child specs as raw dicts — each child is
 dispatched element-wise by its own ``type`` discriminator through the
@@ -19,7 +21,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from types import MappingProxyType
+from typing import Any, ClassVar, Literal
 
 from dataknobs_common.structured_config import StructuredConfig
 from dataknobs_llm import EmbeddingOverflow
@@ -38,6 +41,8 @@ class BufferMemoryConfig(StructuredConfig):
             empty (passthrough). See :class:`HistoryRedaction` for the
             shape and the read-time / assistant-only semantics.
     """
+
+    _UNKNOWN_KEYS: ClassVar[Literal["ignore", "raise"]] = "raise"
 
     max_messages: int = 10
     history_redactions: list[HistoryRedaction] = field(default_factory=list)
@@ -68,6 +73,8 @@ class SummaryMemoryConfig(StructuredConfig):
             :class:`HistoryRedaction` for the shape and the read-time /
             assistant-only semantics.
     """
+
+    _UNKNOWN_KEYS: ClassVar[Literal["ignore", "raise"]] = "raise"
 
     recent_window: int = 10
     summary_prompt: str | None = None
@@ -143,6 +150,16 @@ class VectorMemoryConfig(StructuredConfig):
     # intentionally left unvalidated: legacy,
     # slated for removal, and without a ``provider`` discriminator to resolve on.
     _polymorphic_fields: ClassVar[Mapping[str, str]] = {"embedding": "embedding"}
+
+    _UNKNOWN_KEYS: ClassVar[Literal["ignore", "raise"]] = "raise"
+    _KEY_HINTS: ClassVar[Mapping[str, str]] = MappingProxyType(
+        {
+            "base_url": "api_base",
+            "endpoint": "api_base",
+            "embedding_base_url": "api_base",
+            "vector_store": "store_params",
+        }
+    )
 
     #: ``None`` means the config named no backend, which the factory
     #: reports. Spelling the default here instead sent every config that
@@ -228,12 +245,18 @@ class CompositeMemoryConfig(StructuredConfig):
     # ``CompositeMemoryConfig.from_dict(raw).validate()``.
     _polymorphic_fields: ClassVar[Mapping[str, str]] = {"strategies": "memory"}
 
+    _UNKNOWN_KEYS: ClassVar[Literal["ignore", "raise"]] = "raise"
+
     strategies: list[dict[str, Any]] = field(default_factory=list)
     primary_index: int = 0
 
     @classmethod
     def _normalize_dict(cls, raw: dict[str, Any]) -> dict[str, Any]:
-        """Accept the documented ``primary`` key as a ``primary_index`` alias."""
-        if "primary" in raw and "primary_index" not in raw:
-            raw["primary_index"] = raw.pop("primary")
+        """Accept the documented ``primary`` key as a ``primary_index`` alias.
+
+        ``primary_index`` wins when both are present.
+        """
+        if "primary" in raw:
+            primary = raw.pop("primary")
+            raw.setdefault("primary_index", primary)
         return raw
