@@ -943,7 +943,9 @@ class AdvancedFSM(ResourceSurface):
             return None
 
         if not context._initial_transforms_executed:
+            record, data_before = context.data, context.get_data_snapshot()
             if not await self._engine.establish_current_state(context):
+                self._put_back(context, record, data_before)
                 data = context.get_data_snapshot()
                 return StepResult(
                     from_state=current_state,
@@ -1262,14 +1264,38 @@ class AdvancedFSM(ResourceSurface):
             logger.error("Arc transform failed on '%s': %s", arc.name, e, exc_info=e)
             return False, str(e)
 
+    @staticmethod
+    def _put_back(context: ExecutionContext, record: Any, data_before: dict[str, Any]) -> None:
+        """Undo a refused step's changes to the record.
+
+        Refills ``record`` rather than replacing it, since it may be the
+        caller's own dict. ``data_before`` is a shallow copy: a record can hold
+        objects that cannot be copied, so a change made inside a nested value
+        stays.
+        """
+        if isinstance(record, dict):
+            record.clear()
+            record.update(data_before)
+        context.data = record
+
     async def _enter_target(
-        self, arc: ArcDefinition, context: ExecutionContext, data_before: dict[str, Any]
+        self,
+        arc: ArcDefinition,
+        context: ExecutionContext,
+        record: Any,
+        data_before: dict[str, Any],
     ) -> bool:
         """Enter the arc's target state, or leave the record where it was.
 
         A run ends when a validator refuses the record, so it does not matter
         where the context is left. A step's caller can step again, and from the
         target state that would carry the record past the validator.
+
+        Args:
+            arc: The arc being taken.
+            context: Execution context, after the arc's transform.
+            record: ``context.data`` as it was before the step chose an arc.
+            data_before: What ``record`` held then.
 
         Returns:
             ``False`` if a validator refused the record.
@@ -1287,8 +1313,7 @@ class AdvancedFSM(ResourceSurface):
         context.current_state = from_state
         context.previous_state = previous
         del context.state_history[visits:]
-        if isinstance(context.data, dict):
-            context.data = data_before.copy()
+        self._put_back(context, record, data_before)
         if from_state is not None:
             self._update_state_instance(context, from_state)
         return False
@@ -1312,8 +1337,9 @@ class AdvancedFSM(ResourceSurface):
         """What :class:`FSMDebugger` shows as available, without taking a step.
 
         Returns:
-            The arcs, and the message of a condition that raised, if one did. A
-            step would fail there; looking at a state should not.
+            The arcs, and the message of whatever stopped them being listed,
+            usually a condition that raised. A step would fail there; looking at
+            a state should not.
         """
         data = context.data
         signal = data.get("_transition_signal") if isinstance(data, dict) else None
@@ -1370,6 +1396,8 @@ class AdvancedFSM(ResourceSurface):
                 return error_result
             from_state = context.current_state or from_state
 
+            # Before choosing an arc, which consumes a pending transition signal.
+            record, before_arc = context.data, context.get_data_snapshot()
             transitions = await self._get_available_transitions(context, arc_name)
             arc = self._engine.choose_transition(transitions, context)
             if arc is None:
@@ -1384,7 +1412,6 @@ class AdvancedFSM(ResourceSurface):
                     is_complete=self._is_at_end_state(context),
                 )
 
-            before_arc = context.get_data_snapshot()
             success, result = await self._execute_arc_transform_async(arc, context)
             if success:
                 context.data = result
@@ -1400,7 +1427,7 @@ class AdvancedFSM(ResourceSurface):
                     error=result,
                 )
 
-            if not await self._enter_target(arc, context, before_arc):
+            if not await self._enter_target(arc, context, record, before_arc):
                 return StepResult(
                     from_state=from_state,
                     to_state=from_state,
@@ -1616,11 +1643,14 @@ class AdvancedFSM(ResourceSurface):
         Stops and joins the FSM's shared async→sync bridge thread — created
         lazily by repeated :meth:`execute_step_sync` stepping — and closes the
         resource manager, releasing any acquired resources, pools, and
-        providers. The manager is the FSM's own, so this also closes the
-        resources the configuration declares, including those of an ``FSM``
-        instance passed to the constructor. A sync-only ``AdvancedFSM`` has no other ergonomic way to
+        providers. A sync-only ``AdvancedFSM`` has no other ergonomic way to
         reach :meth:`FSM.close`; without this, its bridge daemon thread would
         live until process exit.
+
+        The manager is the FSM's own, so this also closes the resources the
+        configuration declares. If an ``FSM`` instance was passed to the
+        constructor and is still used elsewhere, do not close this wrapper until
+        that use has finished.
 
         Use :meth:`aclose` (or ``async with``) from async code so providers
         whose cleanup is a coroutine are awaited rather than skipped.
@@ -1884,7 +1914,7 @@ class FSMDebugger:
         # Print available transitions
         transitions, error = self.fsm._peek_transitions(self.context)
         if error is not None:
-            print(f"\nA condition raised: {error}")
+            print(f"\nCould not list the available transitions: {error}")
         elif transitions:
             print("\nAvailable Transitions:")
             for arc in transitions:
@@ -1900,8 +1930,8 @@ class FSMDebugger:
 
         Returns:
             Dictionary with state details. ``error`` is present only when there
-            is no session, or when a condition raised and the available
-            transitions could not be worked out.
+            is no session, or when the available transitions could not be
+            listed, usually because a condition raised.
         """
         if not self.context:
             return {"error": "No active debugging session"}

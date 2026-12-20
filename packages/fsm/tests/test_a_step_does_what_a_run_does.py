@@ -285,6 +285,40 @@ async def test_a_start_state_can_refuse_the_record(gate: str) -> None:
         assert (await fsm.execute_step_async(context)).to_state == "e"
 
 
+async def test_a_refused_record_is_the_callers_own_dict_put_back() -> None:
+    """Including a pending signal, or the next step would take another arc."""
+
+    def mark(data: dict[str, Any], ctx: Any) -> dict[str, Any]:
+        data["marked"] = True
+        return data
+
+    functions = {"mark": mark, "answer": lambda data, ctx=None: data.get("ok", False)}
+    config = _config(arc={"transform": _ref("mark")}, end={"validators": [_ref("answer")]})
+    config["states"][0]["arcs"].insert(0, {"target": "other", "priority": 9})
+    config["states"].append({"name": "other"})
+
+    async with AdvancedFSM(config, custom_functions=functions) as fsm:
+        data = {"a": 1, "_transition_signal": "e"}
+        context = fsm.create_context(data)
+        assert not (await fsm.execute_step_async(context)).success
+        assert context.data is data
+        assert data == {"a": 1, "_transition_signal": "e"}
+
+        data["ok"] = True
+        assert (await fsm.execute_step_async(context)).to_state == "e"
+
+
+async def test_a_start_state_that_refuses_puts_the_record_back() -> None:
+    functions = {"merge": lambda data, ctx=None: {"merged": 1}, "no": lambda data, ctx=None: False}
+    config = _config(start={"pre_validators": [_ref("merge")], "validators": [_ref("no")]})
+    async with AdvancedFSM(config, custom_functions=functions) as fsm:
+        data = {"a": 1}
+        context = fsm.create_context(data)
+        assert not (await fsm.execute_step_async(context)).success
+        assert context.data is data
+        assert data == {"a": 1}
+
+
 async def test_a_validator_can_add_to_the_record() -> None:
     functions = {"answer": lambda data, ctx=None: {"checked": True}}
     async with AdvancedFSM(

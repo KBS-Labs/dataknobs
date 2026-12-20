@@ -116,7 +116,7 @@ context can be dropped after any step.
 
 | Cause | Where the record is |
 |-------|---------------------|
-| A validator refuses the record, or raises | In the state it came from, with the data it had before the arc's transform. Correct the data and step again. |
+| A validator refuses the record, or raises | In the state it came from, with the data it had before the arc's transform. Correct the data and step again. A change the transform made inside a nested value is not undone. |
 | A condition raises anything but a `ValidationError` | In the state it was in. A condition that raises `ValidationError` has answered "no". |
 | The arc's transform raises | In the state it was in |
 | A state transform raises | In the target state, which is listed in `result.failed_states` |
@@ -631,7 +631,8 @@ assert advanced_fsm.get_resources() == ["defaults", "db"]
 declares, first. Resources stay open between steps, traces and profiles. Close
 the `AdvancedFSM` when you are done with it, with `close()`, `await aclose()` or
 a `with` block. That closes the configured resources as well as the registered
-ones.
+ones. If you passed in an `FSM` instance that other code still uses, close the
+`AdvancedFSM` only once that code has finished: they share the same resources.
 
 Name the teardown method for what it is: `register_resource` rejects a
 synchronous `aclose()` or an awaited `close()` outright, because a provider
