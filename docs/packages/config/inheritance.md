@@ -43,8 +43,8 @@ llm:
   temperature: 0.7
 
 knowledge_base:
-  chunk_size: 500
-  overlap: 50
+  chunking:
+    max_chunk_size: 500
 
 logging:
   level: INFO
@@ -80,8 +80,7 @@ Result:
         "api_key": "sk-..."          # From env var
     },
     "knowledge_base": {              # From base
-        "chunk_size": 500,
-        "overlap": 50
+        "chunking": {"max_chunk_size": 500}
     },
     "logging": {
         "level": "WARNING"           # Overridden

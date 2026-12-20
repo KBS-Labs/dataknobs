@@ -1842,27 +1842,19 @@ vector_store:
 ```yaml
 knowledge_base:
   enabled: true
+
+  # Loaded when the bot is built
   documents_path: ./docs
+  document_pattern: "**/*.md"    # The default
 
-  # Process on startup
-  auto_index: true
-
-  # File filtering
-  include_patterns:
-    - "**/*.md"
-    - "**/*.txt"
-    - "docs/**/*.pdf"
-
-  exclude_patterns:
-    - "**/draft/*"
-    - "**/_archive/*"
-    - "**/README.md"
-
-  # Chunking strategy
   chunking:
-    strategy: recursive    # recursive, character, token
     max_chunk_size: 500
 ```
+
+Every file the pattern matches is read as markdown. To load JSON, or to
+exclude files, leave `documents_path` out and call `load_from_directory()`,
+which takes its patterns from a `knowledge_base.yaml` in the directory: see
+[RAG ingestion](rag-ingestion.md).
 
 ---
 

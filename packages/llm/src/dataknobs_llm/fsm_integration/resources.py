@@ -113,8 +113,8 @@ class LLMResource(BaseResourceProvider):
     Attributes:
         CONFIG_KEYS: The settings read from ``**config``. Any other is
             refused, since a misspelt ``allowed_destinations`` would be no
-            limit. A subclass that reads more adds them:
-            ``CONFIG_KEYS = LLMResource.CONFIG_KEYS | {"my_setting"}``.
+            limit. A subclass that reads more adds them to its parent's, such as
+            ``CONFIG_KEYS = AsyncLLMResource.CONFIG_KEYS | {"my_setting"}``.
     """
 
     CONFIG_KEYS: ClassVar[frozenset[str]] = frozenset({"dimensions", "allowed_destinations"})

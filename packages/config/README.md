@@ -439,8 +439,8 @@ llm:
   temperature: 0.7
 
 knowledge_base:
-  chunk_size: 500
-  overlap: 50
+  chunking:
+    max_chunk_size: 500
 ```
 
 ### Child Configuration

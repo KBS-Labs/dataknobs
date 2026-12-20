@@ -55,7 +55,7 @@ they select a config and are not read. A setting only one vendor has goes in
 
 `LLMResource` and `AsyncLLMResource` refuse a setting they do not read in the
 same way. Their name for the address is `endpoint`. A subclass that reads more
-settings adds them to `CONFIG_KEYS`.
+settings adds them to its parent's `CONFIG_KEYS`.
 
 ### Which of the two entry points to use
 

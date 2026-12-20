@@ -142,25 +142,31 @@ result = fsm.process(data)
 Combine Bots, LLM, and Data packages:
 
 ```python
-from dataknobs_bots import BotRegistry
-from dataknobs_data.backends.postgres import SyncPostgresDatabase
-
-# Persistent storage for conversations
-db = SyncPostgresDatabase(connection_string="...")
+import asyncio
+from dataknobs_bots import BotContext, DynaBot
 
 # Configure bot with memory and RAG
 bot_config = {
-    "llm": {"provider": "openai", "model": "gpt-4"},
-    "memory": {"type": "vector", "db": db},
-    "knowledge_base": {"type": "elasticsearch", "index": "docs"}
+    "llm": {"provider": "ollama", "model": "gemma3:1b"},
+    # Conversations kept in a file; use "postgres" for a shared database
+    "conversation_storage": {"backend": "sqlite", "path": "conversations.db"},
+    "memory": {"type": "buffer", "max_messages": 20},
+    "knowledge_base": {
+        "enabled": True,
+        "documents_path": "./docs",
+        "vector_store": {"backend": "memory", "dimensions": 768},
+        "embedding_provider": "ollama",
+        "embedding_model": "nomic-embed-text",
+    },
 }
 
-registry = BotRegistry()
-registry.register("support", bot_config)
-bot = registry.get_bot("support")
+async def main():
+    bot = await DynaBot.from_config(bot_config)
+    context = BotContext(conversation_id="user123", client_id="support")
+    print(await bot.chat("How do I reset my password?", context))
+    await bot.close()
 
-# Multi-session conversations with persistence
-response = bot.chat("How do I reset my password?", session_id="user123")
+asyncio.run(main())
 ```
 
 ### Processing Text at Scale

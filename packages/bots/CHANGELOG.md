@@ -80,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The example bots' embedder settings work.** `assistant.yaml`,
   `research-agent.yaml` and the migration guide gave `embedding_provider` a
   whole resource, which failed when the bot was built; they now use `embedding`.
+- **`03_rag_chatbot.py` runs.** It indexed its documents with a method the
+  knowledge base does not have.
 
 - **A greeting is made as a turn is.** `DynaBot.greet()` took none of
   `chat()`'s settings, sent none of the bot's defaults (`default_temperature`

@@ -344,25 +344,18 @@ asyncio.run(main())
 ```python
 import asyncio
 from dataknobs_bots import DynaBot, BotContext
-from dataknobs_data import database_factory
 
 async def main():
-    # Knowledge base using factory
-    knowledge_base = database_factory.create(
-        backend="elasticsearch",
-        host="localhost:9200",
-        index="documentation",
-    )
-
     bot_config = {
         "llm": {"provider": "openai", "model": "gpt-4"},
         "conversation_storage": {"backend": "memory"},
         "memory": {"type": "buffer", "max_messages": 10},
-        "rag": {
+        "knowledge_base": {
             "enabled": True,
-            "knowledge_base": knowledge_base,
-            "top_k": 5,
-            "score_threshold": 0.7
+            "documents_path": "./docs",
+            "vector_store": {"backend": "memory", "dimensions": 768},
+            "embedding_provider": "ollama",
+            "embedding_model": "nomic-embed-text"
         },
         "system_prompt": "Answer questions using the provided documentation."
     }

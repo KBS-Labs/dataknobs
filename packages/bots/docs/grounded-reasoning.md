@@ -21,11 +21,13 @@ llm:
   model: llama3.2
 
 knowledge_base:
-  path: docs/
-  chunker:
-    strategy: markdown
+  documents_path: docs/
+  vector_store:
+    backend: memory
+    dimensions: 1024       # The width mxbai-embed-large produces
+  chunking:
     max_chunk_size: 800
-  embeddings:
+  embedding:
     provider: ollama
     model: mxbai-embed-large
 
