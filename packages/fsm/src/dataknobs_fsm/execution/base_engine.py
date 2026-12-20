@@ -44,7 +44,7 @@ class BaseExecutionEngine(ABC):
     def __init__(
         self,
         fsm: FSM,
-        strategy: "TraversalStrategy",
+        strategy: TraversalStrategy | None = None,
         selection_mode: TransitionSelectionMode = TransitionSelectionMode.HYBRID,
         max_retries: int = 3,
         retry_delay: float = 1.0,
@@ -53,20 +53,21 @@ class BaseExecutionEngine(ABC):
 
         Args:
             fsm: FSM instance to execute.
-            strategy: Traversal strategy to use.
+            strategy: Traversal strategy to use. Defaults to the one the FSM is
+                configured with, ``fsm.execution_strategy``.
             selection_mode: Transition selection mode.
             max_retries: Maximum retry attempts for failures.
             retry_delay: Delay between retries in seconds.
         """
         self.fsm = fsm
-        self.strategy = strategy
+        self.strategy = fsm.execution_strategy if strategy is None else strategy
         self.selection_mode = selection_mode
         self.max_retries = max_retries
         self.retry_delay = retry_delay
 
         # Initialize transition selector
         self.transition_selector = TransitionSelector(
-            mode=selection_mode, default_strategy=strategy
+            mode=selection_mode, default_strategy=self.strategy
         )
 
         # Execution statistics
@@ -74,6 +75,20 @@ class BaseExecutionEngine(ABC):
         self._transition_count = 0
         self._error_count = 0
         self._total_execution_time = 0.0
+
+    @property
+    def strategy(self) -> TraversalStrategy:
+        """The traversal strategy this engine chooses arcs with.
+
+        Assigning one takes a :class:`TraversalStrategy` or its value, and
+        refuses anything else with ``ValueError``. An unknown strategy would
+        otherwise choose arcs depth-first without saying so.
+        """
+        return self._strategy
+
+    @strategy.setter
+    def strategy(self, strategy: TraversalStrategy) -> None:
+        self._strategy = TraversalStrategy(strategy)
 
     def find_initial_state_common(self) -> str | None:
         """Find the initial state in the FSM (common logic).
@@ -142,9 +157,7 @@ class BaseExecutionEngine(ABC):
         Returns:
             Current network or None.
         """
-        return NetworkSelector.get_current_network(
-            self.fsm, context, enable_intelligent_selection=True
-        )
+        return NetworkSelector.get_current_network(self.fsm, context)
 
     def prepare_state_transform(
         self, state_def: Any, context: ExecutionContext

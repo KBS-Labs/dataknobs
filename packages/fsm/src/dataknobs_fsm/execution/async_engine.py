@@ -19,7 +19,6 @@ from dataknobs_fsm.core.modes import ProcessingMode
 from dataknobs_fsm.core.network import StateNetwork
 from dataknobs_fsm.execution.context import ExecutionContext
 from dataknobs_fsm.execution.common import (
-    NetworkSelector,
     TransitionSelectionMode,
     TraversalStrategy,
 )
@@ -48,7 +47,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
     def __init__(
         self,
         fsm: FSM,
-        strategy: TraversalStrategy = TraversalStrategy.DEPTH_FIRST,
+        strategy: TraversalStrategy | None = None,
         selection_mode: TransitionSelectionMode = TransitionSelectionMode.HYBRID,
         max_retries: int = 3,
         retry_delay: float = 1.0,
@@ -59,7 +58,8 @@ class AsyncExecutionEngine(BaseExecutionEngine):
 
         Args:
             fsm: FSM to execute.
-            strategy: Traversal strategy for execution.
+            strategy: Traversal strategy for execution. Defaults to the one the
+                FSM is configured with, ``fsm.execution_strategy``.
             selection_mode: Transition selection mode (strategy, scoring, or hybrid).
             max_retries: Maximum retry attempts for recoverable failures.
             retry_delay: Delay between retries in seconds.
@@ -1710,10 +1710,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
         Returns:
             Current network or None.
         """
-        # Use intelligent selection for async engine by default
-        return NetworkSelector.get_current_network(
-            self.fsm, context, enable_intelligent_selection=True
-        )
+        return self.get_current_network_common(context)
 
     def get_statistics(self) -> Dict[str, Any]:
         """Get execution statistics.

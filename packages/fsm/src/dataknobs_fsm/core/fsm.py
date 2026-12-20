@@ -122,7 +122,7 @@ Execution Engine:
     (:class:`~dataknobs_fsm.execution.async_engine.AsyncExecutionEngine`,
     created via ``get_async_engine()``). It supports concurrent state execution,
     efficient I/O handling, and the traversal strategies (DEPTH_FIRST,
-    BREADTH_FIRST, RESOURCE_OPTIMIZED, STREAM_OPTIMIZED).
+    BREADTH_FIRST, RESOURCE_OPTIMIZED).
 
     **Synchronous entry points** drive this one engine through an async→sync
     bridge rather than a parallel synchronous engine. Explicit-lifecycle objects
@@ -169,7 +169,7 @@ See Also:
 
 from typing import Any, Dict, List, Set, Tuple, Optional, TYPE_CHECKING
 
-from dataknobs_fsm.core.modes import ProcessingMode, TransactionMode
+from dataknobs_fsm.core.modes import ProcessingMode, TransactionMode, TraversalStrategy
 
 if TYPE_CHECKING:
     from dataknobs_common import SyncLoopBridge
@@ -313,6 +313,7 @@ class FSM:
         transaction_mode: TransactionMode = TransactionMode.NONE,
         description: str | None = None,
         resource_manager: Any | None = None,
+        execution_strategy: TraversalStrategy = TraversalStrategy.DEPTH_FIRST,
     ):
         """Initialize FSM.
 
@@ -321,11 +322,16 @@ class FSM:
             data_mode: Data processing mode.
             transaction_mode: Transaction handling mode.
             description: Optional FSM description.
+            resource_manager: Optional manager the FSM's resources are acquired
+                from.
+            execution_strategy: How an engine built for this FSM chooses
+                between arcs, unless the engine is given a strategy of its own.
         """
         self.name = name
         self.data_mode = data_mode
         self.transaction_mode = transaction_mode
         self.description = description
+        self.execution_strategy = TraversalStrategy(execution_strategy)
 
         # Networks
         self.networks: Dict[str, StateNetwork] = {}
@@ -534,6 +540,7 @@ class FSM:
             data_mode=self.data_mode,
             transaction_mode=self.transaction_mode,
             description=self.description,
+            execution_strategy=self.execution_strategy,
         )
 
         # Clone networks
@@ -561,6 +568,7 @@ class FSM:
             "description": self.description,
             "data_mode": self.data_mode.value,
             "transaction_mode": self.transaction_mode.value,
+            "execution_strategy": self.execution_strategy.value,
             "main_network": self.main_network_name,
             "networks": list(self.networks.keys()),
             "resource_requirements": {
@@ -587,6 +595,7 @@ class FSM:
             data_mode=ProcessingMode(data.get("data_mode", "single")),
             transaction_mode=TransactionMode(data.get("transaction_mode", "none")),
             description=data.get("description"),
+            execution_strategy=TraversalStrategy(data.get("execution_strategy", "depth_first")),
         )
 
         fsm.main_network_name = data.get("main_network")
@@ -808,11 +817,18 @@ class FSM:
             return network.get_arcs_from_state(state_name)
         return []
 
-    def get_async_engine(self, strategy: str | None = None) -> "AsyncExecutionEngine":
+    def get_async_engine(
+        self, strategy: TraversalStrategy | str | None = None
+    ) -> "AsyncExecutionEngine":
         """Get or create the async execution engine.
 
         Args:
-            strategy: Optional execution strategy override
+            strategy: Traversal strategy to set on the engine, as a
+                ``TraversalStrategy`` or its value. The engine is shared by
+                everything that runs this FSM through this method, so the
+                change holds until another is set. Leave it out to keep the
+                strategy the engine has, which starts as
+                ``execution_strategy``.
 
         Returns:
             AsyncExecutionEngine instance.
@@ -821,6 +837,9 @@ class FSM:
             from dataknobs_fsm.execution.async_engine import AsyncExecutionEngine
 
             self._async_engine = AsyncExecutionEngine(fsm=self)
+
+        if strategy is not None:
+            self._async_engine.strategy = TraversalStrategy(strategy)
 
         return self._async_engine
 

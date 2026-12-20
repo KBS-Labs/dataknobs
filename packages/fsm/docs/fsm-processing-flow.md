@@ -292,15 +292,17 @@ lambda state: state.data.get('status') == 'ready'
 
 #### Arc Selection Strategy
 
-The engine selects from valid arcs using a deterministic priority-based approach:
+The engine puts the valid arcs in order, then applies the FSM's
+[execution strategy](fsm-config-guide.md#execution-strategies):
 
 1. **Evaluate all outgoing arcs** from the current state
 2. **Filter to valid arcs** whose pre-test conditions pass
 3. **Sort by priority** (highest to lowest)
    - When priorities are equal, **definition order** is used as the tiebreaker
    - Arcs defined first in the configuration have higher precedence
-4. **Select the highest priority arc** with available resources
-5. **On downstream failure**: Fall back to the next priority valid arc
+4. **Select one by strategy**. `depth_first`, the default, takes the highest
+   priority arc. The other strategies have a preference of their own and use
+   this order to settle ties.
 
 **Priority Rules**:
 - Explicit `priority` values in arc configuration (default: 0)
@@ -308,11 +310,13 @@ The engine selects from valid arcs using a deterministic priority-based approach
 - When priorities are equal, arcs maintain their definition order
 - Definition order = the order arcs appear in the state's configuration
 
-This ensures predictable, deterministic behavior where the best available path is always taken, with automatic fallback to alternative paths if the primary choice leads to failure downstream.
+The choice is final. If the selected arc fails, or the run fails somewhere
+after it, the engine does not go back and try another arc. To route around a
+failure, record it in the data and test for it in an arc's condition.
 
 #### Transition Signal Override
 
-Before evaluating arc pre-test conditions, the engine checks for a `_transition_signal` key in `context.data`. This allows a transform function from a previous state to pre-select the next transition, bypassing normal arc evaluation.
+When an FSM is stepped through `AdvancedFSM`, each step checks, before evaluating arc pre-test conditions, for a `_transition_signal` key in `context.data`. This allows a transform function from a previous state to pre-select the next transition, bypassing normal arc evaluation.
 
 **How it works**:
 

@@ -643,7 +643,7 @@ def test_a_benchmark_leaves_the_executor_and_engine_as_it_found_them() -> None:
     executor.create_benchmark(
         items(2),
         [
-            {"name": "wide", "parallelism": 1, "batch_size": 1, "strategy": "BREADTH_FIRST"},
+            {"name": "wide", "parallelism": 1, "batch_size": 1, "strategy": "breadth_first"},
             {"name": "narrow", "parallelism": 2, "batch_size": 2},
         ],
     )

@@ -5,28 +5,21 @@
 
 This module provides shared logic used by the async execution engine and the
 base engine, including network selection, arc scoring, and transition
-selection strategies (``TraversalStrategy``, ``TransitionSelectionMode``). It
-is the lowest shared module, so it carries these primitives without importing
-the engines that consume them.
+selection (``TransitionSelector``, ``TransitionSelectionMode``). It is the
+lowest shared module, so it carries these primitives without importing the
+engines that consume them. ``TraversalStrategy`` is defined in
+``dataknobs_fsm.core.modes``, where the configuration schema can reach it too,
+and is importable from here.
 """
 
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from enum import Enum
 
 from dataknobs_fsm.core.arc import ArcDefinition
 from dataknobs_fsm.core.fsm import FSM, StateNetwork
-from dataknobs_fsm.core.modes import ProcessingMode
+from dataknobs_fsm.core.modes import TraversalStrategy
 from dataknobs_fsm.execution.context import ExecutionContext
-
-
-class TraversalStrategy(Enum):
-    """Execution traversal strategy."""
-
-    DEPTH_FIRST = "depth_first"
-    BREADTH_FIRST = "breadth_first"
-    RESOURCE_OPTIMIZED = "resource_optimized"
-    STREAM_OPTIMIZED = "stream_optimized"
 
 
 class TransitionSelectionMode(Enum):
@@ -38,106 +31,47 @@ class TransitionSelectionMode(Enum):
 
 
 class NetworkSelector:
-    """Common network selection logic for execution engines."""
+    """Which network an engine is running in."""
 
     @staticmethod
-    def get_current_network(
-        fsm: FSM, context: ExecutionContext, enable_intelligent_selection: bool = True
-    ) -> StateNetwork | None:
-        """Get the current network from context with intelligent selection.
+    def get_current_network(fsm: FSM, context: ExecutionContext) -> StateNetwork | None:
+        """The network ``context`` is currently in.
 
-        Network selection priority:
-        1. If network stack is not empty, use the top network
-        2. If a specific network is set in context metadata, use it
-        3. Use the main network if defined
-        4. If intelligent selection enabled, use context hints and data mode
-        5. Fall back to the first available network
+        The first of these that names a network the FSM has:
+
+        1. the top of the network stack, inside a pushed sub-network;
+        2. ``context.metadata["current_network"]``, a network name;
+        3. the FSM's main network.
+
+        ``FSM.add_network`` and ``FSM.remove_network`` keep a main network set
+        for as long as there is one to set. An FSM assembled without it falls
+        back to the first network that declares an initial state, then to the
+        first network.
 
         Args:
             fsm: The FSM instance.
             context: Execution context.
-            enable_intelligent_selection: Whether to use intelligent selection.
 
         Returns:
-            Current network or None.
+            Current network, or None if the FSM has no networks.
         """
-        # Priority 1: Check if we're in a pushed network (network stack)
         if context.network_stack:
             network_name = context.network_stack[-1][0]
             if network_name in fsm.networks:
                 return fsm.networks[network_name]
-            # Log warning if network not found but continue
-            if hasattr(context, "metadata"):
-                context.metadata["network_selection_warning"] = (
-                    f"Network '{network_name}' not found in stack"
-                )
+            context.metadata["network_selection_warning"] = (
+                f"Network '{network_name}' not found in stack"
+            )
 
-        # Priority 2: Check for explicitly set network in metadata
-        if hasattr(context, "metadata") and "current_network" in context.metadata:
-            network_name = context.metadata["current_network"]
-            if isinstance(network_name, str) and network_name in fsm.networks:
-                return fsm.networks[network_name]
+        named = context.metadata.get("current_network")
+        if isinstance(named, str) and named in fsm.networks:
+            return fsm.networks[named]
 
-        # Priority 3: Use main network if defined
-        main_network_ref = None
+        if fsm.main_network is not None:
+            return fsm.main_network
 
-        # Handle both wrapper and core FSM structures
-        if hasattr(fsm, "core_fsm"):
-            # This is a wrapper FSM
-            main_network_ref = fsm.core_fsm.main_network
-        else:
-            # This is a core FSM
-            main_network_ref = getattr(fsm, "main_network", None)
-
-        if main_network_ref:
-            # Handle direct network object
-            if hasattr(main_network_ref, "states"):
-                return main_network_ref
-            # Handle network name reference
-            elif isinstance(main_network_ref, str) and main_network_ref in fsm.networks:
-                return fsm.networks[main_network_ref]
-
-        # If intelligent selection is disabled, just return first network
-        if not enable_intelligent_selection:
-            if fsm.networks:
-                return next(iter(fsm.networks.values()))
-            return None
-
-        # Priority 4: Select based on context hints
-        # Check if there's a preferred network type in metadata
-        if hasattr(context, "metadata"):
-            network_type = context.metadata.get("preferred_network_type")
-            if network_type:
-                # Find networks matching the type
-                for network in fsm.networks.values():
-                    if hasattr(network, "type") and network.type == network_type:
-                        return network
-
-        # Priority 5: Use data mode to select appropriate network
-        if hasattr(context, "data_mode"):
-            # Map processing modes to network name patterns
-            mode_to_pattern = {
-                ProcessingMode.BATCH: ["batch", "parallel", "bulk"],
-                ProcessingMode.STREAM: ["stream", "flow", "pipeline"],
-                ProcessingMode.SINGLE: ["main", "default", "single"],
-            }
-
-            patterns = mode_to_pattern.get(context.data_mode, [])
-            for pattern in patterns:
-                for name, network in fsm.networks.items():
-                    if pattern in name.lower():
-                        return network
-
-        # Priority 6: Fallback to first network with initial state
-        for network in fsm.networks.values():
-            if hasattr(network, "initial_state") and network.initial_state:
-                return network
-
-        # Final fallback: Return first available network
-        if fsm.networks:
-            return next(iter(fsm.networks.values()))
-
-        return None
+        networks = list(fsm.networks.values())
+        return next((n for n in networks if n.initial_states), networks[0] if networks else None)
 
 
 class ArcScorer:
@@ -148,7 +82,6 @@ class ArcScorer:
         arc: ArcDefinition,
         context: ExecutionContext,
         source_state: str,
-        include_resource_check: bool = True,
         include_history: bool = True,
         include_load_balancing: bool = True,
     ) -> float:
@@ -156,15 +89,21 @@ class ArcScorer:
 
         Factors considered:
         1. Arc priority (higher priority = higher score)
-        2. Resource availability (available resources = bonus)
-        3. Historical success rate (higher success = higher score)
-        4. Load balancing (frequently used = penalty)
-        5. Deterministic preference (deterministic = bonus)
+        2. Historical success rate (higher success = higher score)
+        3. Load balancing (frequently used = penalty)
+
+        The success rate is the caller's to supply: nothing in this package
+        records one. Put ``{"success_rate": <0.0 to 1.0>}`` in
+        ``context.metadata`` under ``arc_<source>_<target>_stats``. An arc with
+        no entry scores nothing for this factor.
+
+        Use counts are kept by :meth:`update_arc_usage`, under
+        ``arc_<source>_<target>_usage``.
 
         Args:
             arc: The arc to score.
             context: Execution context.
-            include_resource_check: Whether to include resource availability.
+            source_state: The state the arc leaves.
             include_history: Whether to include historical success rate.
             include_load_balancing: Whether to include load balancing.
 
@@ -174,20 +113,9 @@ class ArcScorer:
         score = 0.0
 
         # Factor 1: Base priority (weighted heavily)
-        priority = getattr(arc, "priority", 0)
-        score += priority * 1000  # High weight for explicit priority
+        score += arc.priority * 1000  # High weight for explicit priority
 
-        # Factor 2: Resource availability
-        if include_resource_check and hasattr(arc, "resources") and arc.resources:
-            # Check if required resources are available
-            resources_available = all(
-                res in context.resources and context.resources[res].status == "available"
-                for res in arc.resources
-            )
-            if resources_available:
-                score += 100  # Bonus for available resources
-
-        # Factor 3: Historical success rate from metadata
+        # Factor 2: Historical success rate from metadata
         if include_history:
             arc_key = f"arc_{source_state}_{arc.target_state}_stats"
             if arc_key in context.metadata:
@@ -195,17 +123,13 @@ class ArcScorer:
                 success_rate = stats.get("success_rate", 0.5)
                 score += success_rate * 50  # Weight by success rate
 
-        # Factor 4: Load balancing - penalize frequently used arcs
+        # Factor 3: Load balancing - penalize frequently used arcs
         if include_load_balancing:
             usage_key = f"arc_{source_state}_{arc.target_state}_usage"
             if usage_key in context.metadata:
                 usage_count = context.metadata[usage_key]
                 # Logarithmic penalty for overuse
                 score -= math.log(usage_count + 1) * 10
-
-        # Factor 5: Prefer deterministic arcs over non-deterministic
-        if hasattr(arc, "is_deterministic") and arc.is_deterministic:
-            score += 25
 
         return score
 
@@ -228,7 +152,7 @@ class TransitionSelector:
     def __init__(
         self,
         mode: TransitionSelectionMode = TransitionSelectionMode.HYBRID,
-        default_strategy: Optional["TraversalStrategy"] = None,
+        default_strategy: TraversalStrategy | None = None,
     ):
         """Initialize transition selector.
 
@@ -243,7 +167,7 @@ class TransitionSelector:
         self,
         available: List[ArcDefinition],
         context: ExecutionContext,
-        strategy: Optional["TraversalStrategy"] = None,
+        strategy: TraversalStrategy | None = None,
     ) -> ArcDefinition | None:
         """Select which transition to take from available options.
 
@@ -284,7 +208,7 @@ class TransitionSelector:
         self,
         available: List[ArcDefinition],
         context: ExecutionContext,
-        strategy: Optional["TraversalStrategy"],
+        strategy: TraversalStrategy | None,
     ) -> ArcDefinition | None:
         """Select transition based on traversal strategy.
 
@@ -312,28 +236,10 @@ class TransitionSelector:
                 selected = available[0]
 
         elif strategy == TraversalStrategy.RESOURCE_OPTIMIZED:
-            # Choose transition with least resource requirements
-            best_arc = None
-            min_resources = float("inf")
+            # Distinct names: two roles bound to one resource acquire it once.
+            # ``min`` keeps the first of equals, which is the higher priority.
+            selected = min(available, key=lambda arc: len(set(arc.required_resources.values())))
 
-            for arc in available:
-                resource_count = (
-                    len(arc.resource_requirements) if hasattr(arc, "resource_requirements") else 0
-                )
-                if resource_count < min_resources:
-                    min_resources = resource_count
-                    best_arc = arc
-
-            selected = best_arc or available[0]
-
-        elif strategy == TraversalStrategy.STREAM_OPTIMIZED:
-            # Prefer transitions that support streaming
-            for arc in available:
-                if hasattr(arc, "supports_streaming") and arc.supports_streaming:
-                    selected = arc
-                    break
-            if not selected:
-                selected = available[0]
         else:
             # Default to first available
             selected = available[0]
@@ -374,7 +280,7 @@ class TransitionSelector:
             # Use round-robin selection for tied arcs
             state_name = context.current_state or ""
             round_robin_key = f"state_{state_name}_round_robin"
-            current_index = context.metadata.get(round_robin_key, 0)
+            current_index: int = context.metadata.get(round_robin_key, 0)
             selected_arc = tied_arcs[current_index % len(tied_arcs)]
             context.metadata[round_robin_key] = current_index + 1
         else:
@@ -397,7 +303,7 @@ def extract_metrics_from_context(context: ExecutionContext) -> Dict[str, Any]:
     Returns:
         Dictionary of metrics.
     """
-    metrics = {}
+    metrics: Dict[str, Any] = {}
 
     # Extract arc usage statistics
     arc_metrics = {}

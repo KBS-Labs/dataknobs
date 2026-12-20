@@ -23,6 +23,7 @@ from dataknobs_config import deep_merge
 
 from dataknobs_fsm.core.arc import DataIsolationMode
 from dataknobs_fsm.core.data_modes import DataHandlingMode
+from dataknobs_fsm.core.modes import TraversalStrategy
 from dataknobs_fsm.functions.base import ResourceConfig as RuntimeResourceConfig
 
 logger = logging.getLogger(__name__)
@@ -40,13 +41,8 @@ class ResourceType(str, Enum):
     CUSTOM = "custom"
 
 
-class ExecutionStrategy(str, Enum):
-    """Available execution strategies."""
-
-    DEPTH_FIRST = "depth_first"
-    BREADTH_FIRST = "breadth_first"
-    RESOURCE_OPTIMIZED = "resource_optimized"
-    STREAM_OPTIMIZED = "stream_optimized"
+ExecutionStrategy = TraversalStrategy
+"""The values ``execution_strategy`` takes: the engine's own, under this module's name."""
 
 
 class _StrictModel(BaseModel):
@@ -314,6 +310,21 @@ class FSMConfig(_StrictModel):
     # Metadata
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("execution_strategy", mode="before")
+    @classmethod
+    def _refuse_removed_stream_optimized(cls, value: Any) -> Any:
+        """Say what to write in place of a strategy that was removed.
+
+        ``stream_optimized`` preferred arcs that support streaming, a property
+        no arc has, so it ran depth-first.
+        """
+        if value == "stream_optimized":
+            raise ValueError(
+                "'stream_optimized' was removed: no arc declares whether it streams, so it "
+                "chose arcs exactly as 'depth_first' does. Use 'depth_first' to keep that."
+            )
+        return value
+
     @model_validator(mode="before")
     @classmethod
     def _warn_and_drop_removed_transaction_key(cls, data: Any) -> Any:
@@ -426,7 +437,7 @@ TEMPLATES: Dict[UseCaseTemplate, Dict[str, Any]] = {
         "data_mode": {
             "default": DataHandlingMode.REFERENCE,
         },
-        "execution_strategy": ExecutionStrategy.STREAM_OPTIMIZED,
+        "execution_strategy": ExecutionStrategy.DEPTH_FIRST,
     },
     UseCaseTemplate.API_ORCHESTRATION: {
         "data_mode": {
@@ -450,7 +461,7 @@ TEMPLATES: Dict[UseCaseTemplate, Dict[str, Any]] = {
         "data_mode": {
             "default": DataHandlingMode.REFERENCE,
         },
-        "execution_strategy": ExecutionStrategy.STREAM_OPTIMIZED,
+        "execution_strategy": ExecutionStrategy.DEPTH_FIRST,
     },
 }
 

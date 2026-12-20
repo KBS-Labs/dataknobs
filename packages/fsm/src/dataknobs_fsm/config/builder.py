@@ -240,6 +240,7 @@ class FSMBuilder:
             transaction_mode=transaction_mode,
             description=config.description,
             resource_manager=self._resource_manager,
+            execution_strategy=config.execution_strategy,
         )
 
         # Store config in FSM for reference

@@ -1,638 +1,277 @@
-"""Tests for execution/common.py module."""
+"""Selecting a network, scoring an arc and choosing a transition.
+
+Every object here is the real one. A stand-in that answers to any attribute is
+how rules reading attributes no arc and no network has came to have passing
+tests.
+"""
+
+from typing import Any
 
 import pytest
-from unittest.mock import Mock, patch
+
+from dataknobs_fsm.core.arc import ArcDefinition
+from dataknobs_fsm.core.fsm import FSM
+from dataknobs_fsm.core.modes import ProcessingMode
+from dataknobs_fsm.core.network import StateNetwork
+from dataknobs_fsm.core.state import StateDefinition
 from dataknobs_fsm.execution.common import (
-    NetworkSelector,
     ArcScorer,
-    TransitionSelector,
+    NetworkSelector,
     TransitionSelectionMode,
+    TransitionSelector,
+    TraversalStrategy,
     extract_metrics_from_context,
 )
-from dataknobs_fsm.core.modes import ProcessingMode
-from dataknobs_fsm.execution.common import TraversalStrategy
+from dataknobs_fsm.execution.context import ExecutionContext
+
+
+def _network(name: str, *, initial: bool = True) -> StateNetwork:
+    network = StateNetwork(name)
+    network.add_state(StateDefinition(name=f"{name}_state"), initial=initial)
+    return network
+
+
+def _fsm(*networks: StateNetwork, main: str | None = None) -> FSM:
+    fsm = FSM("test")
+    for network in networks:
+        fsm.add_network(network, is_main=network.name == main)
+    return fsm
+
+
+def _fsm_without_a_main_network(*networks: StateNetwork) -> FSM:
+    """``add_network`` always leaves a main network set; this clears it."""
+    fsm = _fsm(*networks)
+    fsm.main_network_name = None
+    return fsm
+
+
+def _context(state: str = "state1", **metadata: Any) -> ExecutionContext:
+    context = ExecutionContext()
+    context.set_state(state)
+    context.metadata.update(metadata)
+    return context
 
 
 class TestNetworkSelector:
-    """Tests for NetworkSelector class."""
+    """Which network the engine is in."""
 
-    def test_get_current_network_from_stack(self):
-        """Test network selection from network stack."""
-        fsm = Mock()
-        fsm.networks = {"network1": Mock(name="network1"), "network2": Mock(name="network2")}
+    def test_the_top_of_the_stack_wins(self) -> None:
+        fsm = _fsm(_network("one"), _network("two"), main="one")
+        context = _context(current_network="one")
+        context.push_network("two", "return_state")
 
-        context = Mock()
-        context.network_stack = [("network2", "return_state")]
-        context.metadata = {}
+        assert NetworkSelector.get_current_network(fsm, context) is fsm.networks["two"]
 
-        network = NetworkSelector.get_current_network(fsm, context)
-        assert network == fsm.networks["network2"]
+    def test_a_named_network_wins_over_the_main_one(self) -> None:
+        fsm = _fsm(_network("one"), _network("two"), main="one")
 
-    def test_get_current_network_from_metadata(self):
-        """Test network selection from context metadata."""
-        fsm = Mock()
-        fsm.networks = {"network1": Mock(name="network1"), "network2": Mock(name="network2")}
+        current = NetworkSelector.get_current_network(fsm, _context(current_network="two"))
 
-        context = Mock()
-        context.network_stack = []
-        context.metadata = {"current_network": "network1"}
+        assert current is fsm.networks["two"]
 
-        network = NetworkSelector.get_current_network(fsm, context)
-        assert network == fsm.networks["network1"]
+    def test_the_main_network_otherwise(self) -> None:
+        fsm = _fsm(_network("one"), _network("two"), main="two")
 
-    def test_get_current_network_main_network_core_fsm(self):
-        """Test network selection using main_network from core FSM."""
-        network1 = Mock(name="network1")
-        network1.states = {"state1": Mock()}
+        assert NetworkSelector.get_current_network(fsm, _context()) is fsm.networks["two"]
 
-        fsm = Mock()
-        fsm.networks = {"network1": network1}
-        fsm.main_network = "network1"
-        del fsm.core_fsm  # Ensure it's treated as core FSM
+    def test_a_network_is_not_chosen_for_what_it_is_called(self) -> None:
+        """A run's data mode does not move it off the main network."""
+        fsm = _fsm(_network("one"), _network("batch_network"), main="one")
+        context = ExecutionContext(data_mode=ProcessingMode.BATCH)
 
-        context = Mock()
-        context.network_stack = []
-        context.metadata = {}
+        assert NetworkSelector.get_current_network(fsm, context) is fsm.networks["one"]
 
-        network = NetworkSelector.get_current_network(fsm, context)
-        assert network == network1
+    def test_with_no_main_network_one_that_can_be_entered_is_used(self) -> None:
+        fsm = _fsm_without_a_main_network(_network("one", initial=False), _network("two"))
 
-    def test_get_current_network_main_network_wrapper_fsm(self):
-        """Test network selection using main_network from wrapper FSM."""
-        network1 = Mock(name="network1")
-        network1.states = {"state1": Mock()}
+        assert NetworkSelector.get_current_network(fsm, _context()) is fsm.networks["two"]
 
-        core_fsm = Mock()
-        core_fsm.main_network = "network1"
-
-        fsm = Mock()
-        fsm.core_fsm = core_fsm
-        fsm.networks = {"network1": network1}
-
-        context = Mock()
-        context.network_stack = []
-        context.metadata = {}
-
-        network = NetworkSelector.get_current_network(fsm, context)
-        assert network == network1
-
-    def test_get_current_network_intelligent_selection_disabled(self):
-        """Test network selection with intelligent selection disabled."""
-        network1 = Mock(name="network1")
-        network2 = Mock(name="network2")
-
-        fsm = Mock()
-        fsm.networks = {"network1": network1, "network2": network2}
-        del fsm.core_fsm
-        fsm.main_network = None
-
-        context = Mock()
-        context.network_stack = []
-        context.metadata = {}
-
-        network = NetworkSelector.get_current_network(
-            fsm, context, enable_intelligent_selection=False
+    def test_with_none_that_can_be_entered_the_first_is_used(self) -> None:
+        fsm = _fsm_without_a_main_network(
+            _network("one", initial=False), _network("two", initial=False)
         )
-        assert network in [network1, network2]  # Should return first network
 
-    def test_get_current_network_by_type_preference(self):
-        """Test network selection by preferred network type."""
-        network1 = Mock(name="network1")
-        network1.type = "batch"
-        network2 = Mock(name="network2")
-        network2.type = "stream"
+        assert NetworkSelector.get_current_network(fsm, _context()) is fsm.networks["one"]
 
-        fsm = Mock()
-        fsm.networks = {"network1": network1, "network2": network2}
-        del fsm.core_fsm
-        fsm.main_network = None
+    def test_an_fsm_with_no_networks_has_no_current_one(self) -> None:
+        assert NetworkSelector.get_current_network(FSM("empty"), _context()) is None
 
-        context = Mock()
-        context.network_stack = []
-        context.metadata = {"preferred_network_type": "stream"}
+    def test_an_unknown_network_on_the_stack_is_recorded(self) -> None:
+        fsm = _fsm(_network("one"))
+        context = _context()
+        context.push_network("missing_network", "return_state")
 
-        network = NetworkSelector.get_current_network(fsm, context)
-        assert network == network2
-
-    def test_get_current_network_by_data_mode_batch(self):
-        """Test network selection based on batch data mode."""
-        batch_network = Mock(name="batch_network")
-        other_network = Mock(name="other_network")
-
-        fsm = Mock()
-        fsm.networks = {"batch_network": batch_network, "other_network": other_network}
-        del fsm.core_fsm
-        fsm.main_network = None
-
-        context = Mock()
-        context.network_stack = []
-        context.metadata = {}
-        context.data_mode = ProcessingMode.BATCH
-
-        network = NetworkSelector.get_current_network(fsm, context)
-        assert network == batch_network
-
-    def test_get_current_network_by_data_mode_stream(self):
-        """Test network selection based on stream data mode."""
-        stream_network = Mock(name="stream_processing")
-        other_network = Mock(name="other_network")
-
-        fsm = Mock()
-        fsm.networks = {"stream_processing": stream_network, "other_network": other_network}
-        del fsm.core_fsm
-        fsm.main_network = None
-
-        context = Mock()
-        context.network_stack = []
-        context.metadata = {}
-        context.data_mode = ProcessingMode.STREAM
-
-        network = NetworkSelector.get_current_network(fsm, context)
-        assert network == stream_network
-
-    def test_get_current_network_fallback_to_initial_state(self):
-        """Test network selection fallback to network with initial state."""
-        network1 = Mock(name="network1")
-        network1.initial_state = None
-        network2 = Mock(name="network2")
-        network2.initial_state = "start"
-
-        fsm = Mock()
-        fsm.networks = {"network1": network1, "network2": network2}
-        del fsm.core_fsm
-        fsm.main_network = None
-
-        context = Mock()
-        context.network_stack = []
-        context.metadata = {}
-        del context.data_mode
-
-        network = NetworkSelector.get_current_network(fsm, context)
-        assert network == network2
-
-    def test_get_current_network_empty_fsm(self):
-        """Test network selection with empty FSM."""
-        fsm = Mock()
-        fsm.networks = {}
-        del fsm.core_fsm
-        fsm.main_network = None
-
-        context = Mock()
-        context.network_stack = []
-        context.metadata = {}
-
-        network = NetworkSelector.get_current_network(fsm, context)
-        assert network is None
-
-    def test_get_current_network_warning_on_missing_stack_network(self):
-        """Test warning is added when network in stack is not found."""
-        fsm = Mock()
-        fsm.networks = {"network1": Mock()}
-
-        context = Mock()
-        context.network_stack = [("missing_network", "return_state")]
-        context.metadata = {}
-
-        NetworkSelector.get_current_network(fsm, context)
-        assert "network_selection_warning" in context.metadata
+        assert NetworkSelector.get_current_network(fsm, context) is fsm.networks["one"]
         assert "missing_network" in context.metadata["network_selection_warning"]
 
 
 class TestArcScorer:
-    """Tests for ArcScorer class."""
+    """What an arc scores."""
 
-    def test_score_arc_basic_priority(self):
-        """Test arc scoring with basic priority."""
-        arc = Mock()
-        arc.priority = 5
-        arc.target_state = "state2"
-        del arc.resources
-        del arc.is_deterministic
+    def test_priority(self) -> None:
+        arc = ArcDefinition(target_state="state2", priority=5)
 
-        context = Mock()
-        context.metadata = {}
-        context.resources = {}
+        assert ArcScorer.score_arc(arc, _context(), "state1") == 5000
 
-        score = ArcScorer.score_arc(arc, context, "state1")
-        assert score == 5000  # priority * 1000
+    def test_needing_resources_scores_nothing_either_way(self) -> None:
+        arc = ArcDefinition(target_state="state2", required_resources={"database": "db"})
 
-    def test_score_arc_with_resources_available(self):
-        """Test arc scoring with available resources."""
-        arc = Mock()
-        arc.priority = 0
-        arc.target_state = "state2"
-        arc.resources = ["resource1", "resource2"]
-        del arc.is_deterministic
+        assert ArcScorer.score_arc(arc, _context(), "state1") == 0
 
-        resource1 = Mock()
-        resource1.status = "available"
-        resource2 = Mock()
-        resource2.status = "available"
+    def test_a_supplied_success_rate(self) -> None:
+        arc = ArcDefinition(target_state="state2")
+        context = _context(arc_state1_state2_stats={"success_rate": 0.8})
 
-        context = Mock()
-        context.metadata = {}
-        context.resources = {"resource1": resource1, "resource2": resource2}
+        assert ArcScorer.score_arc(arc, context, "state1") == 40
+        assert ArcScorer.score_arc(arc, context, "state1", include_history=False) == 0
 
-        score = ArcScorer.score_arc(arc, context, "state1")
-        assert score == 100  # resource bonus
+    def test_use_counts_against_it(self) -> None:
+        arc = ArcDefinition(target_state="state2")
+        context = _context(arc_state1_state2_usage=10)
 
-    def test_score_arc_with_resources_unavailable(self):
-        """Test arc scoring with unavailable resources."""
-        arc = Mock()
-        arc.priority = 0
-        arc.target_state = "state2"
-        arc.resources = ["resource1"]
-        del arc.is_deterministic
+        # -log(11) * 10
+        assert ArcScorer.score_arc(arc, context, "state1") == pytest.approx(-23.978, rel=0.01)
+        assert ArcScorer.score_arc(arc, context, "state1", include_load_balancing=False) == 0
 
-        resource1 = Mock()
-        resource1.status = "busy"
+    def test_every_factor_together(self) -> None:
+        arc = ArcDefinition(target_state="state2", priority=2)
+        context = _context(arc_state1_state2_stats={"success_rate": 0.6}, arc_state1_state2_usage=5)
 
-        context = Mock()
-        context.metadata = {}
-        context.resources = {"resource1": resource1}
+        # priority (2000) + history (30) - usage (log(6) * 10)
+        assert ArcScorer.score_arc(arc, context, "state1") == pytest.approx(2012.08, abs=0.01)
 
-        score = ArcScorer.score_arc(arc, context, "state1")
-        assert score == 0  # no resource bonus
-
-    def test_score_arc_with_history(self):
-        """Test arc scoring with historical success rate."""
-        arc = Mock()
-        arc.priority = 0
-        arc.target_state = "state2"
-        del arc.resources
-        del arc.is_deterministic
-
-        context = Mock()
-        context.metadata = {"arc_state1_state2_stats": {"success_rate": 0.8}}
-        context.resources = {}
-
-        score = ArcScorer.score_arc(arc, context, "state1")
-        assert score == 40  # 0.8 * 50
-
-    def test_score_arc_with_load_balancing(self):
-        """Test arc scoring with load balancing penalty."""
-        arc = Mock()
-        arc.priority = 0
-        arc.target_state = "state2"
-        del arc.resources
-        del arc.is_deterministic
-
-        context = Mock()
-        context.metadata = {"arc_state1_state2_usage": 10}
-        context.resources = {}
-
-        score = ArcScorer.score_arc(arc, context, "state1")
-        # Score should be negative due to usage penalty
-        assert score < 0
-        assert score == pytest.approx(-23.978, rel=0.01)  # -log(11) * 10
-
-    def test_score_arc_deterministic_bonus(self):
-        """Test arc scoring with deterministic bonus."""
-        arc = Mock()
-        arc.priority = 0
-        arc.target_state = "state2"
-        arc.is_deterministic = True
-        del arc.resources
-
-        context = Mock()
-        context.metadata = {}
-        context.resources = {}
-
-        score = ArcScorer.score_arc(arc, context, "state1")
-        assert score == 25  # deterministic bonus
-
-    def test_score_arc_all_factors(self):
-        """Test arc scoring with all factors combined."""
-        arc = Mock()
-        arc.priority = 2
-        arc.target_state = "state2"
-        arc.resources = ["resource1"]
-        arc.is_deterministic = True
-
-        resource1 = Mock()
-        resource1.status = "available"
-
-        context = Mock()
-        context.metadata = {
-            "arc_state1_state2_stats": {"success_rate": 0.6},
-            "arc_state1_state2_usage": 5,
-        }
-        context.resources = {"resource1": resource1}
-
-        score = ArcScorer.score_arc(arc, context, "state1")
-        # priority(2000) + resources(100) + history(30) + deterministic(25) - usage(~17.9)
-        assert score == pytest.approx(2137.08, rel=0.01)
-
-    def test_update_arc_usage_new_arc(self):
-        """Test updating arc usage for new arc."""
-        arc = Mock()
-        arc.target_state = "state2"
-
-        context = Mock()
-        context.metadata = {}
+    def test_a_use_is_counted(self) -> None:
+        arc = ArcDefinition(target_state="state2")
+        context = _context()
 
         ArcScorer.update_arc_usage(arc, context, "state1")
-        assert context.metadata["arc_state1_state2_usage"] == 1
-
-    def test_update_arc_usage_existing_arc(self):
-        """Test updating arc usage for existing arc."""
-        arc = Mock()
-        arc.target_state = "state2"
-
-        context = Mock()
-        context.metadata = {"arc_state1_state2_usage": 5}
-
         ArcScorer.update_arc_usage(arc, context, "state1")
-        assert context.metadata["arc_state1_state2_usage"] == 6
+
+        assert context.metadata["arc_state1_state2_usage"] == 2
 
 
 class TestTransitionSelector:
-    """Tests for TransitionSelector class."""
+    """Which of the available arcs is taken."""
 
-    def test_select_transition_empty_list(self):
-        """Test transition selection with empty list."""
-        selector = TransitionSelector()
-        context = Mock()
+    def test_nothing_available(self) -> None:
+        assert TransitionSelector().select_transition([], _context()) is None
 
-        result = selector.select_transition([], context)
-        assert result is None
+    def test_a_single_option_is_taken_and_counted(self) -> None:
+        arc = ArcDefinition(target_state="state2")
+        context = _context()
 
-    def test_select_transition_single_option(self):
-        """Test transition selection with single option."""
-        selector = TransitionSelector()
-        arc = Mock()
-        arc.target_state = "state2"
+        assert TransitionSelector().select_transition([arc], context) is arc
+        assert context.metadata["arc_state1_state2_usage"] == 1
 
-        context = Mock()
-        context.current_state = "state1"
-        context.metadata = {}
-
-        result = selector.select_transition([arc], context)
-        assert result == arc
-        assert "arc_state1_state2_usage" in context.metadata
-
-    def test_select_transition_strategy_based_depth_first(self):
-        """Test strategy-based selection with depth-first."""
+    def test_depth_first_takes_the_first(self) -> None:
+        first, second = ArcDefinition(target_state="a"), ArcDefinition(target_state="b")
         selector = TransitionSelector(
-            mode=TransitionSelectionMode.STRATEGY_BASED,
-            default_strategy=TraversalStrategy.DEPTH_FIRST,
+            TransitionSelectionMode.STRATEGY_BASED, TraversalStrategy.DEPTH_FIRST
         )
 
-        arc1 = Mock()
-        arc1.target_state = "state2"
-        arc2 = Mock()
-        arc2.target_state = "state3"
+        assert selector.select_transition([first, second], _context()) is first
 
-        context = Mock()
-        context.current_state = "state1"
-        context.metadata = {}
-        context.state_history = []
+    def test_breadth_first_prefers_a_state_not_visited(self) -> None:
+        first, second = ArcDefinition(target_state="visited"), ArcDefinition(target_state="new")
+        context = _context("visited")
+        context.set_state("state1")
+        selector = TransitionSelector(TransitionSelectionMode.STRATEGY_BASED)
 
-        result = selector.select_transition([arc1, arc2], context)
-        assert result == arc1  # First arc in depth-first
-
-    def test_select_transition_strategy_based_breadth_first(self):
-        """Test strategy-based selection with breadth-first."""
-        selector = TransitionSelector(mode=TransitionSelectionMode.STRATEGY_BASED)
-
-        arc1 = Mock()
-        arc1.target_state = "visited_state"
-        arc2 = Mock()
-        arc2.target_state = "unvisited_state"
-
-        context = Mock()
-        context.current_state = "state1"
-        context.metadata = {}
-        context.state_history = ["visited_state"]
-
-        result = selector.select_transition(
-            [arc1, arc2], context, strategy=TraversalStrategy.BREADTH_FIRST
+        taken = selector.select_transition(
+            [first, second], context, strategy=TraversalStrategy.BREADTH_FIRST
         )
-        assert result == arc2  # Unvisited state preferred
 
-    def test_select_transition_strategy_resource_optimized(self):
-        """Test strategy-based selection with resource optimization."""
-        selector = TransitionSelector(mode=TransitionSelectionMode.STRATEGY_BASED)
+        assert taken is second
 
-        arc1 = Mock()
-        arc1.target_state = "state2"
-        arc1.resource_requirements = ["r1", "r2", "r3"]
+    @pytest.mark.parametrize(
+        ("first", "second", "expected"),
+        [
+            ({"a": "r1", "b": "r2"}, {"a": "r1"}, "second"),
+            ({"a": "r1"}, {}, "second"),
+            # One resource under two roles is acquired once.
+            ({"a": "r1", "b": "r1"}, {"a": "r1", "b": "r2"}, "first"),
+            # Equal needs leave the offered order, highest priority first.
+            ({"a": "r1"}, {"a": "r2"}, "first"),
+        ],
+    )
+    def test_resource_optimized_takes_the_fewest_resources(
+        self, first: dict[str, str], second: dict[str, str], expected: str
+    ) -> None:
+        arcs = [
+            ArcDefinition(target_state="first", required_resources=first),
+            ArcDefinition(target_state="second", required_resources=second),
+        ]
+        selector = TransitionSelector(TransitionSelectionMode.STRATEGY_BASED)
 
-        arc2 = Mock()
-        arc2.target_state = "state3"
-        arc2.resource_requirements = ["r1"]
-
-        context = Mock()
-        context.current_state = "state1"
-        context.metadata = {}
-
-        result = selector.select_transition(
-            [arc1, arc2], context, strategy=TraversalStrategy.RESOURCE_OPTIMIZED
+        taken = selector.select_transition(
+            arcs, _context(), strategy=TraversalStrategy.RESOURCE_OPTIMIZED
         )
-        assert result == arc2  # Fewer resources required
 
-    def test_select_transition_strategy_stream_optimized(self):
-        """Test strategy-based selection with stream optimization."""
-        selector = TransitionSelector(mode=TransitionSelectionMode.STRATEGY_BASED)
+        assert taken is not None
+        assert taken.target_state == expected
 
-        arc1 = Mock()
-        arc1.target_state = "state2"
-        arc1.supports_streaming = False
+    def test_scoring_takes_the_highest_score(self) -> None:
+        low = ArcDefinition(target_state="a", priority=1)
+        high = ArcDefinition(target_state="b", priority=5)
+        selector = TransitionSelector(TransitionSelectionMode.PRIORITY_SCORING)
 
-        arc2 = Mock()
-        arc2.target_state = "state3"
-        arc2.supports_streaming = True
+        assert selector.select_transition([low, high], _context()) is high
 
-        context = Mock()
-        context.current_state = "state1"
-        context.metadata = {}
+    def test_scoring_shares_use_between_equals(self) -> None:
+        arcs = [ArcDefinition(target_state=name) for name in ("a", "b")]
+        selector = TransitionSelector(TransitionSelectionMode.PRIORITY_SCORING)
+        context = _context()
 
-        result = selector.select_transition(
-            [arc1, arc2], context, strategy=TraversalStrategy.STREAM_OPTIMIZED
+        for _ in range(6):
+            selector.select_transition(arcs, context)
+
+        assert context.metadata["arc_state1_a_usage"] == 3
+        assert context.metadata["arc_state1_b_usage"] == 3
+
+    def test_scoring_takes_turns_between_arcs_whose_scores_stay_tied(self) -> None:
+        """Two arcs to one state share a use count, so only the turn parts them."""
+        arcs = [ArcDefinition(target_state="a", pre_test=name) for name in ("one", "two")]
+        selector = TransitionSelector(TransitionSelectionMode.PRIORITY_SCORING)
+        context = _context()
+
+        taken = [selector.select_transition(arcs, context) for _ in range(4)]
+
+        assert [arc.pre_test for arc in taken if arc] == ["one", "two", "one", "two"]
+        assert context.metadata["state_state1_round_robin"] == 4
+
+    def test_hybrid_uses_a_strategy_when_there_is_one(self) -> None:
+        low = ArcDefinition(target_state="a", priority=1)
+        high = ArcDefinition(target_state="b", priority=5)
+        selector = TransitionSelector(TransitionSelectionMode.HYBRID)
+
+        by_strategy = selector.select_transition(
+            [low, high], _context(), strategy=TraversalStrategy.DEPTH_FIRST
         )
-        assert result == arc2  # Streaming support preferred
 
-    def test_select_transition_scoring_based(self):
-        """Test scoring-based selection."""
-        selector = TransitionSelector(mode=TransitionSelectionMode.PRIORITY_SCORING)
-
-        arc1 = Mock()
-        arc1.priority = 1
-        arc1.target_state = "state2"
-        del arc1.resources
-        del arc1.is_deterministic
-
-        arc2 = Mock()
-        arc2.priority = 5
-        arc2.target_state = "state3"
-        del arc2.resources
-        del arc2.is_deterministic
-
-        context = Mock()
-        context.current_state = "state1"
-        context.metadata = {}
-        context.resources = {}
-
-        result = selector.select_transition([arc1, arc2], context)
-        assert result == arc2  # Higher priority wins
-
-    def test_select_transition_scoring_round_robin_on_tie(self):
-        """Test scoring-based selection with round-robin on tie."""
-        # We need to patch ArcScorer.score_arc to disable load balancing
-        # so arcs remain tied across multiple calls
-        with patch.object(ArcScorer, "score_arc") as mock_score:
-            # Always return same score to ensure ties
-            mock_score.return_value = 100.0
-
-            selector = TransitionSelector(mode=TransitionSelectionMode.PRIORITY_SCORING)
-
-            arc1 = Mock()
-            arc1.priority = 1
-            arc1.target_state = "state2"
-
-            arc2 = Mock()
-            arc2.priority = 1
-            arc2.target_state = "state3"
-
-            context = Mock()
-            context.current_state = "state1"
-            context.metadata = {}
-            context.resources = {}
-
-            # Multiple calls should cycle through tied arcs via round-robin
-            results = []
-            for _i in range(4):
-                result = selector.select_transition([arc1, arc2], context)
-                results.append(result)
-
-            # Check round-robin counter was incremented
-            assert "state_state1_round_robin" in context.metadata
-            assert context.metadata["state_state1_round_robin"] == 4
-
-            # Due to round-robin, we should see both arcs selected
-            assert arc1 in results
-            assert arc2 in results
-
-            # Verify alternating selection pattern
-            # With round-robin, we should see arc1, arc2, arc1, arc2
-            assert results[0] == arc1
-            assert results[1] == arc2
-            assert results[2] == arc1
-            assert results[3] == arc2
-
-    def test_select_transition_hybrid_mode_with_strategy(self):
-        """Test hybrid mode when strategy is provided."""
-        selector = TransitionSelector(mode=TransitionSelectionMode.HYBRID)
-
-        arc1 = Mock()
-        arc1.target_state = "state2"
-        arc2 = Mock()
-        arc2.target_state = "state3"
-
-        context = Mock()
-        context.current_state = "state1"
-        context.metadata = {}
-        context.state_history = []
-
-        result = selector.select_transition(
-            [arc1, arc2], context, strategy=TraversalStrategy.DEPTH_FIRST
-        )
-        assert result == arc1  # Uses strategy when provided
-
-    def test_select_transition_hybrid_mode_without_strategy(self):
-        """Test hybrid mode when no strategy is provided."""
-        selector = TransitionSelector(mode=TransitionSelectionMode.HYBRID)
-
-        arc1 = Mock()
-        arc1.priority = 1
-        arc1.target_state = "state2"
-        del arc1.resources
-        del arc1.is_deterministic
-
-        arc2 = Mock()
-        arc2.priority = 5
-        arc2.target_state = "state3"
-        del arc2.resources
-        del arc2.is_deterministic
-
-        context = Mock()
-        context.current_state = "state1"
-        context.metadata = {}
-        context.resources = {}
-
-        result = selector.select_transition([arc1, arc2], context)
-        assert result == arc2  # Uses scoring when no strategy
+        assert by_strategy is low
+        assert selector.select_transition([low, high], _context()) is high
 
 
 class TestExtractMetricsFromContext:
-    """Tests for extract_metrics_from_context function."""
+    """What a context's metadata says about a run."""
 
-    def test_extract_metrics_empty_context(self):
-        """Test extracting metrics from empty context."""
-        context = Mock()
-        context.metadata = {}
+    def test_an_empty_context(self) -> None:
+        assert extract_metrics_from_context(ExecutionContext()) == {}
 
-        metrics = extract_metrics_from_context(context)
-        assert metrics == {}
+    def test_every_kind_together(self) -> None:
+        context = _context(
+            arc_state1_state2_usage=10,
+            arc_state2_state3_usage=3,
+            network_selection_warning="Warning message",
+            batch_info={"size": 50},
+            execution_time_total=5.5,
+            resource_acquisition_time=0.3,
+            unrelated_key="ignored",
+        )
 
-    def test_extract_arc_usage_metrics(self):
-        """Test extracting arc usage metrics."""
-        context = Mock()
-        context.metadata = {
-            "arc_state1_state2_usage": 5,
-            "arc_state2_state3_usage": 3,
-            "other_data": "value",
+        assert extract_metrics_from_context(context) == {
+            "arc_usage": {"state1_state2": 10, "state2_state3": 3},
+            "warnings": ["Warning message"],
+            "batch": {"size": 50},
+            "timing": {"execution_time_total": 5.5, "resource_acquisition_time": 0.3},
         }
-
-        metrics = extract_metrics_from_context(context)
-        assert "arc_usage" in metrics
-        assert metrics["arc_usage"] == {"state1_state2": 5, "state2_state3": 3}
-
-    def test_extract_network_warnings(self):
-        """Test extracting network selection warnings."""
-        context = Mock()
-        context.metadata = {"network_selection_warning": "Network not found"}
-
-        metrics = extract_metrics_from_context(context)
-        assert "warnings" in metrics
-        assert metrics["warnings"] == ["Network not found"]
-
-    def test_extract_batch_info(self):
-        """Test extracting batch information."""
-        context = Mock()
-        context.metadata = {"batch_info": {"size": 100, "processed": 95}}
-
-        metrics = extract_metrics_from_context(context)
-        assert "batch" in metrics
-        assert metrics["batch"] == {"size": 100, "processed": 95}
-
-    def test_extract_timing_metrics(self):
-        """Test extracting timing metrics."""
-        context = Mock()
-        context.metadata = {
-            "state1_execution_time": 1.5,
-            "resource_acquisition_time": 0.3,
-            "other_time": 2.1,
-        }
-
-        metrics = extract_metrics_from_context(context)
-        assert "timing" in metrics
-        assert metrics["timing"] == {"state1_execution_time": 1.5, "resource_acquisition_time": 0.3}
-
-    def test_extract_all_metrics(self):
-        """Test extracting all types of metrics."""
-        context = Mock()
-        context.metadata = {
-            "arc_state1_state2_usage": 10,
-            "network_selection_warning": "Warning message",
-            "batch_info": {"size": 50},
-            "execution_time_total": 5.5,
-            "unrelated_key": "ignored",
-        }
-
-        metrics = extract_metrics_from_context(context)
-        assert "arc_usage" in metrics
-        assert "warnings" in metrics
-        assert "batch" in metrics
-        assert "timing" in metrics
-        assert len(metrics) == 4
