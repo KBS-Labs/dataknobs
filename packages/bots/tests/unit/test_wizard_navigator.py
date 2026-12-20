@@ -151,6 +151,7 @@ def _build_navigator(
         get_banks=lambda: nav._banks,
         get_artifact=lambda: nav._artifact,
         get_catalog=lambda: nav._catalog,
+        renew_artifact=lambda: None,
         execute_fsm_step=_fsm_step,
         run_post_transition_lifecycle=_post_lifecycle,
         generate_stage_response=_gen_response,

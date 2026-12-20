@@ -4159,7 +4159,7 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         Also rolls back:
         - Memory layer (pop N messages based on node depth difference)
         - Wizard FSM state (restored from per-node metadata)
-        - Memory banks (reverted via backend-managed checkpointing)
+        - Memory banks and the wizard's artifact (as saved at the checkpoint)
 
         Args:
             context: Bot execution context (identifies the conversation).
@@ -4251,6 +4251,10 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
 
         # Revert banks via backend-managed checkpointing
         self._undo_banks_to_checkpoint(manager, checkpoint_node_id)
+
+        # The strategy's two hooks write to the conversation's metadata, which
+        # was last stored before they ran
+        await manager.save()
 
         return UndoResult(
             undone_user_message=undone_user,

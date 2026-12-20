@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `count_without_owner()` how many a private bank leaves out because nothing
   does.
 
+- **`WizardReasoning.discard_state(state)`** removes an `advance()` state's records
+  from its memory banks' persistent backends, for a state that is finished with.
+
 - **`ReasoningStrategy.on_conversation_deleted(conversation_id)`**, called by
   `DynaBot.clear_conversation()`, for a strategy that stores something of a
   conversation's outside the conversation.
@@ -124,6 +127,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hook, transform or tool that advanced a wizard, or chatted with a bot, in the
   same task left the turn around it without its memory banks and artifact, and
   the conversation was saved without them.
+
+- **An undo removes the undone turn's records from a memory bank, and only those.**
+  In a collection stage, undoing a turn also removed records added in earlier
+  turns. In a bank kept in memory, the default, the next message then brought
+  every removed record back, the undone one included. A record added by the
+  `add_bank_record` tool was not removed. Each turn now saves which records the
+  banks hold, and an undo keeps those. `undo_to_checkpoint()` on `MemoryBank`
+  and `AsyncMemoryBank` takes them as `kept=`.
+
+- **An undone answer no longer comes back from the artifact.** Undoing a turn
+  rewound the collected data but not the artifact's fields, which filled it in
+  again. The fields, and whether the artifact is finalized, are now restored too.
+
+- **Undoing the first turn rewinds the wizard in a bot with a system prompt.** The
+  stage and the collected data stayed as the undone turn left them.
+
+- **An undo is stored at once.** The wizard's stage, data and banks were stored
+  only with the next message, so a conversation resumed before it had the undone
+  turn's.
 
 - **A corrected answer is kept when the wizard has an artifact.** The artifact's
   field was written back over the collected data on every save, so a value a
@@ -534,6 +556,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not read them, and the wizard logs a warning with their number when it is
   built. `scope: shared` reads them. See "Bank Scope" in `docs/configuration.md`.
 
+- **A restart seeds the artifact again**, as does undoing the conversation's first
+  turn. Both used to leave the sections without the seed's records, where a new
+  conversation has them. To remove an `advance()` state's records from a
+  persistent backend for good, call `discard_state()` rather than restart it.
+
 - **Breaking: after `advance()`, read memory banks from the state.**
   `state.banks["<name>"]["records"]` holds them, or `state.artifact` for a wizard
   with an artifact; `reasoning.banks` shows them only during the call.
@@ -616,7 +643,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FinalizePreambleResult` loses `completed_before`, which nothing reads now
   that the wizard applies lifecycle requests from the state.
   `WizardNavigator.handle_navigation()` and `execute_restart()` take the
-  turn's `tools` after `llm`, for the reply of the stage they reach.
+  turn's `tools` after `llm`, for the reply of the stage they reach, and its
+  constructor a `renew_artifact` callback.
 
 - **Breaking: a wizard stage's strategy is given the wizard's runtime
   objects as components.** The stage prompt refresher, the `extra_context`

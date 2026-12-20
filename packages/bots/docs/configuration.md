@@ -1424,7 +1424,7 @@ Each record object in templates has these properties:
 | `record_id` | string | Unique record identifier |
 | `data` | dict | The record's field values (e.g. `m.data.name`) |
 | `source_stage` | string | Name of the stage that produced this record |
-| `source_node_id` | string | Conversation tree node that created this record (used for undo) |
+| `source_node_id` | string | Conversation tree node that created this record |
 | `owner` | string or none | Whose record it is, in a bank with a persistent backend |
 | `created_at` | float | Unix timestamp of record creation |
 | `updated_at` | float | Unix timestamp of last update |
@@ -1436,8 +1436,8 @@ Each record object in templates has these properties:
 | Forward | Banks preserved |
 | Back | Banks preserved (records are not removed on back navigation) |
 | Skip | Banks preserved, `_collection_done` may be set |
-| Restart | **Banks cleared** (all the conversation's records removed, same as `state.data = {}`) |
-| Undo (`undo_last_turn`) | The conversation's records whose `source_node_id` is not an ancestor of the checkpoint node are removed via `undo_to_checkpoint()` |
+| Restart | **Banks cleared** (all the conversation's records removed, same as `state.data = {}`); an artifact's sections are then [seeded](#artifact-seeding) again |
+| Undo (`undo_last_turn`) | The records the conversation added since the checkpoint are removed. One changed or removed since is not put back |
 
 #### Memory Banks vs Memory (Conversation Context)
 
@@ -1518,9 +1518,10 @@ reads and clears every record in its database.
 
 ### Artifact Seeding
 
-Pre-populate an artifact from a JSON or JSONL file on first initialization.
-Seeding runs once per conversation, or per state for a wizard driven with
-`advance()`. A section that already reads records, from a
+Pre-populate an artifact from a JSON or JSONL file. Seeding runs when a
+conversation starts, or a state for a wizard driven with `advance()`, and when it
+starts again: after a restart, or an undo of its first turn, the seed replaces
+what there was. A section that already reads records, from a
 [persistent backend](#bank-persistence), is not seeded: with `scope: shared`, the
 seed's records are added once for everybody, and no conversation's restart, undo
 or deletion removes them.

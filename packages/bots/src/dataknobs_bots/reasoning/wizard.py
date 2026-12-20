@@ -199,9 +199,37 @@ def _conversation_owner(conversation_id: str) -> str:
     return f"conversation:{conversation_id}"
 
 
+def _state_owner(bank_owner: str | None) -> str:
+    """The owner an ``advance()`` state's records have in one."""
+    return f"state:{bank_owner}"
+
+
 #: Whose a seed's records are in a shared section: nobody's who can restart,
 #: undo or be deleted, since everybody reads them.
 _SEED_OWNER = "seed"
+
+#: The key a conversation node's metadata has :meth:`WizardReasoning._describe_banks`
+#: under, beside ``wizard_fsm_state``.
+_BANKS_AT_NODE = "wizard_banks"
+
+
+def _metadata_at_or_above(manager: Any, node_id: str) -> Mapping[str, Any] | None:
+    """What the wizard last saved on the way to a node of the conversation.
+
+    It saves once a turn, on the node of its reply, so a node without it is
+    one that a turn ended on before the wizard could save. Returns an empty
+    mapping when no node on the way has any, as before the wizard's first
+    turn, and ``None`` when the conversation has no such node.
+    """
+    state = getattr(manager, "state", None)
+    node = get_node_by_id(state.message_tree, node_id) if state is not None else None
+    if node is None:
+        return None
+    while node is not None:
+        if isinstance(node.data, ConversationNode) and node.data.metadata.get("wizard_fsm_state"):
+            return node.data.metadata
+        node = node.parent
+    return {}
 
 
 @dataclass
@@ -882,6 +910,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             get_banks=lambda: self._banks,
             get_artifact=lambda: self._artifact,
             get_catalog=lambda: self._catalog,
+            renew_artifact=self._renew_artifact,
             execute_fsm_step=self._execute_fsm_step,
             run_post_transition_lifecycle=self._run_post_transition_lifecycle,
             generate_stage_response=self._generate_stage_response_for_nav,
@@ -1076,7 +1105,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         """
         if state.bank_owner is None and self._has_persistent_banks():
             state.bank_owner = uuid.uuid4().hex
-        slot = _ConvBankState(initialized=True, owner=f"state:{state.bank_owner}")
+        slot = _ConvBankState(initialized=True, owner=_state_owner(state.bank_owner))
         with self._serving(slot):
             try:
                 if self._artifact_config is None:
@@ -1406,9 +1435,30 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         self._banks = dict(self._artifact.sections)
         self._build_catalog()
 
-        # Optionally seed the artifact from a file.
-        if seed and self._seed_config:
-            self._seed_artifact(self._seed_config)
+        if seed:
+            self._seed_artifact()
+        self._note_synced_fields()
+
+    def _reopen_artifact(self, field_values: dict[str, Any], *, finalized: bool) -> None:
+        """Open the artifact in use again, with its sections' records and these fields.
+
+        As a turn opens it from what was stored, so what the last one hung on
+        its banks (a tool's auto-save hook) is gone.
+        """
+        stored = {**self._artifact.to_dict(), "field_values": field_values, "finalized": finalized}
+        self._close_banks()
+        self._load_banks({}, stored)
+
+    def _renew_artifact(self) -> None:
+        """Make the artifact in use, if any, what a new conversation's is.
+
+        Its sections are to have been emptied. They are seeded again, except
+        one that still reads records, as a shared one may.
+        """
+        if not self._artifact:
+            return
+        self._reopen_artifact({}, finalized=False)
+        self._seed_artifact()
         self._note_synced_fields()
 
     def _build_catalog(self) -> None:
@@ -1424,8 +1474,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             }
         )
 
-    def _seed_artifact(self, seed_config: dict[str, Any]) -> None:
-        """Populate the artifact from a seed file.
+    def _seed_artifact(self) -> None:
+        """Populate the artifact from the seed file, if one is configured.
 
         Loads a JSON or JSONL file and populates the existing artifact
         using ``populate_from_compiled()``.  Format is auto-detected
@@ -1439,14 +1489,16 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         Failures are logged as warnings and do not prevent the wizard
         from starting with an empty artifact.
 
-        Args:
-            seed_config: Seed configuration with ``source`` (file path),
-                optional ``format`` (``"json"`` or ``"jsonl"``), and
-                optional ``select`` (name to match in JSONL book).
+        The ``seed`` configuration has ``source`` (file path), optional
+        ``format`` (``"json"`` or ``"jsonl"``), and optional ``select``
+        (name to match in JSONL book).
         """
         import json
         from pathlib import Path
 
+        seed_config = self._seed_config
+        if not seed_config:
+            return
         source = seed_config.get("source")
         if not source:
             logger.warning("Seed config missing 'source', skipping seed")
@@ -1845,7 +1897,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         manager: ReasoningManagerProtocol,
         checkpoint_node_id: str | None,
     ) -> None:
-        """Revert *this conversation's* wizard memory banks to the checkpoint.
+        """Bring *this conversation's* banks and artifact back to the checkpoint.
 
         Serves the conversation of ``manager`` while it resolves the
         banks, so it reverts the undoing conversation's slot regardless of what
@@ -1858,16 +1910,63 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         makes bank reverting self-sufficient rather than dependent on a sibling
         hook having set the key first.
 
-        Iterates the conversation's ``MemoryBank`` instances and forwards the
-        checkpoint id. Banks that don't expose ``undo_to_checkpoint`` are
-        silently skipped (defensive — every ``MemoryBank`` does expose it
-        today, but the existing bot-side guard is retained to match the prior
-        behaviour exactly).
+        Each bank is left the records it had when the checkpoint was saved,
+        and the artifact its fields and whether it was finalized. A record
+        changed or removed since is not put back.
+
+        A checkpoint from before the wizard's first turn leaves what a new
+        conversation has: no wizard state, and the artifact's seed.
+
+        The result is written to ``manager.metadata``, which the next turn
+        opens the banks from.
         """
         with self._serving(_conversation_key(manager)):
-            for bank in self._banks.values():
-                if hasattr(bank, "undo_to_checkpoint"):
-                    bank.undo_to_checkpoint(checkpoint_node_id)
+            saved = (
+                {}
+                if checkpoint_node_id is None
+                else _metadata_at_or_above(manager, checkpoint_node_id)
+            )
+            if saved is not None and not saved:
+                for bank in self._banks.values():
+                    bank.undo_to_checkpoint(None)
+                self._renew_artifact()
+                manager.metadata.pop("wizard", None)
+                return
+
+            described = (saved or {}).get(_BANKS_AT_NODE, {})
+            for name, bank in self._banks.items():
+                # Without a description, the node was saved by a version that
+                # did not write one, and the records' own nodes have to do
+                kept = described.get("records", {}).get(name, ()) if described else None
+                bank.undo_to_checkpoint(checkpoint_node_id, kept=kept)
+            if not saved:
+                return
+
+            self.restore_from_checkpoint(manager, saved)
+            if self._artifact:
+                data = saved["wizard_fsm_state"].get("data", {})
+                self._reopen_artifact(
+                    copy_structure({name: data.get(name) for name in self._artifact.field_defs}),
+                    finalized=described.get("finalized", self._artifact.is_finalized),
+                )
+            self._store_banks(manager.metadata["wizard"])
+
+    def _store_banks(self, wizard_meta: dict[str, Any]) -> None:
+        """Put the banks and the artifact in use in a conversation's metadata."""
+        if self._banks:
+            wizard_meta["banks"] = {name: bank.to_dict() for name, bank in self._banks.items()}
+        if self._artifact:
+            wizard_meta["artifact"] = self._artifact.to_dict()
+
+    def _describe_banks(self) -> dict[str, Any]:
+        """What :meth:`undo_to_checkpoint` needs to bring the banks in use back to now."""
+        return {
+            "records": {
+                name: [record.record_id for record in bank.all() if record.owner == bank.owner]
+                for name, bank in self._banks.items()
+            },
+            "finalized": bool(self._artifact and self._artifact.is_finalized),
+        }
 
     def _close_conversation_slot(self, conversation_id: _ConvKey, state: _ConvBankState) -> None:
         """Close one conversation's memory banks and artifact catalog.
@@ -1923,12 +2022,21 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
     async def on_conversation_deleted(self, conversation_id: str) -> None:
         """Remove a conversation's records from its banks' persistent backends."""
         if self._has_persistent_banks():
-            await asyncio.to_thread(self._remove_records_of, conversation_id)
+            await asyncio.to_thread(self._remove_records_of, _conversation_owner(conversation_id))
 
-    def _remove_records_of(self, conversation_id: str) -> None:
+    async def discard_state(self, state: WizardState) -> None:
+        """Remove an :meth:`advance` state's records from its banks' persistent backends.
+
+        Call it for a state that will not be stepped again: nothing else says
+        that its records are no longer wanted. ``state`` itself is unchanged.
+        """
+        if state.bank_owner is not None and self._has_persistent_banks():
+            await asyncio.to_thread(self._remove_records_of, _state_owner(state.bank_owner))
+
+    def _remove_records_of(self, owner: str) -> None:
         """Remove them, on database connections opened and closed here."""
-        # Opened for this, since the conversation may not be resident
-        slot = _ConvBankState(initialized=True, owner=_conversation_owner(conversation_id))
+        # Opened for this, since the owner's banks may not be open
+        slot = _ConvBankState(initialized=True, owner=owner)
         with self._serving(slot):
             try:
                 self._restore_banks({})
@@ -4385,24 +4493,21 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         # transient keys for the UI. A copy, so the two stored dicts are
         # not one object a later write could change through either.
         wizard_meta["data"] = copy_structure(fsm_state["data"])
-        # Persist MemoryBank data alongside FSM state
-        if self._banks:
-            wizard_meta["banks"] = {name: bank.to_dict() for name, bank in self._banks.items()}
-        # Persist ArtifactBank data alongside banks
-        if self._artifact:
-            wizard_meta["artifact"] = self._artifact.to_dict()
+        self._store_banks(wizard_meta)
         manager.metadata["wizard"] = wizard_meta
 
         # Also store fsm_state on the current tree node so any node can
         # serve as an undo restoration point.  The FSM state is small
         # (stage, history, data, transitions) and fits naturally as
-        # per-node metadata.
+        # per-node metadata.  Beside it goes what an undo needs to know of
+        # the banks and the artifact; the artifact's fields are in the data.
         if hasattr(manager, "state") and manager.state is not None:
             current_node = get_node_by_id(manager.state.message_tree, manager.state.current_node_id)
             if current_node is not None and hasattr(current_node, "data"):
                 node_data = current_node.data
                 if isinstance(node_data, ConversationNode):
                     node_data.metadata["wizard_fsm_state"] = wizard_meta["fsm_state"]
+                    node_data.metadata[_BANKS_AT_NODE] = self._describe_banks()
 
         # Persist so conversation-level metadata is up to date in storage.
         # Without this, the metadata written by manager.complete() /
