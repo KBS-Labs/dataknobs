@@ -35,7 +35,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from dataknobs_common.exceptions import ConfigurationError
 from dataknobs_common.lifecycle import close_if_owned, close_if_owned_sync
-from dataknobs_data import AsyncDatabase, Record, SyncDatabase
+from dataknobs_data import AsyncDatabase, Filter, Operator, Query, Record, SyncDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,12 @@ SHARED_SCOPE = "shared"
 """A bank reads every record its database holds, whoever owns it."""
 
 BANK_SCOPES = (PRIVATE_SCOPE, SHARED_SCOPE)
+
+_OWNER_FIELD = "metadata.owner"
+"""Where a query finds whose a stored record is."""
+
+DUPLICATE_STRATEGIES = ("allow", "reject", "merge")
+"""What a bank can do with a record it already has."""
 
 BankDatabaseFactory = Callable[[str, dict[str, Any]], tuple[SyncDatabase, str]]
 """Opens one bank's database: ``(bank_name, config) -> (database, storage_mode)``."""
@@ -68,6 +74,15 @@ def _unix_time(stamp: float | str | datetime | None) -> float:
         aware = stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
         return aware.timestamp()
     return float(stamp)
+
+
+def configured_duplicate_strategy(config: Mapping[str, Any]) -> Any:
+    """The duplicate strategy a bank's configuration names, ``"allow"`` without one.
+
+    Written flat (``duplicate_strategy``) or as ``duplicate_detection.strategy``.
+    """
+    nested = config.get("duplicate_detection") or {}
+    return config.get("duplicate_strategy") or nested.get("strategy") or "allow"
 
 
 @dataclass
@@ -293,6 +308,12 @@ class _BankCore:
                 f"Bank {name!r}: unknown scope {scope!r}; expected one of: {', '.join(BANK_SCOPES)}",
                 context={"setting": "scope"},
             )
+        if duplicate_strategy not in DUPLICATE_STRATEGIES:
+            raise ConfigurationError(
+                f"Bank {name!r}: unknown duplicate_strategy {duplicate_strategy!r}; "
+                f"expected one of: {', '.join(DUPLICATE_STRATEGIES)}",
+                context={"setting": "duplicate_strategy"},
+            )
         self._name = name
         self._schema = schema
         self._max_records = max_records
@@ -346,21 +367,31 @@ class _BankCore:
 
     # -- Ownership (pure) --
 
-    def owns(self, db_record: Record) -> bool:
-        """Whether the bank's owner added this record. Everything is, without one."""
-        return self._owner is None or self._owner_of(db_record) == self._owner
-
     def reads(self, db_record: Record) -> bool:
-        """Whether the bank returns this record."""
-        return self._scope == SHARED_SCOPE or self.owns(db_record)
+        """Whether the bank returns this record, one it was asked for by ID."""
+        if self._owner is None or self._scope == SHARED_SCOPE:
+            return True
+        return (db_record.metadata or {}).get("owner") == self._owner
 
-    def hides_for_want_of_an_owner(self, db_record: Record) -> bool:
-        """Whether the bank leaves this record out because nobody owns it."""
-        return self._owner_of(db_record) is None and not self.reads(db_record)
+    def owned_query(self) -> Query:
+        """Asks for the records of the bank's owner: every record, without one."""
+        if self._owner is None:
+            return Query()
+        return Query(filters=[Filter(_OWNER_FIELD, Operator.EQ, self._owner)])
 
-    @staticmethod
-    def _owner_of(db_record: Record) -> str | None:
-        return (db_record.metadata or {}).get("owner")
+    def read_query(self, field_values: Mapping[str, Any] | None = None) -> Query:
+        """Asks for the records the bank returns, those with ``field_values``."""
+        query = Query() if self._scope == SHARED_SCOPE else self.owned_query()
+        query.filters.extend(
+            Filter(name, Operator.EQ, value) for name, value in (field_values or {}).items()
+        )
+        return query
+
+    def unowned_query(self) -> Query | None:
+        """Asks for the records left out because nobody owns them; ``None`` if none are."""
+        if self._owner is None or self._scope == SHARED_SCOPE:
+            return None
+        return Query(filters=[Filter(_OWNER_FIELD, Operator.NOT_EXISTS)])
 
     def to_restore(self, stored: BankRecord, existing: Record | None) -> Record | None:
         """The DB ``Record`` to create for one read back from a serialized bank.
@@ -599,12 +630,25 @@ class _BankCore:
 
     @staticmethod
     def extract_config(d: dict[str, Any]) -> dict[str, Any]:
-        """Extract constructor kwargs from a serialized dict."""
+        """Extract constructor kwargs from a serialized dict.
+
+        A bank could once be built with a duplicate strategy that does not
+        exist, and added every duplicate. One stored then is read as what it
+        did, so that its conversation can still be restored.
+        """
+        duplicate_strategy = d.get("duplicate_strategy", "allow")
+        if duplicate_strategy not in DUPLICATE_STRATEGIES:
+            logger.warning(
+                "Stored bank '%s' names an unknown duplicate_strategy %r; reading it as 'allow'",
+                d["name"],
+                duplicate_strategy,
+            )
+            duplicate_strategy = "allow"
         return {
             "name": d["name"],
             "schema": d.get("schema", {}),
             "max_records": d.get("max_records"),
-            "duplicate_strategy": d.get("duplicate_strategy", "allow"),
+            "duplicate_strategy": duplicate_strategy,
             "match_fields": d.get("match_fields"),
             "storage_mode": d.get("storage_mode", "inline"),
         }
@@ -737,7 +781,8 @@ class MemoryBank:
             ValueError: If required fields are missing or the bank is full.
         """
         self._core.validate(data)
-        self._core.check_capacity(self.count())
+        if self._core.max_records is not None:
+            self._core.check_capacity(self.count())
 
         # Duplicate detection
         if self._core.duplicate_strategy != "allow":
@@ -763,10 +808,9 @@ class MemoryBank:
         bank_record, db_record = self._core.create_bank_record(data, source_stage, source_node_id)
         self._db.create(db_record)
         logger.debug(
-            "Added record %s to bank '%s' (count=%d)",
+            "Added record %s to bank '%s'",
             bank_record.record_id,
             self._core.name,
-            self.count(),
         )
         self._fire_hooks(self._on_add_hooks, bank_record)
         return bank_record.record_id
@@ -840,11 +884,12 @@ class MemoryBank:
 
     def count(self) -> int:
         """Number of records in the bank."""
-        return len(self._db_records())
+        query = self._core.read_query()
+        return self._db.count(query if query.filters else None)
 
     def all(self) -> list[BankRecord]:
         """Return all records, ordered by creation time."""
-        records = [_BankCore.to_bank_record(r) for r in self._db_records()]
+        records = [_BankCore.to_bank_record(r) for r in self._db.search(self._core.read_query())]
         records.sort(key=lambda r: r.created_at)
         return records
 
@@ -854,12 +899,13 @@ class MemoryBank:
         Such records were stored before the bank had an owner. They can be
         read with ``scope="shared"``.
         """
-        return sum(map(self._core.hides_for_want_of_an_owner, self._every_db_record()))
+        query = self._core.unowned_query()
+        return 0 if query is None else self._db.count(query)
 
     def clear(self) -> None:
         """Remove every record of the bank's owner."""
-        for db_record in self._db_records():
-            if db_record.storage_id is not None and self._core.owns(db_record):
+        for db_record in self._db.search(self._core.owned_query()):
+            if db_record.storage_id is not None:
                 self._db.delete(db_record.storage_id)
         logger.debug("Cleared bank '%s'", self._core.name)
 
@@ -899,9 +945,7 @@ class MemoryBank:
             Number of records removed.
         """
         removed = 0
-        for db_record in self._db_records():
-            if not self._core.owns(db_record):
-                continue
+        for db_record in self._db.search(self._core.owned_query()):
             record = _BankCore.to_bank_record(db_record)
             if _BankCore.is_after_checkpoint(record, checkpoint_node_id, kept):
                 self._db.delete(record.record_id)
@@ -928,33 +972,14 @@ class MemoryBank:
         Returns:
             List of matching ``BankRecord`` objects.
         """
-        if not field_values:
-            return self.all()
-        from dataknobs_data import Filter, Operator, Query
-
-        query = Query(filters=[Filter(k, Operator.EQ, v) for k, v in field_values.items()])
-        results = self._db.search(query)
-        records = [_BankCore.to_bank_record(r) for r in (results or []) if self._core.reads(r)]
+        results = self._db.search(self._core.read_query(field_values))
+        records = [_BankCore.to_bank_record(r) for r in results]
         records.sort(key=lambda r: r.created_at)
         return records
 
     # -----------------------------------------------------------------
     # Internal helpers
     # -----------------------------------------------------------------
-
-    def _db_records(self) -> list[Record]:
-        """The raw ``Record`` objects this bank reads.
-
-        Told apart here rather than by a filter in the query, because not
-        every backend can filter on a record's metadata.
-        """
-        return [r for r in self._every_db_record() if self._core.reads(r)]
-
-    def _every_db_record(self) -> list[Record]:
-        """Every raw ``Record`` in the backing database, whoever owns it."""
-        from dataknobs_data import Query
-
-        return list(self._db.search(Query()) or [])
 
     def _read(self, record_id: str) -> Record | None:
         """The raw ``Record`` with this ID, if this bank reads it."""
@@ -1160,16 +1185,13 @@ def open_bank(
             return MemoryBank.from_dict(
                 stored, db, owns_db=True, storage_mode=storage_mode, owner=owner, scope=scope
             )
-        # Support both flat keys (duplicate_strategy, match_fields) and nested
-        # duplicate_detection.{strategy, match_fields}.
-        duplicates = config.get("duplicate_detection", {})
+        duplicates = config.get("duplicate_detection") or {}
         return MemoryBank(
             name=name,
             schema=config.get("schema", {}),
             db=db,
             max_records=config.get("max_records"),
-            duplicate_strategy=config.get("duplicate_strategy")
-            or duplicates.get("strategy", "allow"),
+            duplicate_strategy=configured_duplicate_strategy(config),
             match_fields=config.get("match_fields") or duplicates.get("match_fields"),
             storage_mode=storage_mode,
             owns_db=True,
@@ -1376,7 +1398,8 @@ class AsyncMemoryBank:
                 Used for checkpoint-based undo.
         """
         self._core.validate(data)
-        self._core.check_capacity(await self.count())
+        if self._core.max_records is not None:
+            self._core.check_capacity(await self.count())
 
         # Duplicate detection
         if self._core.duplicate_strategy != "allow":
@@ -1450,10 +1473,13 @@ class AsyncMemoryBank:
     # -----------------------------------------------------------------
 
     async def count(self) -> int:
-        return len(await self._db_records())
+        query = self._core.read_query()
+        return await self._db.count(query if query.filters else None)
 
     async def all(self) -> list[BankRecord]:
-        records = [_BankCore.to_bank_record(r) for r in await self._db_records()]
+        records = [
+            _BankCore.to_bank_record(r) for r in await self._db.search(self._core.read_query())
+        ]
         records.sort(key=lambda r: r.created_at)
         return records
 
@@ -1462,12 +1488,13 @@ class AsyncMemoryBank:
 
         See ``MemoryBank.count_without_owner()``.
         """
-        return sum(map(self._core.hides_for_want_of_an_owner, await self._every_db_record()))
+        query = self._core.unowned_query()
+        return 0 if query is None else await self._db.count(query)
 
     async def clear(self) -> None:
         """Remove every record of the bank's owner."""
-        for db_record in await self._db_records():
-            if db_record.storage_id is not None and self._core.owns(db_record):
+        for db_record in await self._db.search(self._core.owned_query()):
+            if db_record.storage_id is not None:
                 await self._db.delete(db_record.storage_id)
 
     async def undo_to_checkpoint(
@@ -1479,9 +1506,7 @@ class AsyncMemoryBank:
         See that method for full documentation.
         """
         removed = 0
-        for db_record in await self._db_records():
-            if not self._core.owns(db_record):
-                continue
+        for db_record in await self._db.search(self._core.owned_query()):
             record = _BankCore.to_bank_record(db_record)
             if _BankCore.is_after_checkpoint(record, checkpoint_node_id, kept):
                 await self._db.delete(record.record_id)
@@ -1496,29 +1521,14 @@ class AsyncMemoryBank:
         return removed
 
     async def find(self, **field_values: Any) -> list[BankRecord]:
-        if not field_values:
-            return await self.all()
-        from dataknobs_data import Filter, Operator, Query
-
-        query = Query(filters=[Filter(k, Operator.EQ, v) for k, v in field_values.items()])
-        results = await self._db.search(query)
-        records = [_BankCore.to_bank_record(r) for r in (results or []) if self._core.reads(r)]
+        results = await self._db.search(self._core.read_query(field_values))
+        records = [_BankCore.to_bank_record(r) for r in results]
         records.sort(key=lambda r: r.created_at)
         return records
 
     # -----------------------------------------------------------------
     # Internal helpers
     # -----------------------------------------------------------------
-
-    async def _db_records(self) -> list[Record]:
-        """The raw ``Record`` objects this bank reads."""
-        return [r for r in await self._every_db_record() if self._core.reads(r)]
-
-    async def _every_db_record(self) -> list[Record]:
-        """Every raw ``Record`` in the backing database, whoever owns it."""
-        from dataknobs_data import Query
-
-        return list(await self._db.search(Query()) or [])
 
     async def _read(self, record_id: str) -> Record | None:
         """The raw ``Record`` with this ID, if this bank reads it."""

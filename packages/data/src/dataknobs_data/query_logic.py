@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from .query import Filter, Operator, VectorQuery, coerce_operator, is_storage_key_field
+from .query import Filter, Operator, VectorQuery, coerce_operator, queried_value
 
 if TYPE_CHECKING:
     import numpy as np
@@ -64,10 +64,7 @@ class FilterCondition(Condition):
             # mirrors every backend's flat-Query filter translation so a boolean
             # ComplexQuery resolved on this shared in-memory scan path agrees
             # with the native-SQL and Elasticsearch translations.
-            if is_storage_key_field(self.filter.field):
-                value = record.storage_id
-            else:
-                value = record.get_value(self.filter.field)
+            value = queried_value(record, self.filter.field, record.storage_id)
         elif isinstance(record, dict):
             # Support nested field access for dicts
             value = record

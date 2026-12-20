@@ -403,6 +403,19 @@ def test_an_unknown_scope_is_refused(tmp_path: Path, kind: str) -> None:
 
 
 @KINDS
+@pytest.mark.parametrize(
+    "strategy",
+    [{"duplicate_strategy": "update"}, {"duplicate_detection": {"strategy": "update"}}],
+    ids=["flat", "nested"],
+)
+def test_an_unknown_duplicate_strategy_is_refused(
+    tmp_path: Path, kind: str, strategy: dict[str, Any]
+) -> None:
+    with pytest.raises(ConfigurationError, match=r"'notes'.*'update'"):
+        _reasoning(_settings(kind, _notes(tmp_path, **strategy)))
+
+
+@KINDS
 @pytest.mark.parametrize("backend", [{}, {"backend": "memory"}], ids=["none", "memory"])
 def test_a_bank_kept_in_memory_cannot_be_shared(kind: str, backend: dict[str, Any]) -> None:
     with pytest.raises(ConfigurationError, match="persistent"):

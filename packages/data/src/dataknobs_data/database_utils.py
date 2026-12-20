@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, TypeVar
 
-from .query import Query, is_storage_key_field, sort_key_for
+from .query import Query, is_storage_key_field, queried_value, sort_key_for
 from .records import Record
 
 if TYPE_CHECKING:
@@ -66,7 +66,9 @@ def sort_in_memory(
             # A record with no value for the field --- a missing key or a
             # ``None`` --- sorts last in either direction, as every SQL engine
             # is asked to place it, and in the order the earlier keys left it.
-            pairs = [(record_of(item).get_value(sort_spec.field), item) for item in items]
+            pairs = [
+                (queried_value(record_of(item), sort_spec.field, None), item) for item in items
+            ]
             present = [pair for pair in pairs if pair[0] is not None]
             key = sort_key_for(value for value, _ in present)
             ordered = sorted(present, key=lambda pair: key(pair[0]), reverse=reverse)

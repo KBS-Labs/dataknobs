@@ -138,6 +138,8 @@ from .query import (
     coerce_operator,
     coerce_sort_order,
     is_storage_key_field,
+    queried_value,
+    resolve_field_path,
 )
 from .query_logic import (
     ComplexQuery,
@@ -200,6 +202,8 @@ __all__ = [
     "coerce_operator",
     "coerce_sort_order",
     "is_storage_key_field",
+    "queried_value",
+    "resolve_field_path",
     # SQL types a native table's column can declare
     "SQL_TYPE_KEY",
     "NATIVE_FIELD_KEYS",

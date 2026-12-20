@@ -1407,6 +1407,8 @@ excludes inline update scripts refuses them.
 one shared translator, so the sync backend, async backend, and vector/hybrid
 pre-filters agree:
 
+- **`metadata.<key>` is the record's metadata**, as on every backend, and every
+  other name a field of its data. What follows holds for both.
 - **A field is reached by how the index maps it.** The backend asks Elasticsearch
   (the field capabilities API, which needs only the `read` privilege) about each
   field a query filters or sorts by, and remembers the answer until `close()`. A
@@ -1434,7 +1436,7 @@ pre-filters agree:
   list until `list_fields` is added to it, as a keyword with a `keyword`
   sub-field. An index created without `list_fields` by an earlier version or
   elsewhere maps it on the first write of a list, and by default leaves out a
-  path longer than 256 characters (`data.` included); a list there is compared
+  path longer than 256 characters (`data.` or `metadata.` included); a list there is compared
   element by element. Elasticsearch refuses `EQ` or `NEQ` with a list as the
   value, and `IN` or `NOT_IN` with a list among the values.
 - **`CONTAINS` finds nothing in a document written without `list_fields`**, and
@@ -1493,7 +1495,7 @@ pre-filters agree:
   the async backend may have yielded records before it raises.
 
 **The index it creates.** Both backends create a missing index with the same
-mapping. A string in a record's data is `text` with a `keyword` sub-field of up
+mapping. A string in a record's data or metadata is `text` with a `keyword` sub-field of up
 to 8191 characters; a longer string is stored and text-searched, but no
 comparison matches it, so a negated one does, and it sorts as a missing value.
 `date_detection` is off, so a string is compared as text whatever the first

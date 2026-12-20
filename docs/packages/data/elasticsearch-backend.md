@@ -81,6 +81,16 @@ field for each configured vector field:
           "fields": {"keyword": {"type": "keyword", "ignore_above": 8191}}
         }
       }
+    },
+    {
+      "metadata_strings": {
+        "path_match": "metadata.*",
+        "match_mapping_type": "string",
+        "mapping": {
+          "type": "text",
+          "fields": {"keyword": {"type": "keyword", "ignore_above": 8191}}
+        }
+      }
     }
   ],
   "properties": {

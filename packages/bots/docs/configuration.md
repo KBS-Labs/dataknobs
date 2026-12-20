@@ -1342,7 +1342,7 @@ stages:
 |----------|------|---------|-------------|
 | `schema` | object | `{}` | JSON Schema for records. `required` fields are enforced. |
 | `max_records` | int | unlimited | Maximum number of records the bank can hold |
-| `duplicate_detection.strategy` | string | `"allow"` | `"allow"`, `"reject"`, or `"merge"` |
+| `duplicate_detection.strategy` | string | `"allow"` | `"allow"`, `"reject"`, or `"merge"`; any other is refused |
 | `duplicate_detection.match_fields` | list | all fields | Fields used for duplicate comparison |
 
 #### Duplicate Detection Strategies
@@ -1476,7 +1476,7 @@ settings:
 | `scope` | string | `"private"` | Whose records the bank reads: see [Bank Scope](#bank-scope) |
 | `schema` | dict | `{}` | JSON Schema defining expected record fields |
 | `max_records` | int | *none* | Optional limit on records in the bank |
-| `duplicate_detection.strategy` | string | `"allow"` | `"allow"`, `"reject"`, or `"merge"` |
+| `duplicate_detection.strategy` | string | `"allow"` | `"allow"`, `"reject"`, or `"merge"`; any other is refused |
 | `duplicate_detection.match_fields` | list | *none* | Fields to compare for duplicates |
 
 Storage mode is determined automatically: `"inline"` for in-memory backends,
@@ -1508,9 +1508,11 @@ private bank does not read them, and the wizard logs a warning with their number
 when it is built. Set `scope: shared` to read them, which also shows every
 conversation the others' records. Restart and undo leave them alone.
 
-A bank reads its whole table and picks out its own records, so a private bank
-gets slower as other conversations' records add up. `clear_conversation()`
-removes the conversation's own records along with it; deleting a conversation
+A private bank asks its database for its own records alone. The memory, file and
+S3 backends search by reading every record, so there a private bank still gets
+slower as other conversations' records add up. On a large SQL table, index the
+owner: on PostgreSQL, `CREATE INDEX ON <table> ((metadata->>'owner'))`.
+`clear_conversation()` removes the conversation's own records along with it; deleting a conversation
 from its storage directly leaves them behind.
 
 Using `MemoryBank` directly, pass `owner=` and `scope=`. A bank given no owner

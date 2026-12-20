@@ -42,6 +42,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SQLite one with a missing number. `update_from_dataframe` finds a record whose
   integer id column is beside a float one. `TypeMapper` no longer reads a list
   holding one missing value as missing.
+- **BREAKING: `metadata.<key>` in a filter or sort is the record's metadata on
+  every backend**, as it already was on PostgreSQL, SQLite and DuckDB.
+
+  | Backend | Before |
+  |---|---|
+  | Elasticsearch | read a data field named `metadata`, so a filter on the record's metadata matched nothing |
+  | memory, file, S3 | read a data field named `metadata` first, when the record had one |
+
+  On Elasticsearch this reaches whatever filters by metadata, such as
+  `filter_metadata=` on a keyed record store, which returned no records and
+  counted none. It answers for records already stored. A metadata string past 256
+  characters is compared only in an index created from now on, and a list in the
+  metadata is now named in `list_fields`. Code that filtered on a data field named
+  `metadata` writes the same values to the record's metadata, or renames the field.
+  `Record.get_value()` is unchanged. A filter on `fields.<name>` likewise reads a
+  data field named `fields` on the memory, file and S3 backends, where it read
+  the field `<name>`.
 - **BREAKING: an Elasticsearch filter compares a field holding a list whole**, as
   the other backends do, on both twins and in vector pre-filters. A list matched
   when any element did, `NEQ` and the other negations left it out, an empty one
@@ -1185,6 +1202,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
+- **`backends.sql_base.resolve_json_column_and_path`** warns with
+  `DeprecationWarning` and calls `dataknobs_data.resolve_field_path`, its new name.
 - **`build_batch_create_query`, `build_batch_upsert_query` and
   `build_batch_update_query`** warn with `DeprecationWarning` and return the
   one statement the plural builder builds with no ceiling, in their old
@@ -1244,6 +1263,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   builds a seed for `make_elasticsearch_corpus` (from `dataknobs-common`'s pytest
   plugin): it writes the records with one `create_batch` through
   `SyncElasticsearchDatabase`, so the shared index has the backend's own mapping.
+- **`queried_value(record, field, storage_key)` and `resolve_field_path(field)`**
+  say what a filter or sort's field names, for a backend of your own: the first
+  reads it from a record, the second gives the half of the record it is in and
+  the path there.
 - **`Operator.CONTAINS` and `NOT_CONTAINS`** find a record by one element of a
   list, on every backend (`Filter("tags", Operator.CONTAINS, "urgent")`). An
   element equals the value as `EQ` has it. Only a list contains anything; a

@@ -82,9 +82,8 @@ def _build_query(
     """Compose a ``Query`` from typed-channel filter maps.
 
     ``filter_metadata`` entries are routed to the ``metadata`` column via
-    the ``metadata.X`` field-path convention already honored by all
-    backends (SQL backends route through their JSONB column; the memory
-    backend resolves the path through ``Record.get_nested_value``).
+    the ``metadata.X`` field path, which every backend reads as the
+    record's metadata (:func:`~dataknobs_data.query.resolve_field_path`).
     """
     filters: list[Filter] = []
     for k, v in (filter_data or {}).items():

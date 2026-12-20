@@ -25,7 +25,7 @@ from ..pooling.s3 import (
     is_s3_missing_object,
     validate_s3_session,
 )
-from ..query import Query, is_storage_key_field
+from ..query import Query, queried_value
 from ..query_logic import ComplexQuery
 from ..records import Record
 from ..streaming import (
@@ -543,12 +543,7 @@ class AsyncS3Database(
         ``EXISTS`` / ``REGEX`` / ``STARTS_WITH`` — is honored uniformly.
         """
         for filter in filters:
-            # The reserved storage-key field routes to the storage key.
-            if is_storage_key_field(filter.field):
-                field_value = record.id
-            else:
-                field_value = record.get_value(filter.field)
-            if not filter.matches(field_value):
+            if not filter.matches(queried_value(record, filter.field, record.id)):
                 return False
 
         return True
