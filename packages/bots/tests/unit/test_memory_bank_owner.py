@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 from typing import Any
 
 import pytest
 from dataknobs_common.exceptions import ConfigurationError
 from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
+from dataknobs_data.backends.sqlite import SyncSQLiteDatabase
 
 from dataknobs_bots.memory import AsyncMemoryBank, MemoryBank
+from dataknobs_bots.memory.bank import open_bank
 
 
 async def _done(value: Any) -> Any:
@@ -130,3 +133,13 @@ async def test_an_owned_record_keeps_its_owner_in_its_stored_form(banks: _Banks)
 def test_an_unknown_scope_is_refused(banks: _Banks) -> None:
     with pytest.raises(ConfigurationError, match=r"'global'.*private, shared"):
         banks.open("ann", "global")
+
+
+def test_a_bank_that_cannot_be_opened_leaves_no_database_open(tmp_path: Path) -> None:
+    db = SyncSQLiteDatabase({"path": str(tmp_path / "notes.db")})
+    db.connect()
+
+    with pytest.raises(ConfigurationError, match="scope"):
+        open_bank("notes", {"scope": "everyone"}, lambda name, config: (db, "external"))
+
+    assert db.conn is None

@@ -36,7 +36,14 @@ import logging
 import time
 from typing import Any
 
-from .bank import BankDatabaseFactory, EmptyBankProxy, MemoryBank, open_bank
+from .bank import (
+    SHARED_SCOPE,
+    BankDatabaseFactory,
+    EmptyBankProxy,
+    MemoryBank,
+    adding_for,
+    open_bank,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +153,8 @@ class ArtifactBank:
         self,
         data: dict[str, Any],
         source_stage: str = "import",
+        *,
+        shared_owner: str | None = None,
     ) -> None:
         """Additive: set fields and add section records from a compiled dict.
 
@@ -156,6 +165,8 @@ class ArtifactBank:
         Args:
             data: Compiled artifact dict (from ``compile()``).
             source_stage: Provenance label for added records.
+            shared_owner: Whose the records added to a section with
+                ``scope: shared`` are, when not the section's own owner's.
         """
         for field_name in self._field_defs:
             if field_name in data:
@@ -164,9 +175,12 @@ class ArtifactBank:
         for section_name, bank in self._sections.items():
             records = data.get(section_name, [])
             if isinstance(records, list):
+                target = bank
+                if shared_owner is not None and bank.scope == SHARED_SCOPE:
+                    target = adding_for(bank, shared_owner)
                 for record_data in records:
                     if isinstance(record_data, dict):
-                        bank.add(record_data, source_stage=source_stage)
+                        target.add(record_data, source_stage=source_stage)
 
     def replace_from_compiled(
         self,

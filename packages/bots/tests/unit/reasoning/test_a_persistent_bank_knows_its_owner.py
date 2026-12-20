@@ -59,6 +59,13 @@ def _stored(tmp_path: Path) -> list[str]:
         db.close()
 
 
+def _empty(tmp_path: Path) -> None:
+    db = SyncSQLiteDatabase({"path": str(tmp_path / "notes.db"), "table": "notes"})
+    db.connect()
+    db.clear()
+    db.close()
+
+
 def _store_without_an_owner(tmp_path: Path, *names: str) -> None:
     """Records as a version that did not write an owner left them."""
     db = SyncSQLiteDatabase({"path": str(tmp_path / "notes.db"), "table": "notes"})
@@ -268,6 +275,27 @@ async def test_a_seeded_record_a_conversation_removed_stays_removed(tmp_path: Pa
         await harness.bot.chat("Ann", _context("a"))
 
         assert _seen(harness, "a") == ["Ann"]
+
+
+@pytest.mark.parametrize("leaves_by", ["restart", "undo", "clear"])
+async def test_a_shared_seed_outlives_the_conversation_that_added_it(
+    tmp_path: Path, leaves_by: str
+) -> None:
+    seed = tmp_path / "seed.json"
+    seed.write_text(json.dumps({"notes": [{"name": "Seeded"}]}))
+    settings = _settings("artifact", _notes(tmp_path, scope="shared"), seed={"source": str(seed)})
+    async with await _bot(settings, "Alice", "Bob") as harness:
+        _empty(tmp_path)  # so that a conversation, not the new wizard, adds the seed
+        await harness.bot.chat("Alice", _context("a"))
+        await harness.bot.chat("Bob", _context("b"))
+        if leaves_by == "restart":
+            await harness.bot.chat("restart", _context("a"))
+        elif leaves_by == "undo":
+            await harness.bot.undo_last_turn(_context("a"))
+        else:
+            await harness.bot.clear_conversation("a")
+
+        assert _seen(harness, "b") == ["Seeded", "Bob"]
 
 
 # -- A bank whose backend changed -------------------------------------------

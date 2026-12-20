@@ -3395,8 +3395,8 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
 
         This method removes the conversation from both persistent storage and the
         internal cache, and what the reasoning strategy stored for it elsewhere
-        (``ReasoningStrategy.on_conversation_deleted``). The next chat() call with this conversation_id will start
-        a fresh conversation. Useful for:
+        (``ReasoningStrategy.on_conversation_deleted``). The next chat() call with
+        this conversation_id will start a fresh conversation. Useful for:
 
         - Implementing "start over" functionality
         - Privacy/data deletion requirements

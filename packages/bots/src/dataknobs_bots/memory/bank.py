@@ -28,6 +28,7 @@ import time
 import uuid
 import warnings
 from collections.abc import Awaitable, Callable, Mapping
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
@@ -1138,25 +1139,43 @@ def open_bank(
         db, storage_mode = SyncMemoryDatabase(), "inline"
     owner = None if storage_mode == "inline" else owner
     scope = config.get("scope", PRIVATE_SCOPE)
-    if stored is not None:
-        return MemoryBank.from_dict(
-            stored, db, owns_db=True, storage_mode=storage_mode, owner=owner, scope=scope
+    try:
+        if stored is not None:
+            return MemoryBank.from_dict(
+                stored, db, owns_db=True, storage_mode=storage_mode, owner=owner, scope=scope
+            )
+        # Support both flat keys (duplicate_strategy, match_fields) and nested
+        # duplicate_detection.{strategy, match_fields}.
+        duplicates = config.get("duplicate_detection", {})
+        return MemoryBank(
+            name=name,
+            schema=config.get("schema", {}),
+            db=db,
+            max_records=config.get("max_records"),
+            duplicate_strategy=config.get("duplicate_strategy")
+            or duplicates.get("strategy", "allow"),
+            match_fields=config.get("match_fields") or duplicates.get("match_fields"),
+            storage_mode=storage_mode,
+            owns_db=True,
+            owner=owner,
+            scope=scope,
         )
-    # Support both flat keys (duplicate_strategy, match_fields) and nested
-    # duplicate_detection.{strategy, match_fields}.
-    duplicates = config.get("duplicate_detection", {})
-    return MemoryBank(
-        name=name,
-        schema=config.get("schema", {}),
-        db=db,
-        max_records=config.get("max_records"),
-        duplicate_strategy=config.get("duplicate_strategy") or duplicates.get("strategy", "allow"),
-        match_fields=config.get("match_fields") or duplicates.get("match_fields"),
-        storage_mode=storage_mode,
-        owns_db=True,
-        owner=owner,
-        scope=scope,
-    )
+    except BaseException:
+        # No bank came of it to close the database
+        db.close()
+        raise
+
+
+def adding_for(bank: MemoryBank, owner: str) -> MemoryBank:
+    """*bank* over the same database, adding records that are *owner*'s.
+
+    The database stays *bank*'s to close.
+    """
+    other = copy(bank)
+    other._core = copy(bank._core)
+    other._core._owner = owner
+    other._owns_db = False
+    return other
 
 
 class EmptyBankProxy:

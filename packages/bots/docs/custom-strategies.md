@@ -331,6 +331,7 @@ as each conversation is reclaimed, rather than accumulating until shutdown.
 ### `on_conversation_deleted()` — Removing What a Conversation Stored
 
 `DynaBot.clear_conversation()` calls this before it deletes the conversation.
+Nothing else does: deleting a conversation from its storage directly skips it.
 Override it if your strategy stores anything of a conversation's elsewhere, and
 remove it there. The conversation may not be in memory, and an exception stops
 the deletion so that it can be tried again. The default does nothing;

@@ -1510,7 +1510,8 @@ conversation the others' records. Restart and undo leave them alone.
 
 A bank reads its whole table and picks out its own records, so a private bank
 gets slower as other conversations' records add up. `clear_conversation()`
-removes the conversation's own records along with it.
+removes the conversation's own records along with it; deleting a conversation
+from its storage directly leaves them behind.
 
 Using `MemoryBank` directly, pass `owner=` and `scope=`. A bank given no owner
 reads and clears every record in its database.
@@ -1518,9 +1519,11 @@ reads and clears every record in its database.
 ### Artifact Seeding
 
 Pre-populate an artifact from a JSON or JSONL file on first initialization.
-Seeding runs once per conversation. A section that already reads records, from a
+Seeding runs once per conversation, or per state for a wizard driven with
+`advance()`. A section that already reads records, from a
 [persistent backend](#bank-persistence), is not seeded: with `scope: shared`, the
-seed's records are added once for everybody.
+seed's records are added once for everybody, and no conversation's restart, undo
+or deletion removes them.
 
 ```yaml
 settings:

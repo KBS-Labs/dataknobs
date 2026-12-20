@@ -199,6 +199,11 @@ def _conversation_owner(conversation_id: str) -> str:
     return f"conversation:{conversation_id}"
 
 
+#: Whose a seed's records are in a shared section: nobody's who can restart,
+#: undo or be deleted, since everybody reads them.
+_SEED_OWNER = "seed"
+
+
 @dataclass
 class _ConvBankState:
     """Per-conversation live bank state for :class:`WizardReasoning`.
@@ -1488,6 +1493,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             self._artifact.populate_from_compiled(
                 {key: value for key, value in data.items() if key not in filled},
                 source_stage="seed",
+                shared_owner=_SEED_OWNER,
             )
             logger.info(
                 "Seeded artifact '%s' from %s",
