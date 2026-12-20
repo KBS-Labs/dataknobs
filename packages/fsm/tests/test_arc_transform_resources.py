@@ -804,7 +804,7 @@ async def test_async_arc_condition_unexpected_exception_errors_record() -> None:
     """A condition raising an UNEXPECTED error makes the *record* error.
 
     The async engine evaluates conditions as concurrent ``asyncio`` tasks in
-    ``_get_available_transitions``. A condition that raises a non-validation
+    ``get_available_transitions``. A condition that raises a non-validation
     error — most realistically ``require_resource()`` for a resource that is
     missing or down — means the engine could not evaluate whether the arc
     applies. It must NOT silently de-select that arc and fall through to the

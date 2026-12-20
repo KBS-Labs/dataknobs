@@ -272,7 +272,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from types import TracebackType
@@ -280,6 +280,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 from dataknobs_data import Record
 
+from ..core.arc import ArcDefinition, TransformSpec
 from ..core.context_factory import ContextFactory
 from ..core.data_modes import DataHandlingMode
 from ..core.fsm import FSM
@@ -289,10 +290,10 @@ from ..execution.async_engine import AsyncExecutionEngine
 from ..execution.common import TraversalStrategy, in_priority_order
 from ..execution.context import ExecutionContext
 from ..execution.history import ExecutionHistory
-from ..functions.base import RegisteredFunction, as_state_test_callable, state_step_args
+from ..functions.base import RegisteredFunction
 
 if TYPE_CHECKING:
-    from ..core.arc import ArcExecution, TransformSpec
+    from ..core.arc import ArcExecution
 from ..resources.manager import ResourceManager
 from ..storage.base import IHistoryStorage
 from ._resource_surface import ResourceSurface
@@ -387,13 +388,17 @@ class AdvancedFSM(ResourceSurface):
 
         self.fsm = fsm
         self.execution_mode = execution_mode
-        self._async_engine = AsyncExecutionEngine(fsm, custom_functions=custom_functions)
+        self._async_engine = AsyncExecutionEngine(
+            fsm, custom_functions=custom_functions, offload_functions=False
+        )
         # Stepping and execution run on the single async engine. The shared
         # base-class helpers (transform prep / result handling, failed-state
         # tracking, strategy) are inherited, and the synchronous step API drives
         # the async engine through the FSM's shared async→sync bridge.
         self._engine = self._async_engine
-        self._resource_manager = ResourceManager()
+        # The FSM's own manager, which holds what its configuration declares. An
+        # FSM assembled by hand may have none.
+        self._resource_manager = fsm.resource_manager or ResourceManager()
         self._history: ExecutionHistory | None = None
         self._storage: IHistoryStorage | None = None
         self._hooks = ExecutionHook()
@@ -525,7 +530,9 @@ class AdvancedFSM(ResourceSurface):
         # Use SINGLE processing mode as default
         processing_mode = ProcessingMode.SINGLE
 
-        context = ContextFactory.create_context(self.fsm, data, data_mode=processing_mode)
+        context = ContextFactory.create_context(
+            self.fsm, data, data_mode=processing_mode, resource_manager=self._resource_manager
+        )
 
         # Set initial state if provided
         if initial_state:
@@ -592,10 +599,8 @@ class AdvancedFSM(ResourceSurface):
         try:
             yield context
         finally:
-            # Cleanup
             if self._hooks.on_state_exit:
                 await self._hooks.on_state_exit(state_instance)
-            await self._resource_manager.cleanup()
 
     async def step(self, context: ExecutionContext, arc_name: str | None = None) -> StepResult:
         """Execute a single transition step.
@@ -924,7 +929,7 @@ class AdvancedFSM(ResourceSurface):
         return None
 
     async def _enter_initial_state_async(self, context: ExecutionContext) -> StepResult | None:
-        """Ensure initial state is entered with transforms (async)."""
+        """Enter the initial state, running its validators and transforms once."""
         error = self._prepare_initial_state(context)
         if error is not None:
             return error
@@ -938,7 +943,19 @@ class AdvancedFSM(ResourceSurface):
             return None
 
         if not context._initial_transforms_executed:
-            await self._execute_state_transforms_async(context, current_state)
+            record, data_before = context.data, context.get_data_snapshot()
+            if not await self._engine.establish_current_state(context):
+                self._put_back(context, record, data_before)
+                data = context.get_data_snapshot()
+                return StepResult(
+                    from_state=current_state,
+                    to_state=current_state,
+                    transition="error",
+                    data_before=data,
+                    data_after=data,
+                    success=False,
+                    error=context.last_error,
+                )
             context._initial_transforms_executed = True
         return None
 
@@ -984,37 +1001,6 @@ class AdvancedFSM(ResourceSurface):
         )
         return None
 
-    def _resolve_test_function(self, pre_test_name: str) -> Callable | None:
-        """Look up a pre-test function by name, in the form the call sites invoke.
-
-        Both callers do ``test_func(context.data, context)``, and a bare
-        ``IStateTestFunction`` is not callable --- it carries its condition on
-        ``.test``. The resulting ``TypeError`` was swallowed by their
-        arc-skipping ``except Exception``, so a registered interface condition
-        that said *yes* read as *no* and the arc silently disappeared, with the
-        step still reporting success.
-
-        :func:`as_state_test_callable` is the one place that judgement is made;
-        its docstring named the async engine's ``custom_functions`` merge as
-        "the one path that bypasses it", and this was a second --- ``AdvancedFSM``
-        does not go through ``build_fsm``, so nothing had normalized what it
-        stores.
-        """
-        registry = getattr(self.fsm, "function_registry", {})
-        if hasattr(registry, "functions"):
-            functions = registry.functions
-        else:
-            functions = registry
-        resolved = functions.get(pre_test_name) or self._custom_functions.get(pre_test_name)
-        return None if resolved is None else as_state_test_callable(resolved)
-
-    @staticmethod
-    def _test_result_is_truthy(result: Any) -> bool:
-        """Normalize pre-test result (handles ``(bool, reason)`` tuples)."""
-        if isinstance(result, tuple):
-            result = result[0]
-        return bool(result)
-
     def _get_candidate_arcs(
         self,
         context: ExecutionContext,
@@ -1031,45 +1017,6 @@ class AdvancedFSM(ResourceSurface):
         if signaled is not None:
             return signaled
         return None
-
-    def _get_available_transitions(
-        self, context: ExecutionContext, arc_name: str | None = None
-    ) -> list:
-        """Get available transitions from current state, in priority order (sync)."""
-        early = self._get_candidate_arcs(context)
-        if early is not None:
-            return early
-
-        # `_get_candidate_arcs` answers with a list when there is no current
-        # state, so there is one here. Re-read rather than asserted: the
-        # fallback is the same empty answer that helper would have given.
-        current_state = context.current_state
-        if current_state is None:
-            return []
-
-        arcs = self.fsm.get_outgoing_arcs(current_state)
-        transitions: list[Any] = []
-        for arc in arcs:
-            if arc_name and arc.name != arc_name:
-                continue
-            if arc.pre_test:
-                test_func = self._resolve_test_function(arc.pre_test)
-                if test_func:
-                    try:
-                        result = test_func(context.data, context)
-                    except Exception:
-                        logger.debug(
-                            "Pre-test '%s' for arc '%s' raised — arc skipped",
-                            arc.pre_test,
-                            arc.name,
-                            exc_info=True,
-                        )
-                        continue
-                    if self._test_result_is_truthy(result):
-                        transitions.append(arc)
-            else:
-                transitions.append(arc)
-        return in_priority_order(transitions)
 
     @staticmethod
     def _normalize_transform_names(
@@ -1093,6 +1040,8 @@ class AdvancedFSM(ResourceSurface):
         """
         if isinstance(transform, list):
             return transform
+        if isinstance(transform, TransformSpec):
+            return [transform]
         if isinstance(transform, str):
             stripped = transform.strip()
             if stripped.startswith("[") and stripped.endswith("]"):
@@ -1114,22 +1063,16 @@ class AdvancedFSM(ResourceSurface):
     ) -> "ArcExecution":
         """Build an ``ArcExecution`` from an arc and context.
 
-        Handles transform name normalization, ``ArcDefinition``
-        construction, and function registry merging.
+        Handles transform name normalization and function registry merging.
 
         Callers must check ``arc.transform`` before calling — this
         method always returns an ``ArcExecution`` instance.
         """
-        from ..core.arc import ArcDefinition, ArcExecution
+        from ..core.arc import ArcExecution
 
         normalized = self._normalize_transform_names(arc.transform)
-        arc_def = ArcDefinition(
-            target_state=arc.target_state,
-            pre_test=arc.pre_test,
-            transform=normalized if len(normalized) != 1 else normalized[0],
-            metadata=getattr(arc, "metadata", {}),
-        )
-        source_state = getattr(arc, "source_state", context.current_state or "")
+        arc_def = replace(arc, transform=normalized if len(normalized) != 1 else normalized[0])
+        source_state = arc.source_state or context.current_state or ""
 
         registry = getattr(self.fsm, "function_registry", {})
         if hasattr(registry, "functions"):
@@ -1245,24 +1188,6 @@ class AdvancedFSM(ResourceSurface):
             )
             step.complete(arc_taken=arc_name or "transition")
 
-    def _apply_transition(
-        self,
-        from_state: str,
-        arc: Any,
-        context: ExecutionContext,
-    ) -> bool:
-        """Pre-transform transition bookkeeping shared by sync and async paths.
-
-        Updates state and state instance, checks breakpoints.
-        Returns whether the new state is a breakpoint.
-
-        Callers must call :meth:`_record_transition` AFTER executing
-        state transforms so that trace/history capture post-transform data.
-        """
-        context.set_state(arc.target_state)
-        self._update_state_instance(context, arc.target_state)
-        return arc.target_state in self._breakpoints
-
     def _record_transition(
         self,
         from_state: str,
@@ -1303,10 +1228,10 @@ class AdvancedFSM(ResourceSurface):
                     exc_info=exc,
                 )
 
-    async def _get_available_transitions_async(
+    async def _get_available_transitions(
         self, context: ExecutionContext, arc_name: str | None = None
-    ) -> list:
-        """Get available transitions, in priority order, awaiting async pre-tests."""
+    ) -> list[ArcDefinition]:
+        """The arcs a step could take from the current state, in priority order."""
         early = self._get_candidate_arcs(context)
         if early is not None:
             return early
@@ -1317,32 +1242,7 @@ class AdvancedFSM(ResourceSurface):
         current_state = context.current_state
         if current_state is None:
             return []
-
-        arcs = self.fsm.get_outgoing_arcs(current_state)
-        transitions: list[Any] = []
-        for arc in arcs:
-            if arc_name and arc.name != arc_name:
-                continue
-            if arc.pre_test:
-                test_func = self._resolve_test_function(arc.pre_test)
-                if test_func:
-                    try:
-                        result = test_func(context.data, context)
-                        if inspect.isawaitable(result):
-                            result = await result
-                    except Exception:
-                        logger.debug(
-                            "Pre-test '%s' for arc '%s' raised — arc skipped",
-                            arc.pre_test,
-                            arc.name,
-                            exc_info=True,
-                        )
-                        continue
-                    if self._test_result_is_truthy(result):
-                        transitions.append(arc)
-            else:
-                transitions.append(arc)
-        return in_priority_order(transitions)
+        return await self._engine.get_available_transitions(current_state, context, arc_name)
 
     async def _execute_arc_transform_async(
         self,
@@ -1354,85 +1254,69 @@ class AdvancedFSM(ResourceSurface):
             return True, context.data
         arc_exec = self._prepare_arc_execution(arc, context)
         try:
-            result = await arc_exec.execute_async(context, context.data)
+            with self._engine.arc_transform_resources(arc, context) as resources:
+                result = await arc_exec.execute_async(
+                    context, context.data, arc_resources=resources
+                )
             return True, result
         except Exception as e:
             # The result names the failure's type; the log is where its text is.
             logger.error("Arc transform failed on '%s': %s", arc.name, e, exc_info=e)
             return False, str(e)
 
-    async def _execute_state_transforms_async(
-        self,
-        context: ExecutionContext,
-        state_name: str,
-    ) -> None:
-        """Execute state transforms, awaiting async functions.
+    @staticmethod
+    def _put_back(context: ExecutionContext, record: Any, data_before: dict[str, Any]) -> None:
+        """Undo a refused step's changes to the record.
 
-        Mirrors ExecutionEngine._execute_state_transforms() but awaits
-        results from async transform functions.
+        Refills ``record`` rather than replacing it, since it may be the
+        caller's own dict. ``data_before`` is a shallow copy: a record can hold
+        objects that cannot be copied, so a change made inside a nested value
+        stays.
+        """
+        if isinstance(record, dict):
+            record.clear()
+            record.update(data_before)
+        context.data = record
+
+    async def _enter_target(
+        self,
+        arc: ArcDefinition,
+        context: ExecutionContext,
+        record: Any,
+        data_before: dict[str, Any],
+    ) -> bool:
+        """Enter the arc's target state, or leave the record where it was.
+
+        A run ends when a validator refuses the record, so it does not matter
+        where the context is left. A step's caller can step again, and from the
+        target state that would carry the record past the validator.
 
         Args:
-            context: Execution context.
-            state_name: Name of the state being entered.
+            arc: The arc being taken.
+            context: Execution context, after the arc's transform.
+            record: ``context.data`` as it was before the step chose an arc.
+            data_before: What ``record`` held then.
+
+        Returns:
+            ``False`` if a validator refused the record.
         """
-        from dataknobs_fsm.core.data_wrapper import ensure_dict
-        from dataknobs_fsm.functions.base import FunctionContext
+        from_state, previous, visits = (
+            context.current_state,
+            context.previous_state,
+            len(context.state_history),
+        )
+        context.set_state(arc.target_state)
+        self._update_state_instance(context, arc.target_state)
+        if await self._engine.establish_current_state(context):
+            return True
 
-        # Get the state definition
-        state_def = self.fsm.get_state(state_name)
-        if not state_def:
-            return
-
-        # Use base class logic to prepare transforms
-        transform_functions, state_obj = self._engine.prepare_state_transform(state_def, context)
-
-        for transform_func in transform_functions:
-            # Skip running transforms on a record that already failed an
-            # upstream transform — mirrors the engine's behavior so a stepped
-            # record is not mutated/persisted after a transform raised. A state
-            # declared run_on_failure=True (recovery/cleanup/dead-letter) is
-            # exempt and runs regardless.
-            if self._engine.should_skip_state_transforms(context, state_def):
-                logger.debug(
-                    "Skipping transform in state '%s': record already failed in %s",
-                    state_name,
-                    self._engine.failed_states_sorted(context),
-                )
-                break
-            try:
-                # Create function context
-                func_context = FunctionContext(
-                    state_name=state_name,
-                    function_name=getattr(transform_func, "__name__", "transform"),
-                    metadata={"state": state_name},
-                    resources={},
-                    variables=context.variables,
-                )
-
-                # The state object for an inline lambda, (record, context) for
-                # anything that cannot take one argument -- decided by reading
-                # the signature, through the same helper the engine's own
-                # transform loop uses. This was a `try state_obj / except
-                # (TypeError, AttributeError)` pair, and an `except` cannot
-                # tell a failed argument binding from a failed body: a
-                # transform with an ordinary bug in it ran twice.
-                args = state_step_args(
-                    transform_func,
-                    state_obj=state_obj,
-                    record=ensure_dict(context.data),
-                    context=func_context,
-                )
-                result = transform_func(*args)
-
-                # Await if the result is a coroutine
-                if inspect.isawaitable(result):
-                    result = await result
-
-                # Process result using base class logic
-                self._engine.process_transform_result(result, context, state_name)
-
-            except Exception as e:
-                self._engine.handle_transform_error(e, context, state_name)
+        context.current_state = from_state
+        context.previous_state = previous
+        del context.state_history[visits:]
+        self._put_back(context, record, data_before)
+        if from_state is not None:
+            self._update_state_instance(context, from_state)
+        return False
 
     def _find_initial_state(self) -> str | None:
         """Find the initial state in the FSM (shared logic).
@@ -1446,6 +1330,27 @@ class AdvancedFSM(ResourceSurface):
         return None
 
     # ========== Synchronous Execution Methods ==========
+
+    def _peek_transitions(
+        self, context: ExecutionContext
+    ) -> tuple[list[ArcDefinition], str | None]:
+        """What :class:`FSMDebugger` shows as available, without taking a step.
+
+        Returns:
+            The arcs, and the message of whatever stopped them being listed,
+            usually a condition that raised. A step would fail there; looking at
+            a state should not.
+        """
+        data = context.data
+        signal = data.get("_transition_signal") if isinstance(data, dict) else None
+        try:
+            return self.fsm.get_sync_bridge().run(self._get_available_transitions(context)), None
+        except Exception as e:
+            return [], str(e)
+        finally:
+            # Listing the arcs consumes the signal, which belongs to the step.
+            if signal is not None:
+                data["_transition_signal"] = signal
 
     def execute_step_sync(
         self, context: ExecutionContext, arc_name: str | None = None
@@ -1482,6 +1387,8 @@ class AdvancedFSM(ResourceSurface):
         start_time = time.time()
         from_state = context.current_state or "initial"
         data_before = context.get_data_snapshot()
+        if context.resource_manager is None:
+            context.resource_manager = self._resource_manager
 
         try:
             error_result = await self._enter_initial_state_async(context)
@@ -1489,7 +1396,9 @@ class AdvancedFSM(ResourceSurface):
                 return error_result
             from_state = context.current_state or from_state
 
-            transitions = await self._get_available_transitions_async(context, arc_name)
+            # Before choosing an arc, which consumes a pending transition signal.
+            record, before_arc = context.data, context.get_data_snapshot()
+            transitions = await self._get_available_transitions(context, arc_name)
             arc = self._engine.choose_transition(transitions, context)
             if arc is None:
                 return StepResult(
@@ -1518,8 +1427,17 @@ class AdvancedFSM(ResourceSurface):
                     error=result,
                 )
 
-            at_breakpoint = self._apply_transition(from_state, arc, context)
-            await self._execute_state_transforms_async(context, arc.target_state)
+            if not await self._enter_target(arc, context, record, before_arc):
+                return StepResult(
+                    from_state=from_state,
+                    to_state=from_state,
+                    transition=arc.name or "error",
+                    data_before=data_before,
+                    data_after=context.get_data_snapshot(),
+                    duration=time.time() - start_time,
+                    success=False,
+                    error=context.last_error,
+                )
             self._record_transition(from_state, arc, context)
             await self._call_hook_async("on_state_exit", from_state)
             await self._call_hook_async("on_state_enter", arc.target_state)
@@ -1534,7 +1452,7 @@ class AdvancedFSM(ResourceSurface):
                 duration=time.time() - start_time,
                 success=success,
                 error=error,
-                at_breakpoint=at_breakpoint,
+                at_breakpoint=arc.target_state in self._breakpoints,
                 is_complete=self._is_at_end_state(context),
                 failed_states=failed_states,
             )
@@ -1728,6 +1646,11 @@ class AdvancedFSM(ResourceSurface):
         providers. A sync-only ``AdvancedFSM`` has no other ergonomic way to
         reach :meth:`FSM.close`; without this, its bridge daemon thread would
         live until process exit.
+
+        The manager is the FSM's own, so this also closes the resources the
+        configuration declares. If an ``FSM`` instance was passed to the
+        constructor and is still used elsewhere, do not close this wrapper until
+        that use has finished.
 
         Use :meth:`aclose` (or ``async with``) from async code so providers
         whose cleanup is a coroutine are awaited rather than skipped.
@@ -1989,8 +1912,10 @@ class FSMDebugger:
             print(f"  {key}: {value}")
 
         # Print available transitions
-        transitions = self.fsm._get_available_transitions(self.context)
-        if transitions:
+        transitions, error = self.fsm._peek_transitions(self.context)
+        if error is not None:
+            print(f"\nCould not list the available transitions: {error}")
+        elif transitions:
             print("\nAvailable Transitions:")
             for arc in transitions:
                 print(f"  - {arc.name or 'unnamed'} -> {arc.target_state}")
@@ -2004,11 +1929,14 @@ class FSMDebugger:
         """Get detailed information about current state.
 
         Returns:
-            Dictionary with state details
+            Dictionary with state details. ``error`` is present only when there
+            is no session, or when the available transitions could not be
+            listed, usually because a condition raised.
         """
         if not self.context:
             return {"error": "No active debugging session"}
 
+        transitions, error = self.fsm._peek_transitions(self.context)
         return {
             "state": self.context.current_state,
             "previous_state": self.context.previous_state,
@@ -2017,9 +1945,9 @@ class FSMDebugger:
             "step_count": self.step_count,
             "at_breakpoint": self.context.current_state in self.fsm._breakpoints,
             "available_transitions": [
-                {"name": arc.name, "target": arc.target_state}
-                for arc in self.fsm._get_available_transitions(self.context)
+                {"name": arc.name, "target": arc.target_state} for arc in transitions
             ],
+            **({"error": error} if error is not None else {}),
         }
 
     def get_history(self, limit: int = 10) -> list[StepResult]:

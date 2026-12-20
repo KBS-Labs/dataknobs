@@ -279,7 +279,7 @@ def test_a_callable_arc_pre_test_opens_the_arc() -> None:
 def test_an_interface_arc_pre_test_opens_the_arc() -> None:
     """A bare ``IStateTestFunction`` is not callable, and the arc used to vanish.
 
-    ``AdvancedFSM._resolve_test_function`` handed the registered object
+    ``AdvancedFSM``'s stepping once handed the registered object
     straight to its two call sites, which invoke it as ``func(data,
     context)``. The resulting ``TypeError`` was swallowed by the
     arc-skipping ``except Exception``, so a condition that said *yes* read

@@ -34,8 +34,8 @@ class ResourceSurface:
     """Register a provider, list what is registered, read what leaked.
 
     Mixed into all three API classes. ``_resource_manager`` is *declared* here
-    and constructed by the class that mixes this in --- two of the three build
-    their own manager and ``SimpleFSM`` caches the one it borrows, so the
+    and constructed by the class that mixes this in --- ``AdvancedFSM`` uses
+    its FSM's own manager and ``SimpleFSM`` caches the one it borrows, so the
     attribute exists on all three before any method here is reachable.
     """
 

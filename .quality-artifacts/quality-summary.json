@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-20T02:54:33Z",
+  "timestamp": "2026-12-20T03:16:46Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
@@ -14,7 +14,7 @@
     "common": "d0fcb2830a3cc09687378519cf3c2733139584fabac2220763323f9cfb59144c",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
     "data": "50f1028c0b0ae53b0d20caf290289eb42457a511fc9749193c63c1900412c2c7",
-    "fsm": "5e7aa450d08199f4fc1d5e9297d970a25db299532e2e52d9c4de37afe8bf1b4a",
+    "fsm": "f6b6e934b5207edd43a4cc44e4cc12c0959f61ec049913df0a9e34fd7544d3be",
     "legacy": "62c8bb7efa5e96033069ccb6f7e6a9d76c48a96d617983f2c15282d1ad89d32b",
     "llm": "635e695623d395e3f05c2b6fbaf45a76bb314865d2f88c641a86f25ac33fca62",
     "structures": "545ea57390dc2b94d696140966730e6841716893d67c1a3b87622b0709ed26ee",
@@ -27,15 +27,15 @@
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
     "workspace_tests": "16d0235f478f6351cfd07a407535dcc8e5bf21762928527a2adbc55570edc6cb",
-    "docs": "e224229be5255877a92fde6ee958df9ed0772a31892969d012e8fbe04d48b091"
+    "docs": "7fc0ebffae6eb9896ce108c0460d6f1a5ad04a6080502689f52552354d171553"
   },
-  "total_seconds": 72,
+  "total_seconds": 69,
   "checks": {
     "workflow_lint": {
       "status": "pass",
       "exit_code": 0,
       "tool": "lint-workflows.sh",
-      "duration_seconds": 1
+      "duration_seconds": 0
     },
     "shell_lint": {
       "status": "pass",
@@ -47,28 +47,28 @@
       "status": "pass",
       "exit_code": 0,
       "tool": "quality-contract.py",
-      "duration_seconds": 4
+      "duration_seconds": 5
     },
     "validation": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 14
+      "duration_seconds": 13
     },
     "provisioning": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "quality-contract.py",
-      "duration_seconds": 1
+      "duration_seconds": 0
     },
     "unit_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 37,
-      "workspace_guards_seconds": 37,
+      "duration_seconds": 35,
+      "workspace_guards_seconds": 35,
       "suite_seconds": {
         "bots": 24,
         "fsm": 11
@@ -88,7 +88,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "mkdocs",
-      "duration_seconds": 33
+      "duration_seconds": 34
     },
     "documentation_versions": {
       "status": "pass",

@@ -356,6 +356,8 @@ the arc's resources; resources are acquired once for the scope of the
 invocation (acquired before the retry loop and reused across attempts) and
 released afterward.
 
+A step through `AdvancedFSM` supplies the same resources as a full run.
+
 ```yaml
 resources:
   - name: target_db
