@@ -21,7 +21,7 @@ from dataknobs_data.pooling.s3 import (
     is_s3_conditional_conflict,
     is_s3_missing_object,
 )
-from dataknobs_data.query import Query, is_storage_key_field
+from dataknobs_data.query import Query, queried_value
 from dataknobs_data.query_logic import ComplexQuery
 from dataknobs_data.records import Record
 from dataknobs_data.streaming import (
@@ -489,12 +489,7 @@ class SyncS3Database(
         record = self._s3_object_to_record(json.loads(response["Body"].read()))
 
         for filter in query.filters:
-            # The reserved storage-key field routes to the storage key.
-            if is_storage_key_field(filter.field):
-                field_value = record.id
-            else:
-                field_value = record.get_value(filter.field)
-            if not filter.matches(field_value):
+            if not filter.matches(queried_value(record, filter.field, record.id)):
                 return None
 
         return record

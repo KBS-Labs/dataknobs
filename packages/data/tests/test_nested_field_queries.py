@@ -221,7 +221,7 @@ class TestNestedFieldQueries:
         assert {r.id for r in results} == {"reading-1", "reading-2"}
 
     def test_metadata_as_field_not_attribute(self):
-        """Test that 'metadata' field is accessed before metadata attribute.
+        """``get_value`` reads a field named 'metadata' before the attribute.
 
         This is a regression test for a bug where get_nested_value() would
         always check record.metadata attribute for paths like 'metadata.key',
@@ -249,20 +249,14 @@ class TestNestedFieldQueries:
         assert loaded.get_value("metadata.user_id") == "alice"
         assert loaded.get_value("metadata.session") == "abc"
 
-        # Test querying by nested field
+        # A query is different: there ``metadata.`` is the record's metadata,
+        # as it is on every backend.
         query = Query(filters=[Filter("metadata.user_id", Operator.EQ, "alice")])
-        results = db.search(query)
-        assert len(results) == 1
-        assert results[0].id == "test-field-metadata"
-
-        # Query with different value should return nothing
-        query = Query(filters=[Filter("metadata.user_id", Operator.EQ, "bob")])
-        results = db.search(query)
-        assert len(results) == 0
+        assert db.search(query) == []
 
     @pytest.mark.asyncio
     async def test_metadata_as_field_async(self):
-        """Test metadata field access with async database."""
+        """A record that mirrors its ``metadata`` field in its metadata is found."""
         import uuid
 
         db = AsyncMemoryDatabase()
@@ -274,6 +268,7 @@ class TestNestedFieldQueries:
                     "conversation_id": f"conv-{user}-{idx}",
                     "metadata": {"user_id": user, "active": True},
                 },
+                metadata={"user_id": user},
                 storage_id=f"conv-{user}-{uuid.uuid4()}",
             )
             await db.create(record)
@@ -282,7 +277,6 @@ class TestNestedFieldQueries:
         query = Query(filters=[Filter("metadata.user_id", Operator.EQ, "alice")])
         results = await db.search(query)
 
-        # Should find records with metadata field containing user_id=alice
         assert len(results) == 2
         for result in results:
             assert result.get_value("metadata.user_id") == "alice"

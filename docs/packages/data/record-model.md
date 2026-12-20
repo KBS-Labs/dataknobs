@@ -212,9 +212,10 @@ record._invalid            # AttributeError - attribute access refuses these
 ### Nested Value Access (Dot-Notation)
 
 `get_value()` supports dot-notation for accessing nested values within
-fields and metadata.  The same convention is used by the Query/Filter system
-across all backends, so what you can access with `get_value()` you can also
-filter on.
+fields and metadata.  Filters and sorts use the same convention on every backend,
+with one difference: in a query `metadata.<key>` is always the record's
+metadata, where `get_value()` reads a data field named `metadata` first, if the
+record has one.
 
 ```python
 record = Record(

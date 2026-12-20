@@ -88,7 +88,7 @@ class ElasticsearchBaseConfig:
         return host, port, index, extra_config
 
 
-#: The longest string a data field's keyword sub-field indexes. Lucene refuses a
+#: The longest string a field's keyword sub-field indexes. Lucene refuses a
 #: term past 32766 bytes, and the document with it; this many characters fit
 #: whatever they are. A longer one is stored and text-searched, not compared.
 KEYWORD_IGNORE_ABOVE = 8191
@@ -144,7 +144,7 @@ class ElasticsearchIndexManager:
     def get_index_mappings(vector_fields: dict[str, int] | None = None) -> dict:
         """Get index mappings with vector field support.
 
-        A string in a record's data is text, for searching its words, with a
+        A string in a record's data or metadata is text, for searching its words, with a
         ``keyword`` sub-field holding its full value for comparing and sorting.
         ``date_detection`` is off, so a string stays one whatever the first
         document holds: two strings compare as text, as on every backend. A field
@@ -160,8 +160,8 @@ class ElasticsearchIndexManager:
             "date_detection": False,
             "dynamic_templates": [
                 {
-                    "data_strings": {
-                        "path_match": "data.*",
+                    f"{half}_strings": {
+                        "path_match": f"{half}.*",
                         "match_mapping_type": "string",
                         "mapping": {
                             "type": "text",
@@ -174,6 +174,7 @@ class ElasticsearchIndexManager:
                         },
                     }
                 }
+                for half in ("data", "metadata")
             ],
             "properties": {
                 "id": {"type": "keyword"},
@@ -378,7 +379,7 @@ class ElasticsearchRecordSerializer:
             "data": data_dict,
             "metadata": record.metadata,
         }
-        lists = list_paths(data_dict)
+        lists = list_paths(data=data_dict, metadata=record.metadata or {})
         if lists:
             doc[LIST_FIELDS] = lists
 

@@ -1098,4 +1098,8 @@ def test_the_storage_key_is_never_a_list(op: Operator) -> None:
     ],
 )
 def test_the_paths_that_hold_a_list(data: dict[str, Any], paths: list[str]) -> None:
-    assert list_paths(data) == paths
+    assert list_paths(data=data) == paths
+
+
+def test_a_list_in_the_metadata_is_named_there() -> None:
+    assert list_paths(data={"a": [1]}, metadata={"b": {"c": [1]}}) == ["data.a", "metadata.b.c"]

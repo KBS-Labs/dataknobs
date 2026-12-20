@@ -143,3 +143,119 @@ def test_a_bank_that_cannot_be_opened_leaves_no_database_open(tmp_path: Path) ->
         open_bank("notes", {"scope": "everyone"}, lambda name, config: (db, "external"))
 
     assert db.conn is None
+
+
+class _SyncReads(SyncMemoryDatabase):
+    """An in-memory database that says how many records it has returned."""
+
+    returned = 0
+
+    def search(self, query: Any) -> list[Any]:
+        found = super().search(query)
+        self.returned += len(found)
+        return found
+
+
+class _AsyncReads(AsyncMemoryDatabase):
+    """The async twin of ``_SyncReads``."""
+
+    returned = 0
+
+    async def search(self, query: Any) -> list[Any]:
+        found = await super().search(query)
+        self.returned += len(found)
+        return found
+
+
+@pytest.mark.parametrize(
+    ("call", "records_read"),
+    [
+        (lambda b: b.count(), 1),
+        (lambda b: b.all(), 1),
+        (lambda b: b.find(name="Soup"), 1),
+        (lambda b: b.add({"name": "Stew"}), 0),
+        (lambda b: b.undo_to_checkpoint("1"), 1),
+        (lambda b: b.clear(), 1),
+        (lambda b: b.count_without_owner(), 0),
+    ],
+    ids=["count", "all", "find", "add", "undo", "clear", "count-without-owner"],
+)
+async def test_a_private_bank_reads_no_one_elses_records(
+    banks: _Banks, call: Any, records_read: int
+) -> None:
+    banks.db = _SyncReads() if banks.cls is MemoryBank else _AsyncReads()
+    for owner in ("ann", "bob", "cat"):
+        await _done(banks.open(owner).add({"name": "Soup"}))
+    ann = banks.open("ann")
+
+    banks.db.returned = 0
+    await _done(call(ann))
+
+    assert banks.db.returned == records_read
+
+
+async def test_clearing_and_undoing_a_shared_bank_read_only_the_owners(banks: _Banks) -> None:
+    banks.db = _SyncReads() if banks.cls is MemoryBank else _AsyncReads()
+    for owner in ("ann", "bob", "cat"):
+        await _done(banks.open(owner).add({"name": "Soup"}))
+    ann = banks.open("ann", "shared")
+
+    for call in (ann.undo_to_checkpoint(None, kept=[]), ann.clear()):
+        await _done(call)
+    assert banks.db.returned == 1
+
+
+async def test_a_field_named_metadata_does_not_hide_a_record(banks: _Banks) -> None:
+    """Whose a record is, is in its own metadata, not in a field of that name."""
+    ann, bob = banks.open("ann"), banks.open("bob")
+    await _done(ann.add({"name": "Soup", "metadata": {"owner": "bob"}}))
+
+    assert await _names(ann) == ["Soup"]
+    assert await _names(bob) == []
+
+
+def test_an_unknown_duplicate_strategy_is_refused(banks: _Banks) -> None:
+    """It used to add every duplicate, as ``allow`` does."""
+    with pytest.raises(ConfigurationError, match=r"'update'.*allow, reject, merge"):
+        banks.open(None, duplicate_strategy="update")
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"duplicate_strategy": "update"}, {"duplicate_detection": {"strategy": "update"}}],
+    ids=["flat", "nested"],
+)
+def test_a_configured_bank_with_an_unknown_duplicate_strategy_is_refused(
+    config: dict[str, Any],
+) -> None:
+    with pytest.raises(ConfigurationError, match="'update'"):
+        open_bank("notes", config)
+
+
+@pytest.mark.parametrize("value", ["reject", ["reject"]], ids=["string", "list"])
+def test_a_duplicate_detection_that_is_not_a_mapping_is_refused(value: Any) -> None:
+    with pytest.raises(ConfigurationError, match=r"'notes'.*duplicate_detection.*'strategy'"):
+        open_bank("notes", {"duplicate_detection": value})
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{}, {"duplicate_strategy": None}, {"duplicate_detection": None}]
+    + [{"duplicate_detection": {"strategy": None}}],
+)
+def test_a_strategy_left_empty_allows_duplicates(config: dict[str, Any]) -> None:
+    bank = open_bank("notes", config)
+    assert bank.add({"name": "Soup"}) != bank.add({"name": "Soup"})
+
+
+async def test_a_bank_stored_with_an_unknown_strategy_is_still_restored(
+    banks: _Banks, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A conversation saved before the strategy was checked has to open again."""
+    stored = {"name": "notes", "duplicate_strategy": "update"}
+
+    bank = await _done(banks.cls.from_dict(stored, banks.db))
+
+    assert await _done(bank.add({"name": "Soup"})) != await _done(bank.add({"name": "Soup"}))
+    assert (await _done(bank.to_dict()))["duplicate_strategy"] == "allow"
+    assert "unknown duplicate_strategy 'update'" in caplog.text

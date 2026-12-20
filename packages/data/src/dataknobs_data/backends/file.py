@@ -31,7 +31,7 @@ from ..database import (
     prepare_atomic_batch,
 )
 from ..exceptions import DuplicateRecordError
-from ..query import Query, is_storage_key_field
+from ..query import Query, queried_value
 from ..query_logic import ComplexQuery
 from ..records import Record
 from ..streaming import (
@@ -709,12 +709,7 @@ class AsyncFileDatabase(
                 # Apply filters
                 matches = True
                 for filter in query.filters:
-                    # The reserved storage-key field routes to the storage key.
-                    if is_storage_key_field(filter.field):
-                        field_value = record_id
-                    else:
-                        field_value = record.get_value(filter.field)
-                    if not filter.matches(field_value):
+                    if not filter.matches(queried_value(record, filter.field, record_id)):
                         matches = False
                         break
 
@@ -1084,12 +1079,7 @@ class SyncFileDatabase(
                 # Apply filters
                 matches = True
                 for filter in query.filters:
-                    # The reserved storage-key field routes to the storage key.
-                    if is_storage_key_field(filter.field):
-                        field_value = record_id
-                    else:
-                        field_value = record.get_value(filter.field)
-                    if not filter.matches(field_value):
+                    if not filter.matches(queried_value(record, filter.field, record_id)):
                         matches = False
                         break
 

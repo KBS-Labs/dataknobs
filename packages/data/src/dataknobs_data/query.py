@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     import numpy as np
 
     from .query_logic import ComplexQuery
+    from .records import Record
     from .vector.types import DistanceMetric
 
 
@@ -166,7 +167,7 @@ RESERVED_KEY_FIELD = "id"
 Both ``Filter(RESERVED_KEY_FIELD, ...)`` and ``SortSpec(RESERVED_KEY_FIELD, ...)``
 target the record's storage key on every backend — never a value stored under the
 same name in the record's ``data``. This is the only reserved *bare* field name:
-``metadata.<x>`` is a separate SQL-only prefix that routes to the metadata column,
+``metadata.<x>`` addresses the record's metadata (:func:`resolve_field_path`),
 and any ``<entity>_id`` (e.g. ``node_id``, ``sku``) is an ordinary data field. To
 query a secondary identifier held in ``data``, name that field something other
 than ``id`` so it is not shadowed by the storage-key routing.
@@ -181,6 +182,69 @@ def is_storage_key_field(field_name: str) -> bool:
     reserved name by construction.
     """
     return field_name == RESERVED_KEY_FIELD
+
+
+_METADATA_FIELD_PREFIX = "metadata."
+
+
+def resolve_field_path(field: str) -> tuple[str, str]:
+    """Resolve which half of a record a filter or sort field addresses, and the path in it.
+
+    ``metadata.<path>`` addresses the record's metadata at ``<path>``, never a
+    data field that is itself named ``metadata``; every other field addresses
+    the data at the field itself. A dot separates the parts of a path. The
+    single source of truth every backend consults instead of testing the prefix
+    inline, so none disagrees on where a field lives.
+
+    The reserved storage-key field is in neither half, so callers MUST gate on
+    :func:`is_storage_key_field` first.
+
+    Returns:
+        ``("metadata", path)`` or ``("data", path)``.
+
+    Raises:
+        ValueError: if *field* is the reserved storage-key field.
+    """
+    if is_storage_key_field(field):
+        raise ValueError(
+            f"resolve_field_path() is for non-storage-key fields, but {field!r} is the "
+            f"reserved storage-key field, which is in neither a record's data nor its "
+            f"metadata. Gate the call on is_storage_key_field()."
+        )
+    if field.startswith(_METADATA_FIELD_PREFIX):
+        return "metadata", field[len(_METADATA_FIELD_PREFIX) :]
+    return "data", field
+
+
+def queried_value(record: Record, field: str, storage_key: str | None) -> Any:
+    """The value a filter or sort on ``field`` reads from ``record``.
+
+    What every search done in Python asks, so it reads a field from where the
+    backends that translate a query do. ``Record.get_value`` is not that: it
+    also reads ``metadata.<key>`` from a data field named ``metadata``, and
+    ``fields.<name>`` as the field ``<name>``.
+
+    Args:
+        record: The record.
+        field: A filter's or a sort's field.
+        storage_key: The key the record is stored under, which the reserved
+            storage-key field names.
+
+    Returns:
+        The value, ``None`` when there is none.
+    """
+    if is_storage_key_field(field):
+        return storage_key
+    half, path = resolve_field_path(field)
+    if half == "metadata":
+        value: Any = record.metadata
+        parts = path.split(".")
+    else:
+        name, *parts = path.split(".")
+        value = record.get_value(name)
+    for part in parts:
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
 
 
 def _hashable(value: Any) -> Any:

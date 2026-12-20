@@ -104,12 +104,18 @@ for a status outside the list, and returns neither. Add
 ### Nested Field Queries (Dot-Notation)
 
 Query nested fields using dot notation.  Dots in field names are **always**
-interpreted as JSON path separators — this convention is consistent across
-`Record.get_value()`, in-memory filtering, and all SQL backends (PostgreSQL,
-SQLite, DuckDB).
+interpreted as JSON path separators, in `Record.get_value()` and on every
+backend.
+
+`metadata.<key>` is the record's metadata, never a data field that is itself
+named `metadata`. That is true of filters and sorts on every backend.
+`Record.get_value("metadata.<key>")` differs: it reads a data field of that name
+first, when the record has one. A backend of your own that filters in Python gets
+the same answers from `queried_value(record, field, storage_key)`, and one that
+translates a query from `resolve_field_path(field)`, both in `dataknobs_data`.
 
 ```python
-# Query metadata fields (routes to the "metadata" JSONB column in SQL)
+# Query the record's metadata (the "metadata" JSONB column in SQL)
 query = Query(filters=[
     Filter("metadata.type", Operator.EQ, "sensor_reading"),
     Filter("metadata.version", Operator.GTE, 2)
@@ -133,10 +139,11 @@ query = Query(filters=[
 
 | Backend | `metadata.version` | `config.timeout` |
 |---------|---------------------|-------------------|
-| Memory / File | `record.get_value("metadata.version")` | `record.get_value("config.timeout")` |
+| Memory / File / S3 | `record.metadata["version"]` | `record.get_value("config")["timeout"]` |
 | PostgreSQL | `metadata->>'version'` | `data->'config'->>'timeout'` |
 | SQLite | `json_extract(metadata, '$.version')` | `json_extract(data, '$.config.timeout')` |
 | DuckDB | `json_extract_string(metadata, '$.version')` | `json_extract_string(data, '$.config.timeout')` |
+| Elasticsearch | `metadata.version` | `data.config.timeout` |
 
 Type casting is applied automatically for numeric, boolean, and datetime
 comparisons on PostgreSQL and DuckDB.

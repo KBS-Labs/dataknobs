@@ -556,6 +556,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not read them, and the wizard logs a warning with their number when it is
   built. `scope: shared` reads them. See "Bank Scope" in `docs/configuration.md`.
 
+- **Breaking: a memory bank's duplicate strategy has to be one that exists**:
+  `allow`, `reject` or `merge`, as `duplicate_strategy` or
+  `duplicate_detection.strategy`. Any other raises `ConfigurationError`, when the
+  wizard is built or a bank is constructed. It used to add every duplicate, as
+  `allow` does; write `allow` to keep that. A conversation stored with such a bank
+  still opens: its bank is read as `allow`, with a warning, and saved as `allow`
+  from then on.
+
+- **A private memory bank asks its database for its own records**, rather than
+  reading every conversation's and picking out its own. `add()` counts them only
+  when the bank has a `max_records`.
+
 - **A restart seeds the artifact again**, as does undoing the conversation's first
   turn. Both used to leave the sections without the seed's records, where a new
   conversation has them. To remove an `advance()` state's records from a

@@ -817,7 +817,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         artifact_config = wizard_fsm.settings.get("artifact")
         if artifact_config:
             self._setup_artifact_static(artifact_config)
-        self._check_bank_scopes()
+        self._check_bank_settings()
         if artifact_config:
             self._build_artifact_instance()
         else:
@@ -1243,30 +1243,39 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             not is_default_backend(cfg, sync_backends) for cfg in self._bank_configs.values()
         )
 
-    def _check_bank_scopes(self) -> None:
-        """Refuse a bank whose ``scope`` cannot be honoured.
+    def _check_bank_settings(self) -> None:
+        """Refuse a bank whose ``scope`` or duplicate strategy cannot be honoured.
 
         Raises:
-            ConfigurationError: If a ``scope`` is not one a bank has, or a
-                bank kept in memory is to be shared: each conversation has a
-                memory of its own, so nothing would be.
+            ConfigurationError: If either is not one a bank has, or a bank
+                kept in memory is to be shared: each conversation has a memory
+                of its own, so nothing would be.
         """
         from dataknobs_common.exceptions import ConfigurationError, _written_by_dataknobs
         from dataknobs_data import is_default_backend
         from dataknobs_data.backends import sync_backends
 
-        from ..memory.bank import BANK_SCOPES, PRIVATE_SCOPE, SHARED_SCOPE
+        from ..memory.bank import (
+            BANK_SCOPES,
+            PRIVATE_SCOPE,
+            SHARED_SCOPE,
+            duplicate_settings_problem,
+        )
 
         for name, cfg in self._bank_configs.items():
             scope = cfg.get("scope", PRIVATE_SCOPE)
+            duplicates = duplicate_settings_problem(cfg)
+            setting = "scope"
             if scope not in BANK_SCOPES:
                 problem = f"unknown scope {scope!r}; expected one of: {', '.join(BANK_SCOPES)}"
             elif scope == SHARED_SCOPE and is_default_backend(cfg, sync_backends):
                 problem = "'scope: shared' needs a persistent 'backend'"
+            elif duplicates:
+                setting, problem = "duplicate_strategy", duplicates
             else:
                 continue
             raise _written_by_dataknobs(
-                ConfigurationError(f"Memory bank {name!r}: {problem}", context={"setting": "scope"})
+                ConfigurationError(f"Memory bank {name!r}: {problem}", context={"setting": setting})
             )
 
     def _report_records_without_owner(self) -> None:

@@ -30,6 +30,7 @@ from ..query import (
     Query,
     SortOrder,
     is_storage_key_field,
+    resolve_field_path,
     NAIVE_TIMESTAMP_SHAPE,
     ZONED_TIMESTAMP_SHAPE,
     membership_values,
@@ -56,10 +57,6 @@ from .sql_types import (
 
 # Field name segments must be valid identifiers to prevent SQL injection.
 _FIELD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
-# A field prefixed ``metadata.`` addresses the metadata JSONB column; any other
-# (non-storage-key) field addresses the data JSONB column.
-_METADATA_FIELD_PREFIX = "metadata."
 
 
 class PageKey(NamedTuple):
@@ -99,36 +96,13 @@ def _json_can_carry(value: Any) -> bool:
 
 
 def resolve_json_column_and_path(field: str) -> tuple[str, str]:
-    """Resolve the JSON column and nested path for a non-storage-key field.
-
-    A ``metadata.<path>`` field addresses the ``metadata`` JSONB column at
-    ``<path>``; every other field addresses the ``data`` column at the field
-    itself. The single source of truth for the ``metadata.`` prefix routing that
-    every SQL filter/sort translator consults instead of testing the prefix
-    inline, so the filter and sort paths cannot disagree on where a field lives.
-
-    The reserved storage-key field addresses the record's ``id`` column, not a
-    JSON column, so callers MUST gate on :func:`is_storage_key_field` first; the
-    precondition is enforced (a fail-loud ``ValueError`` rather than a silent
-    mis-route to ``("data", "id")``) so a future caller cannot reopen the
-    storage-key-shadowing footgun.
-
-    Returns:
-        A ``(column, nested_path)`` pair naming the target JSONB column and the
-        dot-notation path within it.
-
-    Raises:
-        ValueError: if *field* is the reserved storage-key field.
-    """
-    if is_storage_key_field(field):
-        raise ValueError(
-            f"resolve_json_column_and_path() is for non-storage-key fields, but "
-            f"{field!r} is the reserved storage-key field (it addresses the 'id' "
-            f"column, not a JSON column). Gate the call on is_storage_key_field()."
-        )
-    if field.startswith(_METADATA_FIELD_PREFIX):
-        return "metadata", field[len(_METADATA_FIELD_PREFIX) :]
-    return "data", field
+    """Deprecated: use :func:`dataknobs_data.query.resolve_field_path`."""
+    warnings.warn(
+        "resolve_json_column_and_path is deprecated; use dataknobs_data.resolve_field_path",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return resolve_field_path(field)
 
 
 def validate_field_name(field: str) -> None:
@@ -1569,7 +1543,7 @@ class SQLQueryBuilder:
         if is_storage_key_field(field):
             return [self.code_point_order("id")]
 
-        column, nested_path = resolve_json_column_and_path(field)
+        column, nested_path = resolve_field_path(field)
         typed = self._build_json_field_expr(nested_path, column=column, as_text=False)
         if self.dialect == "duckdb":
             return self._duckdb_sort_keys(nested_path, column)
@@ -2540,7 +2514,7 @@ class SQLQueryBuilder:
 
         # Other fields target the data JSONB column, or the metadata column
         # when prefixed ``metadata.`` (dot-notation nesting).
-        column, nested_path = resolve_json_column_and_path(field)
+        column, nested_path = resolve_field_path(field)
         text_expr = self._build_json_field_expr(nested_path, column=column)
 
         if op in self.ELEMENT_OPERATORS:

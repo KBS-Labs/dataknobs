@@ -19,7 +19,7 @@ from ..database import (
     version_conflict_error,
 )
 from ..exceptions import DuplicateRecordError
-from ..query import is_storage_key_field
+from ..query import queried_value
 from ..query_logic import ComplexQuery
 from ..streaming import AsyncStreamingMixin, StreamConfig, StreamingMixin, StreamResult
 from ..vector import AsyncVectorOperationsMixin, SyncVectorOperationsMixin
@@ -204,12 +204,7 @@ class AsyncMemoryDatabase(
                 # Apply filters
                 matches = True
                 for filter in query.filters:
-                    # The reserved storage-key field routes to the storage key.
-                    if is_storage_key_field(filter.field):
-                        field_value = id
-                    else:
-                        field_value = record.get_value(filter.field)
-                    if not filter.matches(field_value):
+                    if not filter.matches(queried_value(record, filter.field, id)):
                         matches = False
                         break
 
@@ -521,12 +516,7 @@ class SyncMemoryDatabase(
                 # Apply filters
                 matches = True
                 for filter in query.filters:
-                    # The reserved storage-key field routes to the storage key.
-                    if is_storage_key_field(filter.field):
-                        field_value = id
-                    else:
-                        field_value = record.get_value(filter.field)
-                    if not filter.matches(field_value):
+                    if not filter.matches(queried_value(record, filter.field, id)):
                         matches = False
                         break
 

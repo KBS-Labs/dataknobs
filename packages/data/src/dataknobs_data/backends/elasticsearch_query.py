@@ -25,7 +25,8 @@ Field-path rules:
 * A record data field literally named ``id`` (``record.data["id"]``) is not
   reachable through the query API — ``Filter("id", …)`` always means the storage
   key. Query such a field under a different name.
-* Other fields live under ``data.<field>``. A field mapped as analyzed text is
+* ``metadata.<key>`` is the record's metadata, which the document holds under
+  that same path. Any other field lives under ``data.<field>``. A field mapped as analyzed text is
   reached through its keyword sub-field by every operator but existence, and by
   a sort, so a comparison is against the **full, un-analyzed** value. Any other
   field (keyword, number, date, boolean) is reached directly. A pattern on a
@@ -101,7 +102,9 @@ import numpy as np
 from ..query import (
     Operator,
     SortOrder,
+    RESERVED_KEY_FIELD,
     is_storage_key_field,
+    resolve_field_path,
     value_kind,
 )
 from .elasticsearch_regex import python_regex_to_lucene
@@ -132,7 +135,7 @@ _RANGE_BOUNDS = {
 _PATTERN_OPS = frozenset({Operator.LIKE, Operator.STARTS_WITH, Operator.REGEX})
 _EXISTENCE_OPS = frozenset({Operator.EXISTS, Operator.NOT_EXISTS})
 
-#: The document field naming the paths (``data.<field>``) that hold a list. A
+#: The document field naming the paths (:func:`_document_path`) that hold a list. A
 #: document with none does not have it.
 LIST_FIELDS = "list_fields"
 #: Where it is matched. Dynamic mapping makes this sub-field of a string, so an
@@ -197,7 +200,7 @@ class FieldTypes:
         self._matches_others: dict[str, bool] = {}
 
     def unknown(self, names: Iterable[str]) -> list[str]:
-        """The data fields among ``names`` whose mapping is not known."""
+        """The fields among ``names`` whose mapping is not known."""
         return sorted(
             {n for n in names if not is_storage_key_field(n) and ("*" in n or n not in self._types)}
         )
@@ -205,7 +208,7 @@ class FieldTypes:
     @staticmethod
     def request_fields(names: Iterable[str]) -> list[str]:
         """The field patterns to request capabilities for: each field and its sub-fields."""
-        return [path for n in names for path in (f"data.{n}", f"data.{n}.*")]
+        return [path for n in names for path in (_document_path(n), f"{_document_path(n)}.*")]
 
     def learn(self, names: Iterable[str], capabilities: Mapping[str, Mapping[str, Any]]) -> None:
         """Record what a field-capabilities response says of ``names``.
@@ -215,7 +218,7 @@ class FieldTypes:
             capabilities: The response's ``fields``: path to its types.
         """
         for name in names:
-            path = f"data.{name}"
+            path = _document_path(name)
             # An index alias may span indices that do not all map the field.
             types = frozenset(capabilities.get(path, {})) - {"unmapped"}
             if not types:
@@ -240,10 +243,7 @@ class FieldTypes:
 
     def value_path(self, name: str) -> str:
         """The path holding a field's full value; the field itself when nothing else does."""
-        if is_storage_key_field(name):
-            # A top-level keyword mirroring ``_id``, which cannot itself be sorted.
-            return "id"
-        return self._exact.get(name, f"data.{name}")
+        return self._exact.get(name, _document_path(name))
 
     def is_mapped(self, name: str) -> bool:
         """Whether the index maps a field of exactly this name."""
@@ -401,27 +401,34 @@ def _field_path(filter_obj: Filter, types: FieldTypes) -> str:
     """The document path an operator's clause should target for this filter."""
     name = filter_obj.field
     if filter_obj.operator in _EXISTENCE_OPS:
-        return _presence_path(name)
+        # Not a sub-field, which leaves out a value past its ``ignore_above``.
+        return _document_path(name)
     return types.value_path(name)
 
 
-def _presence_path(name: str) -> str:
-    """The path that says whether a field has a value.
+def _document_path(name: str) -> str:
+    """Where a document holds the field a query names.
 
-    Not a sub-field, which leaves out a value past its ``ignore_above``.
+    The storage key is a top-level keyword mirroring ``_id``, which cannot
+    itself be sorted.
     """
-    return name if is_storage_key_field(name) else f"data.{name}"
+    if is_storage_key_field(name):
+        return RESERVED_KEY_FIELD
+    return ".".join(resolve_field_path(name))
 
 
-def list_paths(data: Mapping[str, Any]) -> list[str]:
-    """The paths in a document's ``data`` that hold a list, for :data:`LIST_FIELDS`.
+def list_paths(**halves: Mapping[str, Any]) -> list[str]:
+    """The paths in a document that hold a list, for :data:`LIST_FIELDS`.
+
+    Args:
+        halves: What the document holds under ``data`` and under ``metadata``.
 
     Elasticsearch indexes each element as a value of the field and cannot say
     whether it was in a list. A path into a list's elements is not named: the
     list's own says that it is one.
     """
     found: dict[str, None] = {}
-    pending: list[tuple[str, Any]] = [("data", data)]
+    pending: list[tuple[str, Any]] = list(halves.items())
     while pending:
         path, value = pending.pop()
         if isinstance(value, dict):
@@ -433,13 +440,14 @@ def list_paths(data: Mapping[str, Any]) -> list[str]:
 
 def _is_list(name: str) -> dict[str, Any]:
     """The clause for a field holding a list."""
-    return {"term": {_LIST_PATHS: _presence_path(name)}}
+    return {"term": {_LIST_PATHS: _document_path(name)}}
 
 
 def _in_list(name: str) -> dict[str, Any] | None:
     """The clause for a field's name leading into a list; ``None`` if it has one part."""
-    parts = name.split(".")
-    parents = [_presence_path(".".join(parts[:i])) for i in range(1, len(parts))]
+    parts = _document_path(name).split(".")
+    # The first part is the half of the record, which is no field.
+    parents = [".".join(parts[:i]) for i in range(2, len(parts))]
     return {"terms": {_LIST_PATHS: parents}} if parents else None
 
 
@@ -464,7 +472,7 @@ def _presence_clause(filter_obj: Filter, types: FieldTypes) -> dict[str, Any]:
     """
     name = filter_obj.field
     if is_storage_key_field(name):
-        return {"exists": {"field": _presence_path(name)}}
+        return {"exists": {"field": _document_path(name)}}
     indexed = _indexed_clause(filter_obj, types)
     either = [_is_list(name)] if indexed is None else [indexed, _is_list(name)]
     clause: dict[str, Any] = {"should": either, "minimum_should_match": 1}
@@ -486,7 +494,7 @@ def _indexed_clause(filter_obj: Filter, types: FieldTypes) -> dict[str, Any] | N
                 f"Elasticsearch cannot answer {filter_obj.operator.name} on {name!r}: it reads "
                 "the '*' as any characters, and another field of the index matches that."
             )
-    return {"exists": {"field": _presence_path(name)}}
+    return {"exists": {"field": _document_path(name)}}
 
 
 def _sql_wildcard_to_es(pattern: str) -> str:
