@@ -34,12 +34,16 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
 from typing import Any
 
-from dataknobs_data import SyncDatabase
-
-from .bank import EmptyBankProxy, MemoryBank
+from .bank import (
+    SHARED_SCOPE,
+    BankDatabaseFactory,
+    EmptyBankProxy,
+    MemoryBank,
+    adding_for,
+    open_bank,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +153,8 @@ class ArtifactBank:
         self,
         data: dict[str, Any],
         source_stage: str = "import",
+        *,
+        shared_owner: str | None = None,
     ) -> None:
         """Additive: set fields and add section records from a compiled dict.
 
@@ -159,6 +165,8 @@ class ArtifactBank:
         Args:
             data: Compiled artifact dict (from ``compile()``).
             source_stage: Provenance label for added records.
+            shared_owner: Whose the records added to a section with
+                ``scope: shared`` are, when not the section's own owner's.
         """
         for field_name in self._field_defs:
             if field_name in data:
@@ -167,9 +175,12 @@ class ArtifactBank:
         for section_name, bank in self._sections.items():
             records = data.get(section_name, [])
             if isinstance(records, list):
+                target = bank
+                if shared_owner is not None and bank.scope == SHARED_SCOPE:
+                    target = adding_for(bank, shared_owner)
                 for record_data in records:
                     if isinstance(record_data, dict):
-                        bank.add(record_data, source_stage=source_stage)
+                        target.add(record_data, source_stage=source_stage)
 
     def replace_from_compiled(
         self,
@@ -290,7 +301,8 @@ class ArtifactBank:
     def from_dict(
         cls,
         data: dict[str, Any],
-        db_factory: Callable[[str, dict[str, Any]], tuple[SyncDatabase, str]] | None = None,
+        db_factory: BankDatabaseFactory | None = None,
+        owner: str | None = None,
     ) -> ArtifactBank:
         """Deserialize an artifact from a plain dict.
 
@@ -303,27 +315,27 @@ class ArtifactBank:
                 per-section.  Takes ``(bank_name, config)`` and returns
                 ``(SyncDatabase, storage_mode)``.  Without ``db_factory``,
                 sections default to ``SyncMemoryDatabase`` (inline restore).
+            owner: Whose records the sections with a persistent backend add
+                and, unless a section has ``scope: shared``, read.
         """
         from dataknobs_data import is_default_backend
         from dataknobs_data.backends import sync_backends
 
         section_configs = data.get("section_configs", {})
+        stored = data.get("sections", {})
         sections: dict[str, MemoryBank] = {}
-        for name, bank_dict in data.get("sections", {}).items():
+        for name in {**stored, **section_configs}:
             cfg = section_configs.get(name, {})
-            # One spelling of "does this section want something other than
-            # the in-process default", shared with the wizard's own
-            # restore path so a section is not routed one way there and
-            # the other way here.
-            if db_factory and not is_default_backend(cfg, sync_backends):
-                db, _mode = db_factory(name, cfg)
-                # The db is built per-section for the bank's exclusive use.
-                sections[name] = MemoryBank.from_dict(bank_dict, db=db, owns_db=True)
-            else:
-                sections[name] = MemoryBank.from_dict(bank_dict)
-        for name, cfg in section_configs.items():
-            if name not in sections:
-                sections[name] = cls._new_section(name, cfg, db_factory)
+            # A stored section whose config names no backend has its records
+            # in ``data``, so there is no database to ask the factory for.
+            in_data = name in stored and is_default_backend(cfg, sync_backends)
+            sections[name] = open_bank(
+                name,
+                cfg,
+                None if in_data else db_factory,
+                stored=stored.get(name),
+                owner=owner,
+            )
 
         artifact = cls(
             name=data["name"],
@@ -347,7 +359,8 @@ class ArtifactBank:
     def from_config(
         cls,
         config: dict[str, Any],
-        db_factory: Callable[[str, dict[str, Any]], tuple[SyncDatabase, str]] | None = None,
+        db_factory: BankDatabaseFactory | None = None,
+        owner: str | None = None,
     ) -> ArtifactBank:
         """Create an ArtifactBank from a configuration dict.
 
@@ -358,6 +371,8 @@ class ArtifactBank:
                 per-section.  Takes ``(bank_name, config)`` and returns
                 ``(SyncDatabase, storage_mode)``.  Enables persistent
                 backends (SQLite, PostgreSQL, etc.) for sections.
+            owner: Whose records the sections with a persistent backend add
+                and, unless a section has ``scope: shared``, read.
 
         Returns:
             Configured ``ArtifactBank`` instance.
@@ -366,47 +381,16 @@ class ArtifactBank:
         field_defs = config.get("fields", {})
         section_configs = config.get("sections", {})
 
-        sections: dict[str, MemoryBank] = {}
-        for section_name, cfg in section_configs.items():
-            sections[section_name] = cls._new_section(section_name, cfg, db_factory)
+        sections = {
+            section_name: open_bank(section_name, cfg, db_factory, owner=owner)
+            for section_name, cfg in section_configs.items()
+        }
 
         return cls(
             name=name,
             field_defs=field_defs,
             sections=sections,
             section_configs=section_configs,
-        )
-
-    @staticmethod
-    def _new_section(
-        name: str,
-        cfg: dict[str, Any],
-        db_factory: Callable[[str, dict[str, Any]], tuple[SyncDatabase, str]] | None,
-    ) -> MemoryBank:
-        """Build an empty section from its configuration."""
-        # Support both flat keys and nested duplicate_detection
-        dup_cfg = cfg.get("duplicate_detection", {})
-        dup_strategy = cfg.get("duplicate_strategy") or dup_cfg.get("strategy", "allow")
-        match_fields = cfg.get("match_fields") or dup_cfg.get("match_fields")
-
-        if db_factory:
-            db, storage_mode = db_factory(name, cfg)
-        else:
-            from dataknobs_data.backends.memory import SyncMemoryDatabase
-
-            db = SyncMemoryDatabase()
-            storage_mode = "inline"
-
-        return MemoryBank(
-            name=name,
-            schema=cfg.get("schema", {}),
-            db=db,
-            max_records=cfg.get("max_records"),
-            duplicate_strategy=dup_strategy,
-            match_fields=match_fields,
-            storage_mode=storage_mode,
-            # The db is built per-section for the bank's exclusive use.
-            owns_db=True,
         )
 
     # -----------------------------------------------------------------

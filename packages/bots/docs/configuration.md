@@ -1425,6 +1425,7 @@ Each record object in templates has these properties:
 | `data` | dict | The record's field values (e.g. `m.data.name`) |
 | `source_stage` | string | Name of the stage that produced this record |
 | `source_node_id` | string | Conversation tree node that created this record (used for undo) |
+| `owner` | string or none | Whose record it is, in a bank with a persistent backend |
 | `created_at` | float | Unix timestamp of record creation |
 | `updated_at` | float | Unix timestamp of last update |
 
@@ -1435,8 +1436,8 @@ Each record object in templates has these properties:
 | Forward | Banks preserved |
 | Back | Banks preserved (records are not removed on back navigation) |
 | Skip | Banks preserved, `_collection_done` may be set |
-| Restart | **Banks cleared** (all records removed, same as `state.data = {}`) |
-| Undo (`undo_last_turn`) | Records whose `source_node_id` is not an ancestor of the checkpoint node are removed via `undo_to_checkpoint()` |
+| Restart | **Banks cleared** (all the conversation's records removed, same as `state.data = {}`) |
+| Undo (`undo_last_turn`) | The conversation's records whose `source_node_id` is not an ancestor of the checkpoint node are removed via `undo_to_checkpoint()` |
 
 #### Memory Banks vs Memory (Conversation Context)
 
@@ -1453,12 +1454,6 @@ Each record object in templates has these properties:
 By default, memory banks use an in-memory backend and data is lost when the process
 exits. For persistent storage, configure a database backend per bank.
 
-> **A bank with a persistent backend is shared.** Its records are stored under
-> the bank's name with nothing to say whose they are, so every conversation that
-> uses the bank reads all of them, a restart clears all of them, and an undo can
-> remove another conversation's. A bank on the default backend belongs to its
-> conversation.
-
 ```yaml
 settings:
   banks:
@@ -1468,8 +1463,9 @@ settings:
       backend: sqlite                 # "memory" (default), "sqlite", "postgres", etc.
       backend_config:
         path: ./wizard-data.db        # Backend-specific options
+      scope: private                  # "private" (default) or "shared"
       duplicate_detection:
-        strategy: reject              # "allow" (default), "reject", "update"
+        strategy: reject              # "allow" (default), "reject", "merge"
         match_fields: [name]
 ```
 
@@ -1477,20 +1473,57 @@ settings:
 |-----|------|---------|-------------|
 | `backend` | string | `"memory"` | Database backend key (any `dataknobs-data` backend) |
 | `backend_config` | dict | `{}` | Backend-specific options (e.g. `path` for SQLite) |
+| `scope` | string | `"private"` | Whose records the bank reads: see [Bank Scope](#bank-scope) |
 | `schema` | dict | `{}` | JSON Schema defining expected record fields |
 | `max_records` | int | *none* | Optional limit on records in the bank |
-| `duplicate_detection.strategy` | string | `"allow"` | `"allow"`, `"reject"`, or `"update"` |
+| `duplicate_detection.strategy` | string | `"allow"` | `"allow"`, `"reject"`, or `"merge"` |
 | `duplicate_detection.match_fields` | list | *none* | Fields to compare for duplicates |
 
 Storage mode is determined automatically: `"inline"` for in-memory backends,
 `"external"` for persistent backends (SQLite, PostgreSQL, etc.). The
 `MemoryBank` constructor accepts a `db: SyncDatabase` parameter — any
-`dataknobs-data` backend works transparently.
+`dataknobs-data` backend works transparently. A bank moved from one kind of
+backend to the other follows its config: records saved with the conversation are
+put in a persistent backend the first time it is opened there, and records in a
+persistent backend stay behind when a bank is moved off it.
+
+#### Bank Scope
+
+Every conversation's records are in the same table (or file) of a persistent
+backend, each stored with its owner: the conversation, or the state for a wizard
+driven with [`advance()`](wizard-advance-api.md#memory-banks-and-artifacts).
+`scope` says what a bank reads:
+
+| | `private` (default) | `shared` |
+|---|---|---|
+| Reads, counts, `max_records`, duplicate detection | Its own records | Every record |
+| Updating or removing a record by ID | Its own records | Any record |
+| Restart and undo | Its own records | Its own records |
+
+`scope: shared` needs a persistent `backend`; on a bank kept in memory, it is an
+error. Sections of an artifact take `scope` too.
+
+**Records stored by a version that did not write an owner** belong to nobody. A
+private bank does not read them, and the wizard logs a warning with their number
+when it is built. Set `scope: shared` to read them, which also shows every
+conversation the others' records. Restart and undo leave them alone.
+
+A bank reads its whole table and picks out its own records, so a private bank
+gets slower as other conversations' records add up. `clear_conversation()`
+removes the conversation's own records along with it; deleting a conversation
+from its storage directly leaves them behind.
+
+Using `MemoryBank` directly, pass `owner=` and `scope=`. A bank given no owner
+reads and clears every record in its database.
 
 ### Artifact Seeding
 
 Pre-populate an artifact from a JSON or JSONL file on first initialization.
-Seeding runs once — if the artifact already has data, it is skipped.
+Seeding runs once per conversation, or per state for a wizard driven with
+`advance()`. A section that already reads records, from a
+[persistent backend](#bank-persistence), is not seeded: with `scope: shared`, the
+seed's records are added once for everybody, and no conversation's restart, undo
+or deletion removes them.
 
 ```yaml
 settings:

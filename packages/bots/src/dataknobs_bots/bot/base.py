@@ -3394,8 +3394,9 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
         """Clear a conversation's history.
 
         This method removes the conversation from both persistent storage and the
-        internal cache. The next chat() call with this conversation_id will start
-        a fresh conversation. Useful for:
+        internal cache, and what the reasoning strategy stored for it elsewhere
+        (``ReasoningStrategy.on_conversation_deleted``). The next chat() call with
+        this conversation_id will start a fresh conversation. Useful for:
 
         - Implementing "start over" functionality
         - Privacy/data deletion requirements
@@ -3430,6 +3431,10 @@ class DynaBot(StructuredConfigConsumer[DynaBotConfig]):
             - get_conversation(): Retrieve conversation before clearing
             - chat(): Will create new conversation after clearing
         """
+        # First, so that a failure leaves a conversation that can be cleared again
+        if self.reasoning_strategy is not None:
+            await self.reasoning_strategy.on_conversation_deleted(conversation_id)
+
         # Drop both cached structures together (single teardown choke point).
         self._drop_conversation_cache(conversation_id)
 

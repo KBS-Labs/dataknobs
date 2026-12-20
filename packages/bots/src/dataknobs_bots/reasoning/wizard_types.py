@@ -569,6 +569,10 @@ class WizardState:
         artifact: The artifact this state carries, in its stored form
             (``ArtifactBank.to_dict()``), for a wizard that has one; its
             sections are then the banks. Otherwise as ``banks``.
+        bank_owner: Which records in a bank's persistent backend are this
+            state's. :meth:`WizardReasoning.advance` sets it when a bank has
+            such a backend; the bank's stored form holds no records then.
+            A copy of the state has the same one, and so the same records.
         fsm_position: Where this turn last stepped the FSM to, so that a
             further step continues from there. ``None`` until the turn's
             first step, and whenever the wizard moves by any means but a
@@ -593,6 +597,7 @@ class WizardState:
     lifecycle_signals: LifecycleSignals = field(default_factory=LifecycleSignals)
     banks: dict[str, Any] = field(default_factory=dict)
     artifact: dict[str, Any] | None = None
+    bank_owner: str | None = None
 
     def __post_init__(self) -> None:
         """Start with no FSM position, and seed an empty history.
@@ -746,8 +751,8 @@ class WizardState:
         value holding something JSON cannot represent is left out whole,
         and the rest is written converted (a NaN as ``None``). ``transient``
         is never stored. The state itself is not changed. ``banks`` and
-        ``artifact`` are converted the same way, and are keys of the result
-        only when the state carries them.
+        ``artifact`` are converted the same way; they and ``bank_owner`` are
+        keys of the result only when the state carries them.
 
         Args:
             ephemeral_keys: Keys never stored. The default is the
@@ -812,6 +817,8 @@ class WizardState:
             stored["banks"] = sanitize_for_json(self.banks, on_drop="warn")
         if self.artifact is not None:
             stored["artifact"] = sanitize_for_json(self.artifact, on_drop="warn")
+        if self.bank_owner is not None:
+            stored["bank_owner"] = self.bank_owner
         return stored
 
     @classmethod
@@ -838,6 +845,7 @@ class WizardState:
             skip_extraction=data.get("skip_extraction", False),
             banks=data.get("banks", {}),
             artifact=data.get("artifact"),
+            bank_owner=data.get("bank_owner"),
         )
 
 

@@ -328,6 +328,21 @@ conversation still resident. If your strategy holds *per-conversation*
 resources, also override `on_conversation_evicted` (below) so they are freed
 as each conversation is reclaimed, rather than accumulating until shutdown.
 
+### `on_conversation_deleted()` — Removing What a Conversation Stored
+
+`DynaBot.clear_conversation()` calls this before it deletes the conversation.
+Nothing else does: deleting a conversation from its storage directly skips it.
+Override it if your strategy stores anything of a conversation's elsewhere, and
+remove it there. The conversation may not be in memory, and an exception stops
+the deletion so that it can be tried again. The default does nothing;
+`WizardReasoning` removes the conversation's records from memory banks with a
+persistent backend.
+
+```python
+async def on_conversation_deleted(self, conversation_id: str) -> None:
+    await self._notes.delete_for(conversation_id)
+```
+
 ### `on_conversation_evicted()` — Per-Conversation Cleanup
 
 Override if your strategy holds resources scoped to a single conversation
