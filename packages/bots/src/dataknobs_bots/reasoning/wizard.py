@@ -259,7 +259,11 @@ def _entered(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[WizardReaso
 def _serves_conversation(
     method: Callable[_P, Awaitable[_T]],
 ) -> Callable[_P, Coroutine[Any, Any, _T]]:
-    """Run an entry point on the banks of its manager's (or handle's) conversation."""
+    """Run an entry point on the banks of its manager's (or handle's) conversation.
+
+    A subclass that overrides one is served from where it calls ``super()``;
+    to use the banks before that, decorate the override too.
+    """
 
     @functools.wraps(method)
     async def serve(*args: _P.args, **kwargs: _P.kwargs) -> _T:
@@ -1006,11 +1010,24 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         (:meth:`_setup_artifact_static` rejects the combination) -- so one of
         the two is restored: the artifact, whose sections ARE the banks, or
         the standalone banks.
+
+        What an artifact is called and which fields and sections it has come
+        from the config, as they do for a new one: the stored values may have
+        been written under an earlier version of it.
         """
         if artifact_data and self._artifact_config is not None:
             from ..memory.artifact_bank import ArtifactBank
 
-            self._artifact = ArtifactBank.from_dict(artifact_data, db_factory=self._create_bank_db)
+            stored_configs = artifact_data.get("section_configs", {})
+            self._artifact = ArtifactBank.from_dict(
+                {
+                    **artifact_data,
+                    "name": self._artifact_config.get("name", "artifact"),
+                    "field_defs": self._artifact_config.get("fields", {}),
+                    "section_configs": {**self._bank_configs, **stored_configs},
+                },
+                db_factory=self._create_bank_db,
+            )
             self._banks = dict(self._artifact.sections)
             self._note_synced_fields()
         else:
@@ -1043,11 +1060,18 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 try:
                     yield
                 finally:
-                    self._sync_artifact(state)
-                    if self._artifact is not None:
-                        state.artifact = self._artifact.to_dict()
-                    else:
-                        state.banks = {name: bank.to_dict() for name, bank in self._banks.items()}
+                    try:
+                        self._sync_artifact(state)
+                    finally:
+                        # Copies, because a stored form shares its nested
+                        # values with the state's data, and an artifact's
+                        # definitions with the wizard's own config.
+                        if self._artifact is not None:
+                            state.artifact = copy_structure(self._artifact.to_dict())
+                        else:
+                            state.banks = copy_structure(
+                                {name: bank.to_dict() for name, bank in self._banks.items()}
+                            )
             finally:
                 self._close_conversation_slot(_DEFAULT_CONV_KEY, slot)
 
@@ -1507,7 +1531,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         Called before the forward sync (``_sync_artifact_fields``) so that
         changes made to the artifact itself (e.g. ``LoadFromCatalogTool``
-        replacing all fields) are reflected in ``state.data``.
+        replacing all fields) are reflected in ``state.data``. Clearing a field
+        is one of them.
 
         Only those changes are. A field the artifact has not changed since
         the two last agreed is left to the forward sync, or the artifact
@@ -1524,10 +1549,9 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         synced = self._current_slot().synced_fields
         for field_name in self._artifact.field_defs:
             artifact_value = self._artifact.field(field_name)
-            if artifact_value is not None and (
-                self._artifact.is_finalized
-                or state.data.get(field_name) is None
-                or artifact_value != synced.get(field_name)
+            if artifact_value != synced.get(field_name) or (
+                artifact_value is not None
+                and (self._artifact.is_finalized or state.data.get(field_name) is None)
             ):
                 state.data[field_name] = artifact_value
 

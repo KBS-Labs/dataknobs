@@ -294,6 +294,9 @@ class ArtifactBank:
     ) -> ArtifactBank:
         """Deserialize an artifact from a plain dict.
 
+        A section that ``section_configs`` declares and ``sections`` does not
+        hold is built empty.
+
         Args:
             data: Serialized artifact dict (from ``to_dict()``).
             db_factory: Optional factory for creating database backends
@@ -318,6 +321,9 @@ class ArtifactBank:
                 sections[name] = MemoryBank.from_dict(bank_dict, db=db, owns_db=True)
             else:
                 sections[name] = MemoryBank.from_dict(bank_dict)
+        for name, cfg in section_configs.items():
+            if name not in sections:
+                sections[name] = cls._new_section(name, cfg, db_factory)
 
         artifact = cls(
             name=data["name"],
@@ -362,36 +368,45 @@ class ArtifactBank:
 
         sections: dict[str, MemoryBank] = {}
         for section_name, cfg in section_configs.items():
-            # Support both flat keys and nested duplicate_detection
-            dup_cfg = cfg.get("duplicate_detection", {})
-            dup_strategy = cfg.get("duplicate_strategy") or dup_cfg.get("strategy", "allow")
-            match_fields = cfg.get("match_fields") or dup_cfg.get("match_fields")
-
-            if db_factory:
-                db, storage_mode = db_factory(section_name, cfg)
-            else:
-                from dataknobs_data.backends.memory import SyncMemoryDatabase
-
-                db = SyncMemoryDatabase()
-                storage_mode = "inline"
-
-            sections[section_name] = MemoryBank(
-                name=section_name,
-                schema=cfg.get("schema", {}),
-                db=db,
-                max_records=cfg.get("max_records"),
-                duplicate_strategy=dup_strategy,
-                match_fields=match_fields,
-                storage_mode=storage_mode,
-                # The db is built per-section for the bank's exclusive use.
-                owns_db=True,
-            )
+            sections[section_name] = cls._new_section(section_name, cfg, db_factory)
 
         return cls(
             name=name,
             field_defs=field_defs,
             sections=sections,
             section_configs=section_configs,
+        )
+
+    @staticmethod
+    def _new_section(
+        name: str,
+        cfg: dict[str, Any],
+        db_factory: Callable[[str, dict[str, Any]], tuple[SyncDatabase, str]] | None,
+    ) -> MemoryBank:
+        """Build an empty section from its configuration."""
+        # Support both flat keys and nested duplicate_detection
+        dup_cfg = cfg.get("duplicate_detection", {})
+        dup_strategy = cfg.get("duplicate_strategy") or dup_cfg.get("strategy", "allow")
+        match_fields = cfg.get("match_fields") or dup_cfg.get("match_fields")
+
+        if db_factory:
+            db, storage_mode = db_factory(name, cfg)
+        else:
+            from dataknobs_data.backends.memory import SyncMemoryDatabase
+
+            db = SyncMemoryDatabase()
+            storage_mode = "inline"
+
+        return MemoryBank(
+            name=name,
+            schema=cfg.get("schema", {}),
+            db=db,
+            max_records=cfg.get("max_records"),
+            duplicate_strategy=dup_strategy,
+            match_fields=match_fields,
+            storage_mode=storage_mode,
+            # The db is built per-section for the bank's exclusive use.
+            owns_db=True,
         )
 
     # -----------------------------------------------------------------

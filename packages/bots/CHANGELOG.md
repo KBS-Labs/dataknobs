@@ -100,7 +100,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A corrected answer is kept when the wizard has an artifact.** The artifact's
   field was written back over the collected data on every save, so a value a
   user changed returned to the first one given. Only a field the artifact itself
-  changed is written back now.
+  changed is written back now, and one it cleared stays cleared.
+
+- **A stored artifact takes up fields and sections added to the wizard's config.**
+  A conversation saved before they were added went on without them, and a tool or
+  transform that used a new section lost what it added.
 
 - **`WizardReasoning.get_state_snapshot()` changes nothing.** Called during a
   turn, from a hook for example, it reopened the conversation's memory banks

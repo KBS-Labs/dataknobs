@@ -291,6 +291,91 @@ async def test_a_stored_artifact_does_not_choose_where_its_sections_live(tmp_pat
     assert _noted(restored) == ["Alice", "Ann"]
 
 
+async def test_editing_a_state_changes_neither_its_other_half_nor_the_wizard() -> None:
+    artifact = {**ARTIFACT["artifact"], "fields": {"name": {}, "tags": {"required": False}}}
+    reasoning = _reasoning({"artifact": artifact})
+    state = WizardState(current_stage="ask", data={"tags": ["a"]})
+    await _add(reasoning, state, "Alice")
+    assert state.artifact is not None
+
+    state.data["tags"].append("b")
+    assert state.artifact["field_values"]["tags"] == ["a"]
+
+    state.artifact["field_defs"]["tags"]["required"] = True
+    state.artifact["section_configs"]["notes"]["backend"] = "nowhere"
+    other = WizardState(current_stage="ask")
+    await _add(reasoning, other, "Bob")
+    assert other.artifact is not None
+    assert other.artifact["field_defs"]["tags"] == {"required": False}
+
+
+class _Incomparable:
+    """A value that cannot be compared, as an array cannot in an ``if``."""
+
+    def __ne__(self, other: object) -> bool:
+        raise ValueError("ambiguous")
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+async def test_records_are_kept_when_a_field_cannot_be_synced() -> None:
+    def note(data: dict[str, Any], context: Any = None) -> None:
+        _note(data)
+        data["title"] = _Incomparable()
+
+    artifact = {**ARTIFACT["artifact"], "fields": {"title": {}}}
+    state = WizardState(current_stage="ask")
+
+    with pytest.raises(ValueError, match="ambiguous"):
+        await _reasoning({"artifact": artifact}, note=note).advance({"name": "Alice"}, state)
+
+    assert _noted(state) == ["Alice"]
+
+
+async def test_a_stored_artifact_does_not_choose_its_fields() -> None:
+    reasoning = _reasoning(ARTIFACT)
+    state = WizardState(current_stage="ask")
+    await _add(reasoning, state, "Alice")
+    stored = reasoning.serialize_state(state)
+    stored["artifact"]["name"] = "other"
+    stored["artifact"]["field_defs"]["again"] = {}
+
+    restored = WizardState.from_dict(stored)
+    await _add(reasoning, restored, "Ann")
+
+    assert restored.artifact is not None
+    assert restored.artifact["name"] == "list"
+    assert restored.artifact["field_values"] == {"name": "Ann"}
+
+
+def _grown() -> dict[str, Any]:
+    """``ARTIFACT`` as a later version of the wizard declares it."""
+    return {
+        "artifact": {
+            "name": "list",
+            "fields": {"name": {}, "city": {}},
+            "sections": {"notes": {"schema": NAME}, "places": {"schema": NAME}},
+        }
+    }
+
+
+async def test_a_stored_state_takes_up_what_the_artifact_has_gained() -> None:
+    state = WizardState(current_stage="ask")
+    await _add(_reasoning(ARTIFACT), state, "Alice")
+
+    def note(data: dict[str, Any], context: Any = None) -> None:
+        _note(data)
+        data["_bank_fn"]("places").add({"name": "Oslo"})
+
+    state.data["city"] = "Oslo"
+    await _add(_reasoning(_grown(), note=note), state, "Ann")
+
+    assert state.artifact is not None
+    assert state.artifact["field_values"] == {"name": "Ann", "city": "Oslo"}
+    assert _noted(state) == ["Alice", "Ann"]
+    assert len(state.artifact["sections"]["places"]["records"]) == 1
+
+
 # -- A wizard called inside another wizard's turn ---------------------------
 
 
@@ -488,3 +573,47 @@ async def test_a_field_a_hook_changes_on_the_artifact_reaches_the_data() -> None
         await harness.chat("Load the other one")
 
         assert harness.wizard_data["title"] == "Loaded"
+
+
+async def test_a_field_a_hook_clears_on_the_artifact_stays_cleared() -> None:
+    """As loading an artifact without the field does."""
+    async with await BotTestHarness.create(
+        wizard_config=_titled(),
+        main_responses=["ok"] * 4,
+        extraction_results=[[{"title": "Soup"}], [{}]],
+    ) as harness:
+        strategy = harness.bot.reasoning_strategy
+        assert isinstance(strategy, WizardReasoning)
+        await harness.chat("The title is Soup")
+        strategy.add_turn_start_hook(lambda _e: strategy._artifact.clear_fields())
+        await harness.chat("Start that over")
+
+        assert harness.wizard_data.get("title") is None
+        assert strategy._artifact.field("title") is None
+
+
+async def test_a_saved_conversation_takes_up_what_the_artifact_has_gained(tmp_path: Path) -> None:
+    def bot(wizard_config: dict[str, Any], answer: dict[str, Any]) -> Any:
+        return BotTestHarness.create(
+            bot_config={
+                "llm": {"provider": "echo", "model": "test"},
+                "conversation_storage": {"backend": "sqlite", "path": str(tmp_path / "c.db")},
+                "reasoning": {
+                    "strategy": "wizard",
+                    "wizard_config": wizard_config,
+                    "extraction_config": {"provider": "echo", "model": "test"},
+                },
+            },
+            main_responses=["ok"] * 2,
+            extraction_results=[[answer]],
+        )
+
+    async with await bot(_titled(), {"title": "Soup"}) as harness:
+        await harness.chat("The title is Soup")
+
+    grown = _titled(fields={"title": {}, "approved": {}})
+    async with await bot(grown, {"title": "Stew", "approved": True}) as harness:
+        await harness.chat("Stew, and yes")
+        strategy = harness.bot.reasoning_strategy
+        assert isinstance(strategy, WizardReasoning)
+        assert strategy._artifact.field_defs == {"title": {}, "approved": {}}

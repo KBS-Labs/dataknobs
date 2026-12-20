@@ -169,6 +169,8 @@ state.artifact["sections"]["notes"]  # a wizard with settings.artifact
 transform. Afterwards read the state.
 
 - The stored state grows with the records in its banks.
+- An artifact's fields and sections come from the wizard's config, so a state
+  stored before one was added has it, empty, at the next call.
 - A bank with a persistent `backend` stores its settings in the state and its
   records in the backend. **Those records are not separated by state**: every
   state and every conversation using that bank reads the same ones.
