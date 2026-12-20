@@ -97,6 +97,36 @@ async with advanced_fsm.execution_context(data, initial_state='start') as contex
     print(f"Complete: {result.is_complete}")
 ```
 
+### What a Step Runs
+
+A step does what one transition of a full run does:
+
+1. On the first step, enter the initial state: run its pre-validators,
+   transforms and validators.
+2. Evaluate the conditions of the arcs that leave the current state, and choose
+   one by priority and execution strategy.
+3. Run the chosen arc's transform.
+4. Enter the target state: run its pre-validators, transforms and validators.
+
+Each function gets a `FunctionContext` holding the resources its state or arc
+declares. They are acquired for the step and released before it returns, so a
+context can be dropped after any step.
+
+`result.success` is `False` when:
+
+| Cause | Where the record is |
+|-------|---------------------|
+| A validator refuses the record, or raises | In the state it came from, with the data it had before the arc's transform. Correct the data and step again. |
+| A condition raises anything but a `ValidationError` | In the state it was in. A condition that raises `ValidationError` has answered "no". |
+| The arc's transform raises | In the state it was in |
+| A state transform raises | In the target state, which is listed in `result.failed_states` |
+
+A step does not enter the subflow of a push arc. It moves straight to the arc's
+target state. Use a full run for an FSM that has subflows.
+
+Synchronous functions run on the event loop during a step, one at a time. A full
+run moves them to worker threads. Make a function that does slow I/O `async`.
+
 ### StepResult Object
 
 ```python
@@ -596,6 +626,12 @@ advanced_fsm.register_resource("db", ConnectionProvider("db", pool))
 
 assert advanced_fsm.get_resources() == ["defaults", "db"]
 ```
+
+`get_resources()` also lists what the configuration's `resources` section
+declares, first. Resources stay open between steps, traces and profiles. Close
+the `AdvancedFSM` when you are done with it, with `close()`, `await aclose()` or
+a `with` block. That closes the configured resources as well as the registered
+ones.
 
 Name the teardown method for what it is: `register_resource` rejects a
 synchronous `aclose()` or an awaited `close()` outright, because a provider

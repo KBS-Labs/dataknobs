@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`AsyncExecutionEngine(offload_functions=False)`** calls synchronous functions
+  on the event loop, one at a time, rather than on worker threads. The default is
+  unchanged.
 - **`config.schema.ResourceConfig.to_runtime()`** converts a resource as a
   configuration document declares it into `functions.base.ResourceConfig`, the
   runtime type a state actually holds. `config` becomes `connection_params`,
@@ -111,6 +114,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   priority first. An FSM whose arcs set no `priority` and that runs `depth_first`
   steps as before. Where arcs do set one, check that the highest number is the
   arc you want first.
+- **BREAKING: a step through `AdvancedFSM` runs validators.** It skipped every
+  state's `pre_validators` and `validators`, so a record that a full run refuses
+  stepped through to the end. A refused step now returns `success=False` with the
+  reason in `error`, and the record stays in the state it came from with the data
+  it had there, so it can be corrected and stepped again.
+- **BREAKING: a condition that raises fails the step.** The arc was skipped and
+  the step reported success. It now returns `success=False` with the message in
+  `error`, as a full run does. A condition that raises `ValidationError` still
+  means "no". `FSMDebugger.inspect_current_state()` reports the message under
+  `error`.
+- **BREAKING: a condition evaluated by a step receives a `FunctionContext`.** It
+  was handed the `ExecutionContext`. A full run already passed a
+  `FunctionContext`.
+- **BREAKING: `AdvancedFSM` uses its FSM's resource manager.** It had an empty
+  one of its own. `get_resources()` now lists the configured resources,
+  registering a name the configuration already uses raises, and `close()` and
+  `aclose()` close the configured resources, including those of an `FSM` instance
+  passed to the constructor.
+- **BREAKING: tracing, profiling and `AdvancedFSM.execution_context()` leave
+  resources open.** Each closed the resource manager when it finished, so the
+  `AdvancedFSM` could not use or register a resource afterwards. Call `close()`
+  or `aclose()`, or use a `with` block.
 - **BREAKING: a traversal strategy that does not exist raises `ValueError`.** An
   engine's `strategy`, `AdvancedFSM.set_execution_strategy()` and the
   `strategy` of a `BatchExecutor.create_benchmark()` configuration stored any
@@ -329,6 +354,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A step through `AdvancedFSM` supplies the resources a state or arc
+  declares.** `context.resources` was empty in every function a step ran, so one
+  calling `require_resource()` worked in a full run and failed when stepped.
+- **An arc transform configured with `params` receives them.** A full run failed
+  on any such arc, and a step skipped the transform and reported success.
+- **`FSMDebugger` awaits an async condition.** `print_state()` and
+  `inspect_current_state()` listed its arc as available whatever it answered.
+  They also no longer use up a pending `_transition_signal`, which changed where
+  the next step went.
 - **`resource_optimized` takes the arc that needs the fewest resources.** It
   counted an attribute no arc has, so every arc counted as needing none and the
   first was taken. It now counts `ArcDefinition.required_resources`. Priority

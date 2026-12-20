@@ -7,12 +7,19 @@ import asyncio
 import inspect
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any, Dict, List, Tuple, assert_never
 
-from dataknobs_common.callbacks import run_callback_off_loop
+from dataknobs_common.callbacks import run_callback, run_callback_off_loop
 
-from dataknobs_fsm.core.arc import ArcDefinition, DataIsolationMode, PushArc
+from dataknobs_fsm.core.arc import (
+    ArcDefinition,
+    DataIsolationMode,
+    PushArc,
+    TransformSpec,
+    transform_function_names,
+)
 from dataknobs_fsm.core.exceptions import FunctionError
 from dataknobs_fsm.core.fsm import FSM
 from dataknobs_fsm.core.modes import ProcessingMode
@@ -54,6 +61,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
         retry_delay: float = 1.0,
         enable_hooks: bool = True,
         custom_functions: Mapping[str, RegisteredFunction] | None = None,
+        offload_functions: bool = True,
     ):
         """Initialize async execution engine.
 
@@ -66,6 +74,12 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             retry_delay: Delay between retries in seconds.
             enable_hooks: Enable execution hooks.
             custom_functions: Optional custom functions to merge with FSM registry.
+            offload_functions: Run synchronous functions on worker threads, and
+                a state's conditions in parallel. ``False`` calls them on the
+                event loop one at a time, so work made only of synchronous
+                functions finishes without yielding to the loop.
+                ``AdvancedFSM`` steps this way: a caller sharing one between
+                tasks relies on a step not being interleaved with another.
         """
         super().__init__(fsm, strategy, selection_mode, max_retries, retry_delay)
         self.enable_hooks = enable_hooks
@@ -73,6 +87,8 @@ class AsyncExecutionEngine(BaseExecutionEngine):
         self._post_transition_hooks: list[Callable] = []
         self._error_hooks: list[Callable] = []
         self._custom_functions: Mapping[str, RegisteredFunction] = custom_functions or {}
+        self._offload_functions = offload_functions
+        self._call_function = run_callback_off_loop if offload_functions else run_callback
 
     async def _fire_hooks(self, hooks: list[Callable], *args: Any) -> None:
         """Fire a list of hooks, awaiting async hooks.
@@ -241,7 +257,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                     return False, "No current state to transition from"
 
                 # Get available transitions
-                transitions_available = await self._get_available_transitions(
+                transitions_available = await self.get_available_transitions(
                     current_state, context, arc_name
                 )
 
@@ -425,12 +441,13 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             "errors": errors,
         }
 
-    async def _get_available_transitions(
+    async def get_available_transitions(
         self, state_name: str, context: ExecutionContext, arc_name: str | None = None
     ) -> List[ArcDefinition]:
         """Get available transitions from current state asynchronously.
 
-        This evaluates pre-conditions in parallel.
+        This evaluates pre-conditions in parallel, unless the engine was made
+        with ``offload_functions=False``.
 
         Args:
             state_name: Current state name.
@@ -438,7 +455,11 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             arc_name: Optional specific arc name to filter by.
 
         Returns:
-            List of available arc definitions.
+            The arcs whose conditions hold, in priority order.
+
+        Raises:
+            Exception: Whatever a condition raised, other than a
+                ``ValidationError``, which reads as the condition saying no.
         """
         network = await self._get_current_network(context)
         if not network or state_name not in network.states:
@@ -458,6 +479,12 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             # If no arcs match the specified name, return empty list
             if not arcs_to_evaluate:
                 return []
+
+        if not self._offload_functions:
+            for arc in arcs_to_evaluate:
+                if await self._evaluate_arc(arc, context):
+                    available.append(arc)
+            return in_priority_order(available)
 
         # Evaluate all arc pre-conditions in parallel
         tasks = [
@@ -542,7 +569,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                 # ends in `bool(result)`, where a coroutine is truthy. A
                 # condition that said no was therefore read as yes for every
                 # record: not a gate that leaks, a gate that is not there.
-                result = await run_callback_off_loop(pre_test_func, context.data, func_context)
+                result = await self._call_function(pre_test_func, context.data, func_context)
             except FSMValidationError:
                 # An explicit "this record is invalid" signal → the arc is
                 # unavailable (a soft reject). The build_record_validator gate
@@ -557,7 +584,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                 # error_threshold) rather than silently de-selecting the arc and
                 # routing the record to the fall-through reject terminal — which
                 # would hide an infrastructure outage as a data-quality drop.
-                # _get_available_transitions propagates this; engine.execute()
+                # get_available_transitions propagates this; engine.execute()
                 # converts it to a failed record result.
                 logger.warning(
                     "Arc condition %r raised; surfacing as an evaluation error (arc %s->%s)",
@@ -616,23 +643,9 @@ class AsyncExecutionEngine(BaseExecutionEngine):
         # Fire pre-transition hooks
         await self._fire_hooks(self._pre_transition_hooks, context, arc)
 
-        # Acquire the arc's declared resources once for this transition; they
-        # are injected (by name, plus a role map) into the transform's function
-        # context and released in the finally below. Acquired even before the
-        # retry loop so the same handles are reused across retries.
-        role_bindings = getattr(arc, "required_resources", None) or {}
-        owner_id = self._arc_resource_owner(context, arc)
-        arc_label = f"arc '{getattr(context, 'current_state', '?')}->{arc.target_state}'"
-        # Acquire only when a transform will actually consume the resources — a
-        # resource-bearing arc with no transform has no consumer for the handles.
-        arc_resources = (
-            self._acquire_named_resources(
-                context, role_bindings.values(), owner_id, owner_label=arc_label
-            )
-            if arc.transform
-            else {}
-        )
-        try:
+        # Held across the retry loop, so retries reuse the same handles.
+        role_bindings = arc.required_resources
+        with self.arc_transform_resources(arc, context) as arc_resources:
             retry_count = 0
             while retry_count <= self.max_retries:
                 try:
@@ -641,7 +654,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                         functions = self._get_merged_functions()
 
                         # Normalize to list for uniform handling
-                        transform_names = (
+                        transform_refs = (
                             arc.transform if isinstance(arc.transform, list) else [arc.transform]
                         )
 
@@ -653,8 +666,8 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                             context,
                             state_name=getattr(context, "current_state", "") or "",
                             function_name=(
-                                transform_names[0] if transform_names else arc.target_state
-                            ),
+                                transform_function_names(arc.transform) or [arc.target_state]
+                            )[0],
                             resources=arc_resources,
                             role_bindings=role_bindings,
                             base_metadata={
@@ -670,7 +683,13 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                             },
                         )
 
-                        for transform_name in transform_names:
+                        for transform_ref in transform_refs:
+                            params: Dict[str, Any] = {}
+                            if isinstance(transform_ref, TransformSpec):
+                                transform_name = transform_ref.name
+                                params = transform_ref.params
+                            else:
+                                transform_name = transform_ref
                             if transform_name not in functions:
                                 continue
                             transform_func = functions[transform_name]
@@ -681,7 +700,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                             # (dict, func_context) so injected resources reach them.
                             if self._is_interface_transform(transform_func):
                                 result = await self._invoke_state_transform(
-                                    transform_func, context, func_context, None
+                                    transform_func, context, func_context, None, params
                                 )
                             else:
                                 # One judgement, made where it is published.
@@ -691,8 +710,8 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                                 # transform's answer becomes `context.data`,
                                 # so a coroutine here is coalesced in place of
                                 # the record.
-                                result = await run_callback_off_loop(
-                                    transform_func, context.data, func_context
+                                result = await self._call_function(
+                                    transform_func, context.data, func_context, **params
                                 )
 
                             context.data = self._coalesce_transform_result(result, context.data)
@@ -742,8 +761,32 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                         return False
 
             return False
+
+    @contextmanager
+    def arc_transform_resources(
+        self, arc: ArcDefinition, context: ExecutionContext
+    ) -> Iterator[Dict[str, Any]]:
+        """Hold the resources an arc declares while its transform runs.
+
+        A full run and ``AdvancedFSM``'s stepping both acquire through here, so
+        a transform is given the same resources by either.
+
+        Args:
+            arc: The arc being taken.
+            context: Execution context, whose ``resource_manager`` supplies them.
+
+        Yields:
+            The resources by name. Empty for an arc with no transform, which
+            has nothing to use them.
+        """
+        owner_id = self._arc_resource_owner(context, arc)
+        label = f"arc '{context.current_state}->{arc.target_state}'"
+        names = arc.required_resources.values() if arc.transform else ()
+        resources = self._acquire_named_resources(context, names, owner_id, owner_label=label)
+        try:
+            yield resources
         finally:
-            self._release_named_resources(context, arc_resources, owner_id, owner_label=arc_label)
+            self._release_named_resources(context, resources, owner_id, owner_label=label)
 
     async def _execute_push_arc(
         self, context: ExecutionContext, push_arc: PushArc, max_subflow_depth: int = 10
@@ -990,6 +1033,30 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             return False
         return True
 
+    async def establish_current_state(self, context: ExecutionContext) -> bool:
+        """Run the current state's setup, and release the resources it used.
+
+        For ``AdvancedFSM``'s stepping. A run holds a state's resources until it
+        leaves the state. A step cannot: its caller may never step again, and
+        nothing would then release them. So they are held only while the state's
+        validators and transforms run.
+
+        Args:
+            context: Execution context, with ``current_state`` already set.
+
+        Returns:
+            ``False`` if one of the state's validators refused the record, with
+            the reason on ``context.last_error``.
+        """
+        if context.current_state is None:
+            return False
+        context.last_error = None
+        try:
+            return await self._establish_state(context, context.current_state)
+        finally:
+            self._release_owned_state_resources(context)
+            context.current_state_resources = {}
+
     def _fail_entry(
         self,
         context: ExecutionContext,
@@ -1199,7 +1266,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                         record=ensure_dict(context.data),
                         context=context,
                     )
-                    result = await run_callback_off_loop(validate, *args)
+                    result = await self._call_function(validate, *args)
 
                     if result is False:
                         # ``ValidationOutcome`` states the contract in as many
@@ -1354,6 +1421,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
         context: ExecutionContext,
         func_context: FunctionContext,
         state_obj: Any,
+        params: Dict[str, Any] | None = None,
     ) -> Any:
         """Invoke a single state transform with the resource-bearing context.
 
@@ -1362,6 +1430,8 @@ class AsyncExecutionEngine(BaseExecutionEngine):
         injected resources reach them. Non-interface callables (inline lambdas
         expecting a state object) keep the historical ``state_obj``-first
         dispatch with a ``(data, context)`` fallback for regression safety.
+
+        ``params`` are an arc transform's configured keyword arguments.
         """
         actual_func = transform_func
         if hasattr(transform_func, "transform"):
@@ -1384,7 +1454,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
         #   the loop, where a coroutine belongs.
         if self._is_interface_transform(transform_func):
             data = ensure_dict(context.data)
-            return await run_callback_off_loop(actual_func, data, func_context)
+            return await self._call_function(actual_func, data, func_context, **(params or {}))
 
         # Non-interface callable: the state object when it will take it alone,
         # otherwise (record, context). Read from the signature rather than
@@ -1397,7 +1467,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             record=ensure_dict(context.data),
             context=func_context,
         )
-        return await run_callback_off_loop(actual_func, *args)
+        return await self._call_function(actual_func, *args)
 
     def _build_function_context(
         self,

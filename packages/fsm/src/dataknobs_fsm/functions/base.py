@@ -528,11 +528,10 @@ def state_step_args(
 ) -> Tuple[Any, ...]:
     """The positional arguments a state transform or validator should receive.
 
-    One reading for the three sites that dispatch a state step --- the async
-    engine's transform and validator loops, and ``AdvancedFSM``'s own copy of
-    the transform loop. Each previously carried its own ``try`` / ``except
-    (TypeError, AttributeError)`` pair, which is three chances to fix a bug
-    in one of them and two places for it to survive.
+    One reading for the sites that dispatch a state step, the async engine's
+    transform and validator loops. Each previously carried its own ``try`` /
+    ``except (TypeError, AttributeError)`` pair, which is a chance to fix a bug
+    in one of them and leave it in another.
 
     The preference is the historical one and deliberately unchanged: a
     callable that will take the state object alone gets the state object, so
@@ -628,13 +627,10 @@ def as_state_test_callable(func: Any) -> Any:
     predicates, :class:`FunctionWrapper`/``InterfaceWrapper``, and the config
     builder's resolved adapters — passes through unchanged.
 
-    This mirrors ``FunctionWrapper._normalize_interface_callable`` for the two
-    paths that bypass it, both of which store engine-injected functions raw:
-    the async engine's ``custom_functions`` merge
-    (``AsyncExecutionEngine._get_merged_functions``), and
-    ``AdvancedFSM._resolve_test_function`` — ``AdvancedFSM`` calls
-    ``FSMBuilder.build`` itself rather than ``build_fsm``, so nothing
-    normalizes what it was handed. It is deliberately scoped to
+    This mirrors ``FunctionWrapper._normalize_interface_callable`` for the one
+    path that bypasses it and stores engine-injected functions raw: the async
+    engine's ``custom_functions`` merge
+    (``AsyncExecutionEngine._get_merged_functions``). It is deliberately scoped to
     ``IStateTestFunction`` only — the transform path has its own deterministic
     ``ITransformFunction`` dispatch
     (``_is_interface_transform``/``_invoke_state_transform``), so normalizing

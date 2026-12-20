@@ -231,7 +231,7 @@ class BaseExecutionEngine(ABC):
 
         ``error`` used to be accepted and dropped. This is the single sink
         every state-transform failure reaches --- the async engine's transform
-        loop, ``AdvancedFSM``'s stepped runner, and
+        loop, which ``AdvancedFSM`` steps through too, and
         :meth:`process_transform_result` when a transform *returns* a failed
         ``ExecutionResult`` --- so dropping it here meant the reason existed
         nowhere afterwards: not on the record, not in the result, not in a log.

@@ -203,9 +203,8 @@ class ExecutionContext:
         self.transform_context_factory: Callable[..., Any] | None = None
 
         # Idempotency flag — tracks whether initial-state transforms have
-        # already been executed, preventing duplicate execution when the
-        # AdvancedFSM sync/async entry points call _execute_state_transforms
-        # directly (bypassing the engine's own enter_state logic).
+        # already been executed, so that AdvancedFSM enters the initial state
+        # on the first step and not again on later ones.
         self._initial_transforms_executed: bool = False
 
         # State transforms that raised for this record. Populated by
