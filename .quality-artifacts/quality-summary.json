@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-20T03:37:02Z",
+  "timestamp": "2026-12-20T04:05:24Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
@@ -7,9 +7,9 @@
   "tested_packages": [
     "bots"
   ],
-  "coverage_percent": 94.0,
+  "coverage_percent": 94.1,
   "package_hashes": {
-    "bots": "7de59c4417fd04a94919ac0fb262f5c02038757163d47177f75c1e8b099014cb",
+    "bots": "6ae542f24be61541c1037c478c1ab909533067d941c575e5325e13fe4c0e2014",
     "common": "d0fcb2830a3cc09687378519cf3c2733139584fabac2220763323f9cfb59144c",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
     "data": "50f1028c0b0ae53b0d20caf290289eb42457a511fc9749193c63c1900412c2c7",
@@ -26,9 +26,9 @@
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
     "workspace_tests": "16d0235f478f6351cfd07a407535dcc8e5bf21762928527a2adbc55570edc6cb",
-    "docs": "2f65ef4d925dd59757546364872f61960ffdc9d4da282c9a15ce44db94956ba9"
+    "docs": "7ab8cae2cc84ef7fbf7a69e758a8f28186cf924c6dafb443b3b3406c35f84aca"
   },
-  "total_seconds": 70,
+  "total_seconds": 65,
   "checks": {
     "workflow_lint": {
       "status": "pass",
@@ -53,7 +53,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 10
+      "duration_seconds": 11
     },
     "provisioning": {
       "status": "pass",
@@ -66,8 +66,8 @@
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 38,
-      "workspace_guards_seconds": 38,
+      "duration_seconds": 34,
+      "workspace_guards_seconds": 30,
       "suite_seconds": {
         "bots": 23
       }
@@ -93,7 +93,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "docs-update-versions.sh",
-      "duration_seconds": 0
+      "duration_seconds": 1
     },
     "documentation_mirrors": {
       "status": "pass",
