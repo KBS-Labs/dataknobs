@@ -416,6 +416,12 @@ def test_an_unknown_duplicate_strategy_is_refused(
 
 
 @KINDS
+def test_a_duplicate_detection_that_is_not_a_mapping_is_refused(tmp_path: Path, kind: str) -> None:
+    with pytest.raises(ConfigurationError, match=r"'notes'.*duplicate_detection.*'strategy'"):
+        _reasoning(_settings(kind, _notes(tmp_path, duplicate_detection="reject")))
+
+
+@KINDS
 @pytest.mark.parametrize("backend", [{}, {"backend": "memory"}], ids=["none", "memory"])
 def test_a_bank_kept_in_memory_cannot_be_shared(kind: str, backend: dict[str, Any]) -> None:
     with pytest.raises(ConfigurationError, match="persistent"):

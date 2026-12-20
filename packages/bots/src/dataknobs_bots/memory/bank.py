@@ -85,6 +85,25 @@ def configured_duplicate_strategy(config: Mapping[str, Any]) -> Any:
     return config.get("duplicate_strategy") or nested.get("strategy") or "allow"
 
 
+def duplicate_settings_problem(config: Mapping[str, Any]) -> str | None:
+    """What is wrong with a bank configuration's duplicate settings, if anything."""
+    nested = config.get("duplicate_detection") or {}
+    if not isinstance(nested, Mapping):
+        return (
+            f"duplicate_detection is a mapping with a 'strategy' and 'match_fields', got {nested!r}"
+        )
+    return _strategy_problem(configured_duplicate_strategy(config))
+
+
+def _strategy_problem(strategy: Any) -> str | None:
+    if strategy in DUPLICATE_STRATEGIES:
+        return None
+    return (
+        f"unknown duplicate_strategy {strategy!r}; "
+        f"expected one of: {', '.join(DUPLICATE_STRATEGIES)}"
+    )
+
+
 @dataclass
 class BankRecord:
     """Single record in a MemoryBank with provenance metadata.
@@ -308,11 +327,10 @@ class _BankCore:
                 f"Bank {name!r}: unknown scope {scope!r}; expected one of: {', '.join(BANK_SCOPES)}",
                 context={"setting": "scope"},
             )
-        if duplicate_strategy not in DUPLICATE_STRATEGIES:
+        problem = _strategy_problem(duplicate_strategy)
+        if problem:
             raise ConfigurationError(
-                f"Bank {name!r}: unknown duplicate_strategy {duplicate_strategy!r}; "
-                f"expected one of: {', '.join(DUPLICATE_STRATEGIES)}",
-                context={"setting": "duplicate_strategy"},
+                f"Bank {name!r}: {problem}", context={"setting": "duplicate_strategy"}
             )
         self._name = name
         self._schema = schema
@@ -1184,6 +1202,11 @@ def open_bank(
         if stored is not None:
             return MemoryBank.from_dict(
                 stored, db, owns_db=True, storage_mode=storage_mode, owner=owner, scope=scope
+            )
+        problem = duplicate_settings_problem(config)
+        if problem:
+            raise ConfigurationError(
+                f"Bank {name!r}: {problem}", context={"setting": "duplicate_strategy"}
             )
         duplicates = config.get("duplicate_detection") or {}
         return MemoryBank(

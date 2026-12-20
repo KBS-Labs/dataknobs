@@ -269,3 +269,58 @@ class TestAKeyedStoreFiltersByMetadata:
         store = AsyncKeyedRecordStore(async_db, serializer=_columns, deserializer=_n)
         assert await store.count(filter_metadata={"owner": "bob"}) == 2
         assert sorted(await store.list(filter_metadata={"owner": "bob"})) == [2, 3]
+
+
+def _seed_as_released(config: dict[str, Any]) -> None:
+    """The corpus as 0.11.0 stored it: its mapping, and no ``list_fields``."""
+    from elasticsearch import Elasticsearch
+    from elasticsearch.helpers import bulk
+
+    index = config["index"]
+    with Elasticsearch(f"http://{config['host']}:{config['port']}") as client:
+        client.indices.create(
+            index=index,
+            mappings={
+                "properties": {
+                    "id": {"type": "keyword"},
+                    "data": {"type": "object", "properties": {}},
+                    "metadata": {"type": "object", "enabled": True},
+                }
+            },
+        )
+        bulk(
+            client,
+            [
+                {
+                    "_index": index,
+                    "_id": record_id,
+                    "id": record_id,
+                    "data": data,
+                    "metadata": metadata,
+                }
+                for record_id, (data, metadata) in CORPUS.items()
+            ],
+            refresh=True,
+        )
+
+
+@requires_real_elasticsearch
+def test_records_an_earlier_version_stored_are_found_by_their_metadata(
+    make_elasticsearch_corpus: Any,
+) -> None:
+    """An index and documents from before this package wrote either for metadata.
+
+    They differ only where the documentation says: no field is known to hold a
+    list, and a string past 256 characters is not indexed whole.
+    """
+    config = make_elasticsearch_corpus("test_metadata_released_", _seed_as_released)
+    differs = {"contains": set(), "a-list-is-no-value": {"ann"}, "long-value": set()}
+    db = _sync_class("elasticsearch")(config)
+    db.connect()
+    try:
+        found = {case: _ids(db.search(Query(filters=[spec]))) for case, spec, _ in CASES}
+        ranked = [r.id for r in db.search(BY_RANK)]
+    finally:
+        db.close()
+    assert found == {case: expected for case, _, expected in CASES} | differs
+    assert ranked == ["ann", "both", "bob"]

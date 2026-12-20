@@ -561,7 +561,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `duplicate_detection.strategy`. Any other raises `ConfigurationError`, when the
   wizard is built or a bank is constructed. It used to add every duplicate, as
   `allow` does; write `allow` to keep that. A conversation stored with such a bank
-  still opens: its bank is read as `allow`, with a warning.
+  still opens: its bank is read as `allow`, with a warning, and saved as `allow`
+  from then on.
 
 - **A private memory bank asks its database for its own records**, rather than
   reading every conversation's and picking out its own. `add()` counts them only

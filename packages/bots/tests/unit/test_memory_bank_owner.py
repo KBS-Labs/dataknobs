@@ -232,6 +232,12 @@ def test_a_configured_bank_with_an_unknown_duplicate_strategy_is_refused(
         open_bank("notes", config)
 
 
+@pytest.mark.parametrize("value", ["reject", ["reject"]], ids=["string", "list"])
+def test_a_duplicate_detection_that_is_not_a_mapping_is_refused(value: Any) -> None:
+    with pytest.raises(ConfigurationError, match=r"'notes'.*duplicate_detection.*'strategy'"):
+        open_bank("notes", {"duplicate_detection": value})
+
+
 @pytest.mark.parametrize(
     "config",
     [{}, {"duplicate_strategy": None}, {"duplicate_detection": None}]

@@ -54,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `filter_metadata=` on a keyed record store, which returned no records and
   counted none. It answers for records already stored. A metadata string past 256
   characters is compared only in an index created from now on, and a list in the
-  metadata is now named in `list_fields`. Code that filtered on a data field named
+  metadata is compared as one in the data is (next entry): by element, in a
+  document already stored, until it is written again. Code that filtered on a data field named
   `metadata` writes the same values to the record's metadata, or renames the field.
   `Record.get_value()` is unchanged. A filter on `fields.<name>` likewise reads a
   data field named `fields` on the memory, file and S3 backends, where it read

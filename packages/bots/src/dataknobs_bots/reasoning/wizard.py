@@ -1257,26 +1257,21 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
         from ..memory.bank import (
             BANK_SCOPES,
-            DUPLICATE_STRATEGIES,
             PRIVATE_SCOPE,
             SHARED_SCOPE,
-            configured_duplicate_strategy,
+            duplicate_settings_problem,
         )
 
         for name, cfg in self._bank_configs.items():
             scope = cfg.get("scope", PRIVATE_SCOPE)
-            strategy = configured_duplicate_strategy(cfg)
+            duplicates = duplicate_settings_problem(cfg)
             setting = "scope"
             if scope not in BANK_SCOPES:
                 problem = f"unknown scope {scope!r}; expected one of: {', '.join(BANK_SCOPES)}"
             elif scope == SHARED_SCOPE and is_default_backend(cfg, sync_backends):
                 problem = "'scope: shared' needs a persistent 'backend'"
-            elif strategy not in DUPLICATE_STRATEGIES:
-                setting = "duplicate_strategy"
-                problem = (
-                    f"unknown duplicate_strategy {strategy!r}; "
-                    f"expected one of: {', '.join(DUPLICATE_STRATEGIES)}"
-                )
+            elif duplicates:
+                setting, problem = "duplicate_strategy", duplicates
             else:
                 continue
             raise _written_by_dataknobs(
