@@ -218,3 +218,15 @@ async def test_a_database_is_made_off_the_event_loop() -> None:
 
     await BankConnections().get("notes", create)
     assert made_on != [threading.get_ident()]
+
+
+def test_closing_says_which_connections_another_event_loop_still_has(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    connections = BankConnections()
+    with asyncio.Runner() as other:
+        other.run(connections.get("notes", AsyncMemoryDatabase))
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(connections.close())
+
+    assert "notes" in caplog.text

@@ -1058,6 +1058,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             # What was changed since the last turn is stored before it is
             # read back, and the last turn's banks closed.
             await self._flush_banks()
+            slot.initialized = False
             self._close_banks()
             if slot.catalog is None:
                 self._build_catalog()
@@ -1141,7 +1142,11 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             await bank.refresh()
         if not self._reported_records_without_owner:
             self._reported_records_without_owner = True
-            await self._report_records_without_owner()
+            try:
+                await self._report_records_without_owner()
+            except BaseException:
+                self._reported_records_without_owner = False
+                raise
 
     async def _flush_banks(self) -> None:
         """Store what has been changed in the banks in use.
@@ -1546,8 +1551,19 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
 
     async def _seed_artifact(self) -> None:
         """Populate the artifact from the seed file, if one is configured, and store it."""
-        self._fill_seed(await asyncio.to_thread(self._read_seed))
-        await self._flush_banks()
+        from ..memory.bank import refresh_if_shared
+
+        data = await asyncio.to_thread(self._read_seed)
+        if data is None:
+            return
+        # One at a time: a section that another conversation is seeding looks
+        # empty until that is stored
+        async with self._bank_connections.seeding():
+            for bank in self._banks.values():
+                if not bank.count():
+                    await refresh_if_shared(bank)
+            self._fill_seed(data)
+            await self._flush_banks()
 
     def _read_seed(self) -> dict[str, Any] | None:
         """The compiled artifact in the seed file, if one is configured and readable.
@@ -2019,7 +2035,11 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         opens the banks from.
         """
         with self._serving(_conversation_key(manager)):
-            await self._read_records()
+            if self._current_slot().initialized:
+                await self._read_records()
+            else:
+                # The turn being undone failed to open the banks
+                await self._open_slot(manager.metadata.get("wizard", {}))
             saved = (
                 {}
                 if checkpoint_node_id is None
@@ -4193,9 +4213,11 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         abandonment path (``"abandoned"``); and the non-conversational
         :meth:`advance` API (``"advance"``, with ``manager=None``).
         Resolves the active subflow FSM so a turn that ended deep in
-        a subflow reports the subflow's stage name. No-op when no
-        hooks are configured, beyond releasing the turn's tool runner:
-        the turn is over, and the state outlives it.
+        a subflow reports the subflow's stage name.
+
+        Also releases the turn's tool runner, since the state outlives the
+        turn, and stores what the hooks, or an abandoned turn, left in the
+        memory banks.
 
         Args:
             manager: The conversation manager (or ``None`` for the
@@ -4208,22 +4230,21 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 ``stage`` / ``phase`` are always set by this helper.
         """
         wizard_state.tool_runner = None
-        if self._hooks is None:
-            return
-        event: dict[str, Any] = {
-            "reason": reason,
-            "manager": manager,
-            "state": wizard_state,
-            **extra,
-            "stage": wizard_state.current_stage,
-            "phase": "end",
-        }
-        await self._hooks.trigger_turn_end(event)
+        if self._hooks is not None:
+            event: dict[str, Any] = {
+                "reason": reason,
+                "manager": manager,
+                "state": wizard_state,
+                **extra,
+                "stage": wizard_state.current_stage,
+                "phase": "end",
+            }
+            await self._hooks.trigger_turn_end(event)
         try:
             await self._flush_banks()
         except Exception:
             # As for a hook that fails: the turn it follows is over
-            logger.exception("Error storing what an on_turn_end hook changed in a memory bank")
+            logger.exception("Error storing what was changed in a memory bank as a turn ended")
 
     async def _open_turn(
         self,

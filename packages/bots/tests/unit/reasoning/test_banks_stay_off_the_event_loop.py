@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from dataknobs_common.testing import assert_no_blocking, requires_real_postgres
+from dataknobs_data import Record
 from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
 from dataknobs_data.backends.sqlite import SyncSQLiteDatabase
 from dataknobs_data.backends.sqlite_async import AsyncSQLiteDatabase
@@ -23,6 +24,7 @@ from dataknobs_llm.tools.context import ToolExecutionContext
 
 from dataknobs_bots import BotContext
 from dataknobs_bots.memory import ArtifactBank, ArtifactBankCatalog, BufferedDatabase, MemoryBank
+from dataknobs_bots.memory.bank import AsyncMemoryBank
 from dataknobs_bots.reasoning.wizard import WizardReasoning
 from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 from dataknobs_bots.reasoning.wizard_types import WizardState
@@ -316,6 +318,71 @@ async def test_what_is_added_between_turns_is_stored_by_the_next(tmp_path: Path)
         assert await harness.bot.chat("Cy", _context()) == "3: Ann Bob Cy"
 
 
+async def test_conversations_opening_together_seed_a_shared_section_once(tmp_path: Path) -> None:
+    seed = tmp_path / "seed.json"
+    seed.write_text(json.dumps({"notes": [{"name": "Seeded"}]}))
+    settings = _settings(tmp_path, "artifact", scope="shared")
+    settings["artifact"]["seed"] = {"source": str(seed)}
+    names = [f"N{i}" for i in range(8)]
+    async with await _bot(_wizard(settings), *names) as harness:
+        await asyncio.gather(*(harness.bot.chat("a name", _context(name)) for name in names))
+
+    assert _stored(tmp_path) == [*names, "Seeded"]
+
+
+async def test_an_abandoned_stream_stores_what_was_added(tmp_path: Path) -> None:
+    stage = {"collection_mode": None, "response_template": None, "schema": {}}
+    async with await _bot(_wizard(_settings(tmp_path), **stage)) as harness:
+        strategy = _strategy(harness)
+        manager = await harness.bot._get_or_create_conversation(_context())
+        await manager.add_message(role="user", content="hello")
+        handle = await strategy.begin_turn(manager, harness.bot.llm)
+        await strategy.process_input(handle)
+        # Not through the bot, which may leave closing this to the garbage collector
+        stream = strategy.stream_finalize_turn(handle)
+        await anext(stream)
+        strategy.banks["notes"].add({"name": "Ann"})
+        await stream.aclose()
+
+        assert _stored(tmp_path) == ["Ann"]
+
+
+@KINDS
+async def test_undoing_a_turn_that_could_not_open_its_banks_loses_no_records(
+    tmp_path: Path, kind: str
+) -> None:
+    """The records of a bank made persistent are moved by the first turn to open it."""
+    in_metadata = _settings(tmp_path, kind)
+    banks = in_metadata.get("banks") or in_metadata["artifact"]["sections"]
+    del banks["notes"]["backend"], banks["notes"]["backend_config"]
+
+    async def bot(settings: dict[str, Any], name: str) -> BotTestHarness:
+        return await BotTestHarness.create(
+            bot_config={
+                "llm": {"provider": "echo", "model": "test"},
+                "conversation_storage": {"backend": "sqlite", "path": str(tmp_path / "c.db")},
+                "reasoning": {
+                    "strategy": "wizard",
+                    "wizard_config": _wizard(settings),
+                    "extraction_config": {"provider": "echo", "model": "test"},
+                },
+            },
+            main_responses=["ok"] * 4,
+            extraction_results=[[{"name": name}]],
+        )
+
+    async with await bot(in_metadata, "Ann") as harness:
+        await harness.bot.chat("Ann", _context())
+
+    (tmp_path / "notes.db").mkdir()
+    async with await bot(_settings(tmp_path, kind), "Bob") as harness:
+        with pytest.raises(Exception, match="open"):
+            await harness.bot.chat("Bob", _context())
+        (tmp_path / "notes.db").rmdir()
+        await harness.bot.undo_last_turn(_context())
+        assert await harness.bot.chat("Bob", _context()) == "2: Ann Bob"
+
+
 async def test_a_shared_bank_is_read_again_before_a_record_is_added(tmp_path: Path) -> None:
     """A name another conversation added during this turn is still a duplicate."""
     settings = _settings(tmp_path, scope="shared", duplicate_strategy="reject")
@@ -370,6 +437,27 @@ async def test_a_database_that_cannot_be_opened_fails_the_turn(tmp_path: Path) -
     async with await _bot(_wizard(settings), "Ann") as harness:
         with pytest.raises(OSError):
             await harness.bot.chat("Ann", _context())
+
+
+async def test_the_warning_about_records_without_an_owner_survives_a_failed_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = SyncSQLiteDatabase({"path": str(tmp_path / "notes.db"), "table": "notes"})
+    db.connect()
+    db.create(Record({"name": "Old"}))
+    db.close()
+
+    async def unreachable(self: AsyncMemoryBank) -> int:
+        raise ConnectionError("unreachable")
+
+    async with await _bot(_wizard(_settings(tmp_path)), "Ann", "Ann") as harness:
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncMemoryBank, "count_without_owner", unreachable)
+            with pytest.raises(ConnectionError):
+                await harness.bot.chat("Ann", _context())
+        await harness.bot.chat("Ann", _context())
+
+    assert "1 stored record(s) that have no owner" in caplog.text
 
 
 # -- A server ---------------------------------------------------------------

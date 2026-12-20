@@ -100,8 +100,10 @@ class BufferedDatabase(SyncMemoryDatabase):
         """Write what has changed here to the database behind.
 
         A change that cannot be written is undone here, as are those after
-        it, so that nothing is read back that is not stored. A record that
-        somebody else has removed is not updated, and is removed here.
+        it, so that nothing is read back that is not stored. One whose write
+        is cancelled is undone too, though the database may have it by then:
+        the next load tells. A record that somebody else has removed is not
+        updated, and is removed here.
 
         Raises:
             Exception: Whatever the database raised for that change.
@@ -199,6 +201,7 @@ class _LoopDatabases:
 
     def __init__(self) -> None:
         self.opening = asyncio.Lock()
+        self.seeding = asyncio.Lock()
         self.open: dict[str, AsyncDatabase] = {}
 
 
@@ -221,9 +224,7 @@ class BankConnections:
             name: The bank's name.
             create: Makes the database, if it is not open yet.
         """
-        for loop in [loop for loop in self._by_loop if loop.is_closed()]:
-            del self._by_loop[loop]
-        databases = self._by_loop.setdefault(asyncio.get_running_loop(), _LoopDatabases())
+        databases = self._of_running_loop()
         async with databases.opening:
             if name not in databases.open:
                 # Off the loop: reading a backend's settings may read a file
@@ -237,9 +238,29 @@ class BankConnections:
                 databases.open[name] = db
             return databases.open[name]
 
+    def seeding(self) -> asyncio.Lock:
+        """Held to add a bank's first records, so that two tasks do not both."""
+        return self._of_running_loop().seeding
+
+    def _of_running_loop(self) -> _LoopDatabases:
+        for loop in [loop for loop in self._by_loop if loop.is_closed()]:
+            del self._by_loop[loop]
+        return self._by_loop.setdefault(asyncio.get_running_loop(), _LoopDatabases())
+
     async def close(self) -> None:
-        """Close the running loop's databases and drop the others."""
+        """Close the running loop's databases and drop the others.
+
+        Those of another loop that is not closed stay open, since only that
+        loop can close them, and a warning says so.
+        """
         databases = self._by_loop.pop(asyncio.get_running_loop(), None)
+        for loop, others in self._by_loop.items():
+            if others.open and not loop.is_closed():
+                logger.warning(
+                    "The databases of memory banks %s are left open: "
+                    "they were opened on another event loop, which has not been closed",
+                    sorted(others.open),
+                )
         self._by_loop.clear()
         for name, db in (databases.open if databases else {}).items():
             try:
