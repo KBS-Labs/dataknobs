@@ -13,6 +13,10 @@ finished.
 from __future__ import annotations
 
 import asyncio
+import copy
+import dataclasses
+import pickle
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -456,3 +460,49 @@ class TestStepsOfOneTurn:
         await reasoning._run_post_transition_lifecycle(state)
 
         assert state.current_stage == "middle"
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        copy.copy,
+        copy.deepcopy,
+        dataclasses.replace,
+        lambda state: pickle.loads(pickle.dumps(state)),
+        lambda state: WizardState(**dataclasses.asdict(state)),
+    ],
+    ids=["copy", "deepcopy", "replace", "pickle", "asdict"],
+)
+async def test_a_stepped_state_can_be_copied_without_its_position(
+    duplicate: Callable[[WizardState], WizardState],
+) -> None:
+    """A caller may keep snapshots of a state; the FSM is not part of one."""
+    state = WizardState(current_stage="start")
+    await _reasoning(_chain()).advance({"go": True}, state)
+
+    copied = duplicate(state)
+
+    assert (copied.current_stage, copied.data) == (state.current_stage, state.data)
+    assert copied.fsm_position is None
+
+
+async def test_a_cancelled_step_leaves_nothing_of_itself_on_the_state() -> None:
+    entered = asyncio.Event()
+
+    async def never(data: dict[str, Any], context: Any = None) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    config = _chain()
+    config["stages"][0]["transitions"][0]["transform"] = "never"
+    state = WizardState(current_stage="start", data={"go": True})
+    step = asyncio.create_task(
+        _reasoning(config, never=never)._execute_fsm_step(state, user_message="go")
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    step.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await step
+
+    assert not {"_message", "_bank_fn"} & state.data.keys()
+    assert state.fsm_position is None

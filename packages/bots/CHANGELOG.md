@@ -93,8 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A key a wizard transition's transform removes is gone.** `data.pop("key")`
   in a transform took effect on a conversation's first turn, and on later turns
-  the key came back. It now takes effect on every turn. A transform that
+  the key came back. It now takes effect on every turn, and on every
+  `WizardFSM.step()` and `step_async()`. A transform that
   *returns* a dict still removes nothing by leaving keys out of it.
+
+- **A cancelled wizard step cleans up after itself.** A step that was cancelled
+  or raised left `_message` and `_bank_fn` in the wizard data.
 
 - **An auto-advance step is an ordinary step.** `bank()` works in the conditions
   it evaluates when the greeting auto-advances, a transform that fails sets

@@ -4193,13 +4193,18 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         if position is None or not position.is_at(active_fsm, from_stage):
             position = active_fsm.position_at(from_stage, state.data)
             state.fsm_position = position
-        step_result = await position.step_async(
-            state.data, transform_context_factory=_scoped_factory
-        )
-
-        # Clean up runtime keys
-        state.data.pop("_message", None)
-        state.data.pop("_bank_fn", None)
+        try:
+            step_result = await position.step_async(
+                state.data, transform_context_factory=_scoped_factory
+            )
+        except BaseException:
+            # Raised or cancelled part-way: not a place to go on from.
+            state.fsm_position = None
+            raise
+        finally:
+            # Clean up runtime keys
+            state.data.pop("_message", None)
+            state.data.pop("_bank_fn", None)
 
         to_stage = position.stage
 
