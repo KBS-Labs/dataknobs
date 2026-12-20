@@ -16,6 +16,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .observability import create_transition_record
+from .wizard_loader import transitions_in_priority_order
 from .wizard_types import SubflowContext, WizardState
 
 if TYPE_CHECKING:
@@ -157,8 +158,8 @@ class SubflowManager:
     ) -> dict[str, Any] | None:
         """Check if the current transition should push a subflow.
 
-        Examines the transitions from the current stage to see if any
-        matching transition is a subflow transition.
+        Examines the subflow transitions from the current stage, in priority
+        order, and takes the first whose condition holds.
 
         Args:
             wizard_state: Current wizard state.
@@ -178,7 +179,7 @@ class SubflowManager:
 
         # Check each transition for subflow marker
         declined: list[str] = []
-        for transition in stage_meta.get("transitions", []):
+        for transition in transitions_in_priority_order(stage_meta.get("transitions", [])):
             if not transition.get("is_subflow_transition"):
                 continue
 

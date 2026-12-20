@@ -705,7 +705,8 @@ class WizardConfigBuilder:
                 transitions).
             condition: Python expression evaluated with ``data`` in scope.
             transform: Transform function name(s).
-            priority: Evaluation priority.
+            priority: Evaluation priority (lower = first). A transition without
+                one counts as its position in the stage's list.
             derive: Data derivation rules.
             metadata: Custom metadata.
             subflow: Subflow configuration dict with keys ``network``

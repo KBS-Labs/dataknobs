@@ -440,7 +440,7 @@ flowchart TD
 - If the depth is exceeded, the engine logs an error and declines the push.
   **No exception is raised** — the push arc returns `False`, which aborts the
   run with `(False, "Transition failed: <arc>")`. The engine does *not* fall
-  back to another arc: `_choose_transition` has already selected this one, and
+  back to another arc: `choose_transition` has already selected this one, and
   a `False` return from executing it ends the run. The same is true of every
   other push failure (unknown target network, missing initial state).
 - So the failure is visible only in the log and in the run's failure reason.

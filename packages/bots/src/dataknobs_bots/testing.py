@@ -365,7 +365,9 @@ class WizardConfigBuilder:
         Args:
             target: Target stage name (or return stage for subflows).
             condition: Python expression evaluated against wizard state.
-            priority: Transition evaluation priority (lower = first).
+            priority: Transition evaluation priority (lower = first). A
+                transition without one counts as its position in the stage's
+                list.
             derive: Data derivation rules applied before this stage's
                 transition conditions are evaluated. Keys already present
                 in the wizard state are left alone.

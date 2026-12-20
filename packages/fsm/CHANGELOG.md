@@ -99,11 +99,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never read: every FSM ran `depth_first`. The builder now passes it to
   `FSM(execution_strategy=...)`, and an engine built for that FSM uses it unless
   given a strategy of its own. **Behaviour changes** for a configuration that
-  names `breadth_first` or `resource_optimized` and runs through `SimpleFSM`,
-  `AsyncSimpleFSM` or the batch and stream executors. The `DATABASE_ETL` and
+  names `breadth_first` or `resource_optimized`. The `DATABASE_ETL` and
   `LLM_WORKFLOW` templates name `resource_optimized`. To keep the previous
-  choice of arc, write `depth_first`. Stepping through `AdvancedFSM` does not use
-  the strategy.
+  choice of arc, write `depth_first`.
+- **BREAKING: a step through `AdvancedFSM` takes the arc a full run takes.** It
+  took the first arc declared whose condition held, ignoring `priority` and the
+  traversal strategy, so stepping and running the same FSM could follow
+  different paths. It now takes the highest priority arc, or the strategy's
+  choice, and `AdvancedFSM.set_execution_strategy()` takes effect. An FSM whose
+  arcs set no `priority` and that runs `depth_first` steps as before. Where arcs
+  do set one, check that the highest number is the arc you want first.
 - **BREAKING: a traversal strategy that does not exist raises `ValueError`.** An
   engine's `strategy`, `AdvancedFSM.set_execution_strategy()` and the
   `strategy` of a `BatchExecutor.create_benchmark()` configuration stored any

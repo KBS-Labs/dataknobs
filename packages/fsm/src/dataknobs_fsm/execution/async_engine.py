@@ -19,6 +19,7 @@ from dataknobs_fsm.core.modes import ProcessingMode
 from dataknobs_fsm.core.network import StateNetwork
 from dataknobs_fsm.execution.context import ExecutionContext
 from dataknobs_fsm.execution.common import (
+    in_priority_order,
     TransitionSelectionMode,
     TraversalStrategy,
 )
@@ -259,7 +260,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
                     return False, f"No valid transitions from state: {context.current_state}"
 
                 # Choose transition based on strategy
-                next_transition = await self._choose_transition(transitions_available, context)
+                next_transition = self.choose_transition(transitions_available, context)
 
                 if not next_transition:
                     return False, "No transition selected"
@@ -477,10 +478,7 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             if outcome:
                 available.append(arc)
 
-        # Sort by priority (higher first)
-        available.sort(key=lambda a: a.priority, reverse=True)
-
-        return available
+        return in_priority_order(available)
 
     async def _evaluate_arc(self, arc: ArcDefinition, context: ExecutionContext) -> bool:
         """Evaluate if an arc can be executed.
@@ -577,13 +575,16 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             return bool(result[0])
         return bool(result)
 
-    async def _choose_transition(
+    def choose_transition(
         self, available: List[ArcDefinition], context: ExecutionContext
     ) -> ArcDefinition | None:
-        """Choose transition using common transition selector.
+        """Choose the arc to take, by this engine's strategy.
+
+        A full run and ``AdvancedFSM``'s stepping both choose here, so they
+        follow the same path.
 
         Args:
-            available: Available transitions.
+            available: Arcs whose conditions hold, in priority order.
             context: Execution context.
 
         Returns:

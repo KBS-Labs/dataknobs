@@ -444,6 +444,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: a wizard transition's `priority` decides which is taken.** It was
+  documented as lowest first and ignored: the first transition written whose
+  condition held was taken. The lowest number now is, among subflow transitions
+  as well, and a transition without one counts as its position in the stage's
+  list. A stage that sets no priorities behaves as before. A `null` priority
+  counts as unset instead of being refused.
+
 - **Breaking: a `memory` or `knowledge_base` section with a key its config does
   not have is refused.** This covers the four built-in memory types, each child
   of a `composite`, and the `rag` knowledge base. Such a key used to be dropped,
