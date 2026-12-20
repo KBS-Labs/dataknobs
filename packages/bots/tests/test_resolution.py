@@ -4,12 +4,15 @@ Every test builds the resource it names, so a factory the resolver cannot call
 fails here rather than at the first deployment.
 """
 
+import asyncio
 import re
 from pathlib import Path
 
 import numpy as np
 import pytest
 import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from dataknobs_bots.config import (
     BotResourceResolver,
     create_bot_resolver,
@@ -206,6 +209,110 @@ async def test_getting_a_cached_provider_again_keeps_its_open_session() -> None:
     finally:
         await llm.close()
     assert session.closed
+
+
+@pytest.mark.parametrize(
+    ("resource_type", "method"),
+    [("llm_providers", "get_llm"), ("embedding_providers", "get_embedding_provider")],
+)
+async def test_concurrent_callers_share_one_started_provider(
+    resource_type: str, method: str
+) -> None:
+    """Each start lists the server's models once, so the requests count the starts.
+
+    Ollama, because its ``initialize`` waits on the server between opening a
+    session and being initialized, which is where a second caller gets in.
+    """
+    starts = 0
+
+    async def tags(_request: web.Request) -> web.Response:
+        nonlocal starts
+        starts += 1
+        await asyncio.sleep(0.01)
+        return web.json_response({"models": [{"name": "m"}]})
+
+    app = web.Application()
+    app.router.add_get("/api/tags", tags)
+    async with TestServer(app) as server:
+        api_base = str(server.make_url("/")).rstrip("/")
+        settings = {"provider": "ollama", "model": "m", "api_base": api_base}
+        env = EnvironmentConfig(name="test", resources={resource_type: {"default": settings}})
+        resolver = BotResourceResolver(env)
+        first, *others = await asyncio.gather(
+            *(getattr(resolver, method)("default") for _ in range(3))
+        )
+        await first.close()
+    assert all(other is first for other in others)
+    assert starts == 1
+
+
+class _SlowStartingStore(MemoryVectorStore):
+    """A memory store that suspends while starting, as one opening a pool does."""
+
+    starts = 0
+
+    async def initialize(self) -> None:
+        if not self._initialized:
+            self.starts += 1
+            await asyncio.sleep(0)
+        await super().initialize()
+
+
+class _SlowStartingDatabase(AsyncMemoryDatabase):
+    """A memory database that suspends while connecting, as a networked one does."""
+
+    starts = 0
+    _connected = False
+
+    async def connect(self) -> None:
+        if not self._connected:
+            self.starts += 1
+            await asyncio.sleep(0)
+            await super().connect()
+            self._connected = True
+
+
+@pytest.mark.parametrize(
+    ("resource_type", "name", "method", "store_type"),
+    [
+        ("vector_stores", "knowledge", "get_vector_store", _SlowStartingStore),
+        ("databases", "conversations", "get_database", _SlowStartingDatabase),
+    ],
+)
+async def test_concurrent_callers_share_one_started_store(
+    resolver: BotResourceResolver, resource_type: str, name: str, method: str, store_type: type
+) -> None:
+    resolver.resolver.register_factory(resource_type, lambda **settings: store_type(settings))
+    first, *others = await asyncio.gather(*(getattr(resolver, method)(name) for _ in range(3)))
+    assert isinstance(first, store_type)
+    assert all(other is first for other in others)
+    assert first.starts == 1
+
+
+async def test_a_failed_start_is_tried_again_by_the_next_caller() -> None:
+    """One caller's failure neither blocks the next nor passes as started."""
+    settings = {"provider": "echo", "model": "m"}
+
+    class FailsOnce(EchoProvider):
+        attempts = 0
+
+        async def initialize(self) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                await asyncio.sleep(0)
+                raise ConnectionError("not up yet")
+            await super().initialize()
+
+    env = EnvironmentConfig(name="test", resources={"llm_providers": {"default": settings}})
+    resolver = BotResourceResolver(env)
+    provider = FailsOnce({"provider": "echo", "model": "m"})
+    resolver.resolver.register_factory("llm_providers", lambda **_settings: provider)
+    failed, started = await asyncio.gather(
+        resolver.get_llm("default"), resolver.get_llm("default"), return_exceptions=True
+    )
+    assert isinstance(failed, ConnectionError)
+    assert started is provider
+    assert provider.is_initialized
 
 
 _DOCS = Path(__file__).resolve().parents[3]

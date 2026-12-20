@@ -83,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every resource. Asking for a cached provider again returns it as it is; it is
   initialized only when it is not already, so its open client is kept.
 
+- **`BotResourceResolver` starts a cached resource once when callers arrive
+  together.** Concurrent `get_llm()`, `get_embedding_provider()`,
+  `get_vector_store()` or `get_database()` calls for one name could each start
+  it, and every client but the last was left open.
+
 - **The example bots' embedder settings work.** `assistant.yaml`,
   `research-agent.yaml` and the migration guide gave `embedding_provider` a
   whole resource, which failed when the bot was built; they now use `embedding`.
