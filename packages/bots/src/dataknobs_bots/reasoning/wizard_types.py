@@ -54,7 +54,7 @@ from .wizard_utils import word_in_text
 
 if TYPE_CHECKING:
     from .base import ToolCallRunner
-    from .wizard_fsm import WizardFSM
+    from .wizard_fsm import FSMPosition, WizardFSM
 
 logger = logging.getLogger(__name__)
 
@@ -561,6 +561,12 @@ class WizardState:
             this turn, recorded by any of its stage replies and applied
             once when the turn ends. Fresh at each
             :meth:`WizardReasoning.begin_turn`; never persisted.
+        fsm_position: Where this turn last stepped the FSM to, so that a
+            further step continues from there. ``None`` until the turn's
+            first step, and whenever the wizard moves by any means but a
+            step. It is here, and not on the FSM, because every conversation
+            of a bot shares the FSM. Not a dataclass field: it refers to that
+            FSM, so it is never persisted, and no copy of the state has it.
     """
 
     current_stage: str
@@ -579,7 +585,7 @@ class WizardState:
     lifecycle_signals: LifecycleSignals = field(default_factory=LifecycleSignals)
 
     def __post_init__(self) -> None:
-        """Seed history with current_stage when constructed with empty history.
+        """Start with no FSM position, and seed an empty history.
 
         Back navigation requires the initial stage in history to function
         correctly.  This ensures ``WizardState(current_stage="x")`` always
@@ -588,6 +594,11 @@ class WizardState:
         """
         if not self.history:
             self.history = [self.current_stage]
+        self.fsm_position: FSMPosition | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        """What ``copy`` and ``pickle`` take: everything but the FSM position."""
+        return {**self.__dict__, "fsm_position": None}
 
     def replace_data(self, new_data: dict[str, Any]) -> None:
         """Replace the collected data **in place**, keeping the dict's identity.

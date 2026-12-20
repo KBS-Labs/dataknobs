@@ -610,7 +610,7 @@ class TestAdvanceSubflowRestore:
         self,
         subflow_wizard_config: dict[str, Any],
     ) -> None:
-        """advance() sets up _active_subflow_fsm when state has subflow_stack.
+        """advance() steps the subflow FSM when the state is in a subflow.
 
         Simulates a stateless server: fresh WizardReasoning receives a
         WizardState that is mid-subflow.  The advance call must operate

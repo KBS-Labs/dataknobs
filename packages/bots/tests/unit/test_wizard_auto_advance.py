@@ -512,7 +512,7 @@ class TestSkipExtraction:
         # Auto-advance should fire on gather (all fields filled),
         # land on review, and set skip_extraction
         stage = fsm.current_metadata
-        await reasoning._run_auto_advance_loop(state, fsm, stage)
+        await reasoning._run_auto_advance_loop(state, stage)
 
         assert state.current_stage == "review"
         assert state.skip_extraction is True
@@ -548,7 +548,7 @@ class TestSkipExtraction:
         state = WizardState(current_stage="gather", data={})
 
         stage = fsm.current_metadata
-        await reasoning._run_auto_advance_loop(state, fsm, stage)
+        await reasoning._run_auto_advance_loop(state, stage)
 
         assert state.current_stage == "gather"
         assert state.skip_extraction is False

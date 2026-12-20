@@ -661,9 +661,6 @@ class TestShouldPushSubflowGuard:
             subflow_stack=[],  # Not in a subflow
         )
 
-        # Set up the FSM to be at the configure stage via the public API
-        wizard_with_subflow._fsm.restore({"current_stage": "configure", "data": {}})
-
         # Verify the state is not in a subflow
         assert wizard_state.is_in_subflow is False
 
@@ -689,9 +686,6 @@ class TestShouldPushSubflowGuard:
             history=["welcome", "configure"],
             subflow_stack=[],
         )
-
-        # Set up the FSM to be at the configure stage via the public API
-        wizard_with_subflow._fsm.restore({"current_stage": "configure", "data": {}})
 
         # Verify the state is not in a subflow
         assert wizard_state.is_in_subflow is False
@@ -1224,13 +1218,8 @@ class TestSubflowPushRenderCount:
 class TestSubflowMetadataDerivation:
     """The stage-derived metadata is correct while a subflow is active.
 
-    ``_build_wizard_metadata`` resolves the active FSM from the state's
-    ``subflow_stack`` rather than from ``_subflows.get_active_fsm()``, which
-    reads a strategy attribute a *turn* maintains. That attribute is right
-    during a turn and stale outside one — after an undo it still names the
-    FSM of the turn being undone — so the state is the better source. These
-    pin that the two agree wherever the attribute is fresh, which is what
-    makes the substitution safe.
+    Which FSM is active is read from the state's ``subflow_stack``, so the
+    answer is right for any state, with or without a turn in progress.
     """
 
     @pytest.fixture
@@ -1304,19 +1293,14 @@ class TestSubflowMetadataDerivation:
             ],
         )
 
-    def test_state_and_turn_agree_on_the_active_fsm(self, wizard: "WizardReasoning") -> None:
-        """The substitution is only safe if these are the same FSM."""
+    def test_the_subflows_fsm_is_active_inside_it(self, wizard: "WizardReasoning") -> None:
         state = self._in_subflow()
-        wizard._restore_fsm_state(state)
 
-        assert wizard._fsm_for_state(state) is wizard._subflows.get_active_fsm()
+        assert wizard._fsm_for_state(state) is wizard._fsm.get_subflow("feature_setup")
 
-    def test_agrees_in_the_main_flow_too(self, wizard: "WizardReasoning") -> None:
-        """An empty subflow stack resolves to the main FSM, as the turn does."""
+    def test_the_main_fsm_is_active_outside_a_subflow(self, wizard: "WizardReasoning") -> None:
         state = WizardState(current_stage="configure", history=["welcome", "configure"])
-        wizard._restore_fsm_state(state)
 
-        assert wizard._fsm_for_state(state) is wizard._subflows.get_active_fsm()
         assert wizard._fsm_for_state(state) is wizard._fsm
 
     def test_metadata_reads_stage_flags_off_the_subflow(self, wizard: "WizardReasoning") -> None:
@@ -1327,7 +1311,6 @@ class TestSubflowMetadataDerivation:
         off the right FSM at the wrong stage — fails rather than coinciding.
         """
         state = self._in_subflow()
-        wizard._restore_fsm_state(state)
 
         metadata = wizard._build_wizard_metadata(state)
 
@@ -1343,7 +1326,6 @@ class TestSubflowMetadataDerivation:
     ) -> None:
         """Position reports the parent stage, so the breadcrumb does not jump."""
         state = self._in_subflow()
-        wizard._restore_fsm_state(state)
 
         metadata = wizard._build_wizard_metadata(state)
 

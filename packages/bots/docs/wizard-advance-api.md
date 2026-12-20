@@ -257,3 +257,8 @@ async def advance_wizard(
         "state": reasoning.serialize_state(result.state),
     }
 ```
+
+One `WizardReasoning` can step many states at the same time: each call moves
+only the `WizardState` it was given. Memory banks and artifacts are the
+exception. `advance()` has no conversation to keep them under, so every state
+advanced through one instance shares them.

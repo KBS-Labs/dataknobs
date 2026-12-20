@@ -201,7 +201,6 @@ class TestCollectionModeIntegration:
             data={"_collection_done": True},
             history=["collect", "review"],
         )
-        reasoning._fsm.restore({"current_stage": "review", "data": state.data})
 
         moved = await reasoning._navigate_back(state)
 

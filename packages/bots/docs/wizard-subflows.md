@@ -593,23 +593,20 @@ Because `WizardState.subflow_stack` is a list, subflows can trigger other subflo
 # subflow_depth = 2
 ```
 
-On pop, `SubflowManager.handle_pop()` checks whether additional subflows remain on the stack. If so, it restores the next subflow's FSM as the active FSM rather than the main flow:
+On pop, `SubflowManager.handle_pop()` removes the top entry, and the wizard is back in the next subflow on the stack, or in the main flow when none is left.
+
+Which FSM is active is always read from the stack, with `SubflowManager.fsm_for_state()`:
 
 ```python
-# Switch back to parent FSM (or next subflow if nested)
-if wizard_state.subflow_stack:
-    parent_subflow = wizard_state.subflow_stack[-1].subflow_network
-    self._active_subflow_fsm = self._fsm.get_subflow(parent_subflow)
-else:
-    self._active_subflow_fsm = None
+def fsm_for_state(self, state: WizardState) -> WizardFSM:
+    if state.subflow_stack:
+        subflow = self._fsm.get_subflow(state.subflow_stack[-1].subflow_network)
+        if subflow is not None:
+            return subflow
+    return self._fsm
 ```
 
-`SubflowManager.get_active_fsm()` always returns the correct FSM for the current nesting level:
-
-```python
-def get_active_fsm(self) -> WizardFSM:
-    return self._active_subflow_fsm if self._active_subflow_fsm else self._fsm
-```
+`SubflowManager.stage_for_state()` returns the metadata of the stage the state is at, from that FSM. Neither object remembers an active FSM or stage, because one wizard serves all of a bot's conversations and each may be in a different subflow.
 
 ## Example: Knowledge Base Acquisition Subflow
 

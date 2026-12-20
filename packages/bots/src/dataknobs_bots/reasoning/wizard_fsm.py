@@ -843,38 +843,16 @@ class WizardFSM:
         Returns:
             StepResult with transition details
         """
-        before_stage = self.current_stage
-        if not self._context:
-            self._context = self._fsm.create_context(data)
-            if self._transform_context_factory:
-                self._context.transform_context_factory = self._transform_context_factory
-        else:
-            # Update context data
-            if isinstance(self._context.data, dict):
-                self._context.data.update(data)
-            else:
-                self._context.data = data
-
-        result = self._fsm.execute_step_sync(self._context)
-
-        # Sync transform mutations back to caller's data dict.
-        # Transforms modify context.data in place; without this sync,
-        # the caller won't see new keys set by transforms (e.g.
-        # _questions, _artifact_id).
-        if isinstance(self._context.data, dict):
-            data.update(self._context.data)
-
-        after_stage = self.current_stage
-
-        self._log_step_outcome(before_stage, after_stage, result.transition)
-
-        return result
+        position = self._own_position(data)
+        finish = position.begin_step(data)
+        return finish(self._fsm.execute_step_sync(position.context))
 
     async def step_async(self, data: dict[str, Any]) -> StepResult:
         """Execute one FSM step asynchronously with given data.
 
-        Mirrors step() but uses execute_step_async so that async
-        pre-tests, transforms, and hooks are properly awaited.
+        Async counterpart of :meth:`step`. Moves this FSM's own position, of
+        which it has one: a caller stepping for several conversations gives
+        each a position of its own, with :meth:`position_at`.
 
         Args:
             data: Data dict for transition evaluation
@@ -882,32 +860,41 @@ class WizardFSM:
         Returns:
             StepResult with transition details
         """
-        before_stage = self.current_stage
-        if not self._context:
+        position = self._own_position(data)
+        finish = position.begin_step(data)
+        return finish(await self._fsm.execute_step_async(position.context))
+
+    def position_at(self, stage: str, data: dict[str, Any]) -> "FSMPosition":
+        """A position in this FSM that is independent of every other one.
+
+        An FSM instance is shared by all the conversations of a bot, so a
+        turn must not keep its place on the instance: another conversation's
+        turn runs whenever this one awaits. Stepping a position leaves this
+        FSM's own :attr:`current_stage` alone.
+
+        Args:
+            stage: Stage to be at. Its own validators and transforms run
+                before the first step from it.
+            data: The wizard data, copied one level deep.
+
+        Returns:
+            The new position.
+        """
+        context = self._fsm.create_context(dict(data))
+        context.set_state(stage)
+        return FSMPosition(self, context)
+
+    def _own_position(self, data: dict[str, Any]) -> "FSMPosition":
+        """This instance's own position, carrying *data* beside what it holds."""
+        if self._context is None:
             self._context = self._fsm.create_context(data)
             if self._transform_context_factory:
                 self._context.transform_context_factory = self._transform_context_factory
+        elif isinstance(self._context.data, dict):
+            self._context.data.update(data)
         else:
-            # Update context data
-            if isinstance(self._context.data, dict):
-                self._context.data.update(data)
-            else:
-                self._context.data = data
-
-        result = await self._fsm.execute_step_async(self._context)
-
-        # Sync transform mutations back to caller's data dict.
-        # Transforms modify context.data in place; without this sync,
-        # the caller won't see new keys set by transforms (e.g.
-        # _questions, _artifact_id).
-        if isinstance(self._context.data, dict):
-            data.update(self._context.data)
-
-        after_stage = self.current_stage
-
-        self._log_step_outcome(before_stage, after_stage, result.transition)
-
-        return result
+            self._context.data = data
+        return FSMPosition(self, self._context)
 
     def go_back(self, history: list[str]) -> bool:
         """Navigate to previous stage.
@@ -1125,6 +1112,93 @@ class WizardFSM:
                 await subflow.aclose()
             except Exception:
                 logger.exception("Error closing subflow %r", name)
+
+
+class FSMPosition:
+    """One place in a :class:`WizardFSM`, and the steps taken from it.
+
+    Made by :meth:`WizardFSM.position_at`. A wizard turn holds one on its
+    :class:`~dataknobs_bots.reasoning.wizard_types.WizardState` for as long
+    as it keeps stepping, rather than making one per step: the execution
+    context inside records that the current stage's own transforms have run,
+    and a new one would run them again.
+
+    Attributes:
+        fsm: The FSM this is a position in.
+        context: The FSM execution context holding the position.
+    """
+
+    def __init__(self, fsm: WizardFSM, context: ExecutionContext) -> None:
+        self.fsm = fsm
+        self.context = context
+
+    @property
+    def stage(self) -> str:
+        """Name of the stage this position is at."""
+        return self.context.current_state or self.fsm.start_stage
+
+    def is_at(self, fsm: WizardFSM, stage: str) -> bool:
+        """Whether this is the place *stage* of *fsm*."""
+        return self.fsm is fsm and self.stage == stage
+
+    async def step_async(
+        self,
+        data: dict[str, Any],
+        *,
+        transform_context_factory: Callable[..., Any] | None = None,
+    ) -> StepResult:
+        """Execute one FSM step from here.
+
+        *data* is the whole of the wizard's data: a key an earlier step left
+        in the context and *data* no longer has is gone. (A
+        :meth:`WizardFSM.step_async` call adds *data* to what the FSM holds.)
+
+        Args:
+            data: The wizard data. Updated in place with what the step set
+                and removed.
+            transform_context_factory: Builds the context this step's
+                transforms receive; see
+                :meth:`WizardFSM.set_transform_context_factory`.
+
+        Returns:
+            StepResult with transition details
+        """
+        held = self.context.data
+        if isinstance(held, dict):
+            for key in held.keys() - data.keys():
+                del held[key]
+            held.update(data)
+        else:
+            self.context.data = dict(data)
+        self.context.transform_context_factory = transform_context_factory
+        finish = self.begin_step(data)
+        return finish(await self.fsm._fsm.execute_step_async(self.context))
+
+    def begin_step(self, data: dict[str, Any]) -> Callable[[StepResult], StepResult]:
+        """Note where a step starts, and return what completes it.
+
+        The context already carries *data*. What is returned takes the step's
+        result, makes the same changes to *data* as the step's transforms
+        made, logs the outcome, and gives the result back.
+
+        A transform changes the record it is handed, or returns another. A
+        key missing from the one it was handed was removed. A key missing
+        from one it returned was not: a transform may return only what it
+        adds.
+        """
+        before_stage = self.stage
+        handed, given = self.context.data, set(data)
+
+        def finish(result: StepResult) -> StepResult:
+            if isinstance(handed, dict):
+                for key in given - handed.keys():
+                    data.pop(key, None)
+            if isinstance(self.context.data, dict):
+                data.update(self.context.data)
+            self.fsm._log_step_outcome(before_stage, self.stage, result.transition)
+            return result
+
+        return finish
 
 
 def create_wizard_fsm(

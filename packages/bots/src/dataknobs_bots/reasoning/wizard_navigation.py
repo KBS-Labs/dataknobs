@@ -145,11 +145,9 @@ class WizardNavigator:
 
         The delegation goes further than this class for the same reason.
         ``SubflowManager.fsm_for_state`` derives the answer from the
-        **state**'s stack rather than from the per-turn attribute
-        ``get_active_fsm`` reads, and the strategy already needed that
-        form for snapshots, which are taken outside a turn.  Two rules
-        for one question is the same hazard as two spellings, so there is
-        one rule and this asks for it.
+        **state**'s stack, and the strategy asks it too.  Two rules for
+        one question is the same hazard as two spellings, so there is one
+        rule and this asks for it.
 
         There is no site in this class where the main FSM is the right
         answer *while a subflow is active*.  The one that looks like an
@@ -269,7 +267,6 @@ class WizardNavigator:
             # ``restart_cleanup`` documents: left standing it wedges the
             # wizard, which can then neither push nor pop.
             self._subflows.unwind_all(state, user_message=message)
-            active_fsm = self._fsm_for(state)
 
         from_stage = state.current_stage
         duration_ms = (time.time() - state.stage_entry_time) * 1000
@@ -280,13 +277,7 @@ class WizardNavigator:
         if target_stage not in state.history:
             state.history.append(target_stage)
 
-        # Restore FSM to target stage
-        active_fsm.restore(
-            {
-                "current_stage": target_stage,
-                "data": state.data,
-            }
-        )
+        state.fsm_position = None
 
         # Record the amendment transition
         transition = create_transition_record(
@@ -304,7 +295,7 @@ class WizardNavigator:
         logger.info("Amendment: re-opening wizard at %s", target_stage)
 
         # Generate response for the re-opened stage
-        stage = active_fsm.current_metadata
+        stage = self._subflows.stage_for_state(state)
         await self.branch_for_revisited_stage(manager, target_stage)
         response = await self._generate_stage_response(
             manager,
@@ -346,7 +337,7 @@ class WizardNavigator:
             True if navigation succeeded, False if at beginning.
         """
         active_fsm = self._fsm_for(state)
-        if not active_fsm.can_go_back() or len(state.history) <= 1:
+        if not active_fsm.can_go_back(state.current_stage) or len(state.history) <= 1:
             return False
 
         from_stage = state.current_stage
@@ -354,7 +345,7 @@ class WizardNavigator:
 
         state.history.pop()
         state.current_stage = state.history[-1]
-        active_fsm.restore({"current_stage": state.current_stage, "data": state.data})
+        state.fsm_position = None
         state.clarification_attempts = 0
         state.skip_extraction = False
 
@@ -425,13 +416,13 @@ class WizardNavigator:
             ``is_end`` stage.
         """
         active_fsm = self._fsm_for(state)
-        if not active_fsm.can_skip():
+        if not active_fsm.can_skip(state.current_stage):
             return False, []
 
         # The marker is written BEFORE the defaults land, and that
         # ordering is a guarantee -- see this method's docstring.
         state.data[f"_skipped_{state.current_stage}"] = True
-        replaced = active_fsm.get_skip_defaults().apply(state.data)
+        replaced = active_fsm.get_skip_defaults(state.current_stage).apply(state.data)
         if replaced:
             logger.debug(
                 "skip_default replaced user-set keys on '%s': %s",
@@ -546,8 +537,8 @@ class WizardNavigator:
         # ``subflow_push`` record that nothing ever closed.
         self._subflows.unwind_all(state, user_message=message)
 
-        self._fsm.restart()
-        to_stage = self._fsm.current_stage
+        state.fsm_position = None
+        to_stage = self._fsm.start_stage
 
         # Record the restart transition (preserving transition history)
         transition = create_transition_record(
@@ -708,7 +699,7 @@ class WizardNavigator:
             back navigation is not possible.
         """
         if await self.navigate_back(state, user_message=message):
-            stage = self._fsm_for(state).current_metadata
+            stage = self._subflows.stage_for_state(state)
             await self.branch_for_revisited_stage(manager, state.current_stage)
             response = await self._generate_stage_response(manager, llm, stage, state, tools)
             return response
@@ -749,7 +740,7 @@ class WizardNavigator:
             Response for the next stage, or an explanation if skip is
             not allowed.
         """
-        if not self._fsm_for(state).can_skip():
+        if not self._fsm_for(state).can_skip(state.current_stage):
             return await manager.complete(
                 system_prompt_override=(
                     manager.system_prompt
@@ -765,7 +756,7 @@ class WizardNavigator:
             user_message=message,
         )
 
-        stage = self._fsm_for(state).current_metadata
+        stage = self._subflows.stage_for_state(state)
         response = await self._generate_stage_response(manager, llm, stage, state, tools)
         if auto_advance_messages:
             self._prepend_messages_to_response(response, auto_advance_messages)
@@ -802,7 +793,7 @@ class WizardNavigator:
         """
         await self.restart_cleanup(state, message)
 
-        stage = self._fsm_for(state).current_metadata
+        stage = self._subflows.stage_for_state(state)
         await self.branch_for_revisited_stage(manager, state.current_stage)
         response = await self._generate_stage_response(manager, llm, stage, state, tools)
         return response

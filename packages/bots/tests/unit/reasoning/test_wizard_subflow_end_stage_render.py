@@ -292,8 +292,8 @@ async def test_pop_restores_the_parents_data_and_active_fsm() -> None:
             "the subflow's data survived the pop with no result mapping asking "
             f"for it: {harness.wizard_data}"
         )
-        subflows = harness.bot.reasoning_strategy._subflows
-        assert subflows.active_subflow_fsm is None, "the subflow FSM is still active"
+        state = harness.wizard_state or {}
+        assert state.get("subflow_depth") == 0, "the subflow is still active"
     finally:
         await harness.close()
 

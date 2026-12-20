@@ -327,7 +327,6 @@ class TestWizardRestoreFromCheckpoint:
             data={"name": "Alice"},
             history=["collect"],
         )
-        strategy._restore_fsm_state(state)
         built = normalize_wizard_state(strategy._build_wizard_metadata(state))
 
         # What the restore path produces for the same stage, starting from
@@ -378,7 +377,6 @@ class TestWizardRestoreFromCheckpoint:
         strategy = _build_subflow_wizard()
 
         target = restored_to()
-        strategy._restore_fsm_state(target)
         built = normalize_wizard_state(strategy._build_wizard_metadata(target))
 
         # Metadata left behind by the turn being undone, on the other side
@@ -431,7 +429,6 @@ class TestWizardRestoreFromCheckpoint:
         assert [key for key, value in raw.items() if value == poison] == []
 
         # ...and refreshed to the right values, not merely to something.
-        strategy._restore_fsm_state(target)
         built = strategy._build_wizard_metadata(target)
         assert {key: raw[key] for key in built} == built
 

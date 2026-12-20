@@ -161,21 +161,17 @@ class TestFsmStepLlmParameter:
         assert ctx.config == {}
 
     @pytest.mark.asyncio
-    async def test_factory_restored_after_step(self) -> None:
-        """After _execute_fsm_step, the fallback factory is restored.
-
-        Verifies behaviorally: the fallback factory returns turn=None
-        and config={} (distinguishable from the per-call closure).
-        """
+    async def test_a_step_leaves_the_fsms_own_factory_alone(self) -> None:
+        """The FSM's own factory carries no turn: turn=None and config={}."""
         config = _config_with_capturing_transform()
         reasoning = _make_reasoning(config, custom_functions=_custom_fns())
         state = _make_state(reasoning, data={"go": "yes"})
 
         await reasoning._execute_fsm_step(state, llm=sentinel.llm)
 
-        # The fallback factory is _build_transform_context — call it
-        # directly to verify it produces safe defaults.
-        ctx = reasoning._build_transform_context(None)
+        factory = reasoning._fsm.get_transform_context_factory()
+        assert factory is not None
+        ctx = factory(None)
         assert ctx.turn is None
         assert ctx.config == {}
 
@@ -256,14 +252,8 @@ class TestNavigateSkipLlm:
 class TestConcurrentTurnsIsolated:
     """Two concurrent FSM steps see their own LLM (core concurrency test).
 
-    Safety invariant: within ``_execute_fsm_step``, there is no ``await``
-    between ``set_transform_context_factory(_scoped_factory)`` and
-    ``step_async()``.  The FSM engine's ``_create_function_context``
-    reads the factory synchronously before any ``await`` in the step,
-    so a concurrent call cannot overwrite the factory between
-    registration and invocation.  The test below covers the wider
-    window (transform body interleaving) to verify that each closure
-    captures its own stack-local values.
+    Each step gives its factory to its own turn's position in the FSM, so
+    no other turn's step can replace it.
     """
 
     @pytest.mark.asyncio
@@ -344,13 +334,7 @@ class TestConcurrentTurnsIsolated:
 
 
 class TestAutoAdvanceLlmThreading:
-    """Auto-advance transforms receive the LLM via the scoped factory.
-
-    ``run_auto_advance_loop`` calls ``step_async`` directly (not through
-    ``_execute_fsm_step``).  It must install its own per-call closure
-    so that auto-advance transforms have access to the LLM — otherwise
-    they see ``config={}`` from the fallback factory.
-    """
+    """Auto-advance transforms receive the turn's LLM."""
 
     @pytest.mark.asyncio
     async def test_auto_advance_transform_sees_llm(self) -> None:
