@@ -646,12 +646,14 @@ class BatchExecutor:
                 - 'name': Configuration name
                 - 'parallelism': Parallelism level
                 - 'batch_size': Batch size
-                - 'strategy': Traversal strategy
+                - 'strategy': Traversal strategy, a ``TraversalStrategy`` or
+                  its value
 
         Returns:
             Benchmark results.
 
         Raises:
+            ValueError: If a configuration's ``strategy`` does not exist.
             TimeoutError: If this executor's ``timeout`` elapses before every
                 configuration has run. The budget spans the whole benchmark,
                 not each configuration: restarting it per configuration would

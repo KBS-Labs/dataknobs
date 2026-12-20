@@ -177,21 +177,14 @@ Execution Hooks:
     ```
 
 Advanced Use Cases:
-    **Custom Execution Strategies:**
-    Implement custom traversal strategies for special workflow patterns:
+    **Execution Strategies:**
+    Choose how the engine picks between arcs whose conditions hold:
 
     ```python
     from dataknobs_fsm.execution.common import TraversalStrategy
 
-    class PriorityTraversal(TraversalStrategy):
-        \"\"\"Execute high-priority states first.\"\"\"
-
-        def select_next_arc(self, state, arcs):
-            # Custom logic to select next transition
-            return max(arcs, key=lambda a: a.priority)
-
     advanced = AdvancedFSM(fsm)
-    advanced.set_execution_strategy(PriorityTraversal())
+    advanced.set_execution_strategy(TraversalStrategy.BREADTH_FIRST)
     ```
 
     **Resource Monitoring:**
@@ -410,10 +403,18 @@ class AdvancedFSM(ResourceSurface):
         self._custom_functions = custom_functions or {}
 
     def set_execution_strategy(self, strategy: TraversalStrategy) -> None:
-        """Set custom execution strategy.
+        """Set the strategy the engine chooses between arcs with.
+
+        Replaces the FSM's configured ``execution_strategy`` on this instance's
+        engine. Every run through this class is made of steps, and a step takes
+        the first arc whose condition holds without asking the engine to
+        choose, so this does not yet change which arc a step takes.
 
         Args:
-            strategy: Execution strategy to use
+            strategy: Traversal strategy to use.
+
+        Raises:
+            ValueError: If it is not a ``TraversalStrategy`` or the value of one.
         """
         self._engine.strategy = strategy
 

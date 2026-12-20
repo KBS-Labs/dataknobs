@@ -7,7 +7,7 @@ The FSM package provides a powerful and flexible framework for building state ma
 ### Core Capabilities
 
 - **Core FSM Engine**: Robust state machine implementation with support for complex transitions and data flows
-- **Multiple Execution Strategies**: Depth-first, breadth-first, resource-optimized, and stream-optimized traversal strategies
+- **Multiple Execution Strategies**: Depth-first, breadth-first, and resource-optimized traversal strategies
 - **Execution Modes**: Synchronous, asynchronous, batch, and streaming execution engines
 - **Configuration-Driven**: Define FSMs using YAML/JSON configuration or programmatically
 
@@ -451,14 +451,17 @@ Controls the execution strategy for record volume:
 
 ### Execution Strategies
 
-Choose from multiple traversal strategies:
+A strategy decides which arc the engine takes when more than one has a condition
+that holds. Set it with `execution_strategy` in the configuration:
 
-| Strategy | Description | When to Use |
+| Strategy | Takes | When to Use |
 |----------|-------------|-------------|
-| **DEPTH_FIRST** | Explores deeply before backtracking | Linear workflows, sequential processing |
-| **BREADTH_FIRST** | Explores all branches at same level | Parallel exploration, comparison workflows |
-| **RESOURCE_OPTIMIZED** | Minimizes resource usage | Resource-constrained environments |
-| **STREAM_OPTIMIZED** | Optimized for streaming data | Real-time processing, event streams |
+| `depth_first` (default) | The highest priority arc | Most workflows |
+| `breadth_first` | The highest priority arc to a state this run has not left yet | Workflows with loops that should try each branch |
+| `resource_optimized` | The arc that declares the fewest resources of its own | Resource-constrained environments |
+
+Arcs are offered in priority order, so priority settles whatever the strategy
+does not. Stepping an FSM through `AdvancedFSM` does not use the strategy.
 
 ### Function Types
 

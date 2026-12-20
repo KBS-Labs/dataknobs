@@ -104,7 +104,7 @@ while not step.is_complete:
 - Complex workflows
 - Debugging and testing
 - Profiling and tracing
-- Custom execution strategies
+- Execution strategies
 
 ## Data Handling Modes
 

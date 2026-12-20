@@ -792,17 +792,25 @@ def debug_fsm(config, test_data):
             print("Commands: step, continue, inspect <path>, watch <name> <path>, watches, history, quit")
 ```
 
-## Custom Execution Strategies
+## Execution Strategies
 
-Set custom execution strategies:
+Replace the strategy the FSM is configured with on this instance's engine:
 
 ```python
 from dataknobs_fsm.execution.common import TraversalStrategy
 
 # Set execution strategy
 advanced_fsm.set_execution_strategy(TraversalStrategy.DEPTH_FIRST)
-# Options: DEPTH_FIRST, BREADTH_FIRST, RESOURCE_OPTIMIZED, STREAM_OPTIMIZED
+# Options: DEPTH_FIRST, BREADTH_FIRST, RESOURCE_OPTIMIZED
 ```
+
+The value `"depth_first"` is accepted in place of the member, and anything that
+is not a strategy raises `ValueError`.
+
+Every run through `AdvancedFSM` is made of steps, and a step takes the first arc
+whose condition holds without consulting the strategy. To choose a strategy for a
+full run, set [`execution_strategy`](../index.md#execution-strategies) in the
+configuration and run the FSM with `SimpleFSM` or `AsyncSimpleFSM`.
 
 ## Data Handlers
 

@@ -330,6 +330,9 @@ When multiple arcs from a state have conditions that evaluate to true:
 2. Within the same priority, arcs are evaluated in definition order
 3. The first arc whose condition evaluates to true is taken
 
+That is the default. An [execution strategy](#execution-strategies) can prefer a
+different one.
+
 ## Networks and Subnetworks
 
 Networks are collections of states and arcs that define a complete FSM or sub-FSM.
@@ -806,7 +809,7 @@ def fetch_data(data, context):
 
 ## Execution Strategies
 
-Control how the FSM executes states and transitions.
+Control which arc the engine takes when more than one has a condition that holds.
 
 ### Available Strategies
 
@@ -817,10 +820,16 @@ Control how the FSM executes states and transitions.
 ```
 
 **Options:**
-- `"depth_first"` - Depth-first traversal (default)
-- `"breadth_first"` - Breadth-first traversal
-- `"resource_optimized"` - Optimize for resource utilization
-- `"stream_optimized"` - Optimize for streaming data
+- `"depth_first"` - Take the highest priority arc (default)
+- `"breadth_first"` - Take the highest priority arc to a state this run has not
+  left yet. If there is none, take the highest priority arc.
+- `"resource_optimized"` - Take the arc that declares the fewest `resources` of
+  its own. Priority settles a tie. Resources declared by the state the arc leads
+  to are not counted.
+
+The strategy applies wherever the engine runs the FSM: `SimpleFSM`,
+`AsyncSimpleFSM`, and the batch and stream executors. Stepping an FSM through
+`AdvancedFSM` does not use it.
 
 ## Complete Examples
 

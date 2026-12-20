@@ -95,6 +95,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `execution_strategy` chooses the arc.** The key was accepted and
+  never read: every FSM ran `depth_first`. The builder now passes it to
+  `FSM(execution_strategy=...)`, and an engine built for that FSM uses it unless
+  given a strategy of its own. **Behaviour changes** for a configuration that
+  names `breadth_first` or `resource_optimized` and runs through `SimpleFSM`,
+  `AsyncSimpleFSM` or the batch and stream executors. The `DATABASE_ETL` and
+  `LLM_WORKFLOW` templates name `resource_optimized`. To keep the previous
+  choice of arc, write `depth_first`. Stepping through `AdvancedFSM` does not use
+  the strategy.
+- **BREAKING: a traversal strategy that does not exist raises `ValueError`.** An
+  engine's `strategy`, `AdvancedFSM.set_execution_strategy()` and the
+  `strategy` of a `BatchExecutor.create_benchmark()` configuration stored any
+  value, and an unknown one chose arcs depth-first. Each now takes a
+  `TraversalStrategy` or its value, such as `"breadth_first"`.
+- `TraversalStrategy` is defined in `dataknobs_fsm.core.modes` and is a `str`
+  enum. It is still importable from `dataknobs_fsm.execution` and
+  `dataknobs_fsm.execution.common`. `config.schema.ExecutionStrategy` is now
+  another name for it rather than a second enum.
+
 - **BREAKING: FSM configs are no longer hashable**, as no `StructuredConfig`
   now is (see `dataknobs-common`). `BulkheadConfig`, `CircuitBreakerConfig`,
   `FallbackConfig`, `PoolConfig` and `StreamConfig` hashed before, with their
@@ -284,8 +303,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changed, and a `# type: ignore` that existed to paper over that same
   uninferred dictionary is gone rather than left in place.
 
+### Removed
+
+- **BREAKING: the `stream_optimized` strategy.** It preferred arcs that support
+  streaming, a property no arc has, so it ran as `depth_first`. A configuration
+  naming it is refused with a message saying what to write instead, and the
+  `FILE_PROCESSING` and `STREAM_PROCESSING` templates name `depth_first`. Whether
+  a *network* streams is still set with `streaming: {enabled: ...}`.
+- **BREAKING: two arc-scoring factors that never applied.** `ArcScorer` gave a
+  bonus for available resources and one for deterministic arcs, reading
+  attributes no arc has. `score_arc()` no longer takes `include_resource_check`.
+  Scores do not change.
+- **BREAKING: `NetworkSelector` no longer guesses a network.** The
+  `preferred_network_type` metadata key, matching a network's name against the
+  data mode, and the `enable_intelligent_selection` argument are gone. Only an
+  FSM with no main network could reach them. Name a network with the
+  `current_network` metadata key.
+
 ### Fixed
 
+- **`resource_optimized` takes the arc that needs the fewest resources.** It
+  counted an attribute no arc has, so every arc counted as needing none and the
+  first was taken. It now counts `ArcDefinition.required_resources`.
+- **`FSM.get_async_engine(strategy=...)` sets the strategy.** The argument was
+  ignored.
 - **`ArcExecution` keeps a function's own text out of its errors.**
   `execute_async` and `can_execute_async` raised a `FunctionError` quoting
   whatever a transform or pre-test raised, which for a database driver can be
