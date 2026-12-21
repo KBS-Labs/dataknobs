@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-21T14:59:48Z",
+  "timestamp": "2026-12-21T15:07:05Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
@@ -14,7 +14,7 @@
     "common": "a0c7c12617cb97f1533452f3813a51e2131261c5e24af2fb346afaa5c30c103d",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
     "data": "4ca63a8a2be7faf495847f750350e7b2ab91b00ec0f650de49880c7890335d12",
-    "fsm": "d3ab50b586e0eb02ab46dc8c588c42bdad54e9df70b94514b33ca6f4d48e987a",
+    "fsm": "c76bd5c1e7b344373eff71b430f22c4ae1879beb6dcd4d9667c8624d45fc64bd",
     "legacy": "62c8bb7efa5e96033069ccb6f7e6a9d76c48a96d617983f2c15282d1ad89d32b",
     "llm": "d8fdf83d44c8adaf0758ab8982efbe6f7e71f759a3cc77a5cc7c5115f46a122d",
     "structures": "545ea57390dc2b94d696140966730e6841716893d67c1a3b87622b0709ed26ee",
@@ -27,15 +27,15 @@
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
     "workspace_tests": "c04d9c4bb79c8e6792fbfad77e473b88238f2b985e9ca235c9d317216d094198",
-    "docs": "1b6170c92f7c30bd24c9b8aa7f96cb0adbad8a5617ef17064d9bfd66b2baa761"
+    "docs": "ffcb3ace384aa6ab642e1dc537a5277f890f6c8d64acdbe199adffeeb606a66c"
   },
-  "total_seconds": 65,
+  "total_seconds": 68,
   "checks": {
     "workflow_lint": {
       "status": "pass",
       "exit_code": 0,
       "tool": "lint-workflows.sh",
-      "duration_seconds": 1
+      "duration_seconds": 0
     },
     "shell_lint": {
       "status": "pass",
@@ -54,7 +54,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 13
+      "duration_seconds": 14
     },
     "provisioning": {
       "status": "pass",
@@ -67,20 +67,20 @@
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 34,
-      "workspace_guards_seconds": 30,
+      "duration_seconds": 35,
+      "workspace_guards_seconds": 32,
       "suite_seconds": {
-        "bots": 26,
-        "fsm": 14
+        "bots": 29,
+        "fsm": 13
       }
     },
     "integration_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 7,
+      "duration_seconds": 8,
       "suite_seconds": {
-        "bots": 7
+        "bots": 8
       }
     },
     "documentation": {
