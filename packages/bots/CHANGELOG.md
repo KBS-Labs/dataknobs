@@ -564,8 +564,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The bank uses its backend's async version, so a custom backend needs to be
     registered in `async_backends`, and SQLite needs `aiosqlite`, PostgreSQL
     `asyncpg` and S3 `aioboto3`, which `dataknobs-data`'s extras install.
-  - One connection per bank serves every conversation until `close()`, instead of
-    one opened for each conversation and turn.
+  - One connection per bank and event loop serves every conversation, instead of
+    one opened for each conversation and turn. It is closed by `close()` on its
+    loop, or as its loop shuts down (each `asyncio.run()` call ends its own).
   - A database that cannot be reached fails the first turn, not the building of
     the bot. A `backend_config` the backend refuses still fails there. The warning
     about records with no owner is logged on the first turn too.
@@ -593,8 +594,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     It used to register a hook on the bank that saved the whole artifact for
     each record changed afterwards, by anything. `create_auto_save_hook` is
     removed.
-  - A catalog with a persistent `backend` has one connection per wizard, shared
-    by every conversation and closed by `close()`. Before, one was opened for
+  - A catalog with a persistent `backend` has one connection per wizard and
+    event loop, shared by every conversation, and closed by `close()` on its loop
+    or as its loop shuts down. Before, one was opened for
     each conversation and for each `advance()` call. A catalog kept in memory
     still belongs to its conversation.
 - **Breaking: `ReasoningStrategy.undo_to_checkpoint()` is `async`.** Make an

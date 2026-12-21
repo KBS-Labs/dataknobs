@@ -128,3 +128,26 @@ class TestPostgresPoolSharing:
             await a.delete(rec_id)
         finally:
             await a.close()
+
+
+def test_a_pool_still_held_is_closed_as_its_event_loop_ends(postgres_test_db):
+    """A holder that never closes must not leave its loop's pool open.
+
+    The pool belongs to the loop it was opened on, so the manager closes it
+    as that loop shuts down rather than leaving it for a later loop to find.
+    """
+    import asyncio
+
+    pools = []
+
+    async def hold() -> None:
+        db = await AsyncDatabase.from_backend("postgres", postgres_test_db)
+        await db.create(Record({"v": "held"}))
+        pools.append(db._pool)
+
+    asyncio.run(hold())
+    asyncio.run(hold())
+
+    assert len(pools) == 2
+    assert pools[0] is not pools[1]
+    assert [pool.is_closing() for pool in pools] == [True, True]

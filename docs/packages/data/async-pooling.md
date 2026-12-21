@@ -319,6 +319,12 @@ async def in_new_loop():
     await db.connect()  # Creates new pool for loop 2
 ```
 
+A pool belongs to the loop it was opened on, so a pool still held when its
+loop shuts down is closed then, on that loop. `asyncio.run()`,
+`asyncio.Runner` and pytest-asyncio shut their loops down this way. A loop
+closed directly with `loop.close()` cannot close its pools; they stay until
+`close_all()` or interpreter exit.
+
 ### Pool Validation
 
 Pools are automatically validated and recreated if needed:

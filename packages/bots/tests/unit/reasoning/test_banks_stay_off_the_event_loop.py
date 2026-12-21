@@ -412,12 +412,39 @@ async def test_concurrent_conversations_share_a_connection(tmp_path: Path) -> No
 
 def test_a_wizard_serves_one_event_loop_after_another(tmp_path: Path) -> None:
     wizard = _noting(_settings(tmp_path))
+    opened: list[Any] = []
+
+    async def advance(name: str) -> None:
+        await wizard.advance({"name": name}, WizardState(current_stage="ask"))
+        databases = wizard._bank_connections._by_loop[asyncio.get_running_loop()]
+        opened.extend(databases.open.values())
+
     for name in ("Ann", "Bob"):
-        asyncio.run(wizard.advance({"name": name}, WizardState(current_stage="ask")))
-        assert len(wizard._bank_connections._by_loop) == 1
+        asyncio.run(advance(name))
+        assert len(wizard._bank_connections._by_loop) == 0
     asyncio.run(wizard.close())
 
     assert _stored(tmp_path) == ["Ann", "Bob"]
+    assert len(opened) == 2
+    assert [db.db for db in opened] == [None, None], "a connection outlived its event loop"
+
+
+def test_closing_a_wizard_closes_its_databases_on_the_loop_that_opened_them(
+    tmp_path: Path,
+) -> None:
+    wizard = _noting(_settings(tmp_path))
+    opened: list[Any] = []
+
+    async def advance_and_close() -> None:
+        await wizard.advance({"name": "Ann"}, WizardState(current_stage="ask"))
+        databases = wizard._bank_connections._by_loop[asyncio.get_running_loop()]
+        opened.extend(databases.open.values())
+        await wizard.close()
+        assert [db.db for db in opened] == [None]
+
+    asyncio.run(advance_and_close())
+
+    assert _stored(tmp_path) == ["Ann"]
 
 
 # -- A database that cannot be used -----------------------------------------

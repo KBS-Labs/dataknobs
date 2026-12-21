@@ -150,7 +150,7 @@ async def test_leaving_a_stage_saves_to_the_catalog_without_blocking(tmp_path: P
     assert _catalogued(tmp_path) == ["Ann"]
 
 
-async def test_advance_saves_to_the_catalog_without_blocking(tmp_path: Path) -> None:
+def _advancing(tmp_path: Path) -> WizardReasoning:
     config = {
         "name": "note",
         "version": "1.0",
@@ -168,7 +168,11 @@ async def test_advance_saves_to_the_catalog_without_blocking(tmp_path: Path) -> 
         ],
     }
     fsm = WizardConfigLoader().load_from_dict(config, {"add_name": _add_name})
-    wizard = WizardReasoning(wizard_fsm=fsm)
+    return WizardReasoning(wizard_fsm=fsm)
+
+
+async def test_advance_saves_to_the_catalog_without_blocking(tmp_path: Path) -> None:
+    wizard = _advancing(tmp_path)
     state = WizardState(current_stage="ask")
     with assert_no_blocking():
         await wizard.advance({"name": "Ann"}, state)
@@ -176,6 +180,25 @@ async def test_advance_saves_to_the_catalog_without_blocking(tmp_path: Path) -> 
 
     assert state.current_stage == "end"
     assert _catalogued(tmp_path) == ["Ann"]
+
+
+def test_the_catalog_connection_closes_as_its_event_loop_ends(tmp_path: Path) -> None:
+    wizard = _advancing(tmp_path)
+    opened: list[Any] = []
+
+    async def advance(name: str) -> None:
+        await wizard.advance({"name": name}, WizardState(current_stage="ask"))
+        databases = wizard._catalog_connections._by_loop[asyncio.get_running_loop()]
+        opened.extend(databases.open.values())
+
+    for name in ("Ann", "Bob"):
+        asyncio.run(advance(name))
+    asyncio.run(wizard.close())
+
+    # Each state is its own conversation, saved under the artifact's one name
+    assert _catalogued(tmp_path) == ["Bob"]
+    assert len(opened) == 2
+    assert [db.db for db in opened] == [None, None], "a connection outlived its event loop"
 
 
 async def test_a_restart_saves_to_the_catalog_without_blocking(tmp_path: Path) -> None:
