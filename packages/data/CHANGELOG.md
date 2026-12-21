@@ -1201,6 +1201,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SPARSE_VECTOR`, which is also how a consumer's own `Field` subclass is
   reached; `Field.from_dict` no longer names any subclass.
 
+### Removed
+
+- **`pytest-mock` from the `dev` extra.** No test uses it, and the repository's
+  tests do not mock (ruff bans `unittest.mock`); a consumer who used it through
+  `dataknobs-data[dev]` installs it directly.
+
 ### Deprecated
 
 - **`backends.sql_base.resolve_json_column_and_path`** warns with

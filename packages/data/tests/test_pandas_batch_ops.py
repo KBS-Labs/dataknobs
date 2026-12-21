@@ -3,7 +3,7 @@
 import pytest
 import pandas as pd
 import numpy as np
-from unittest.mock import Mock, patch
+import logging
 import tempfile
 import os
 
@@ -12,6 +12,24 @@ from dataknobs_data.pandas.converter import DataFrameConverter
 from dataknobs_data.records import Record
 from dataknobs_data.query import Query
 from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
+
+
+class _RefusesValueTwo(SyncMemoryDatabase):
+    """A memory database refusing any row whose ``value`` is 2, as a constraint would.
+
+    A batch holding such a row fails as a whole, and the row fails alone, so
+    the batch path falls back to writing row by row and that row is refused.
+    """
+
+    def create(self, record):
+        if record.get_value("value") == 2:
+            raise ValueError(f"value 2 refused: {record.get_value('value')}")
+        return super().create(record)
+
+    def create_batch(self, records):
+        if any(record.get_value("value") == 2 for record in records):
+            raise ValueError("a row in the batch was refused")
+        return super().create_batch(records)
 
 
 class TestBatchConfig:
@@ -29,7 +47,10 @@ class TestBatchConfig:
 
     def test_custom_config(self):
         """Test custom configuration."""
-        callback = Mock()
+
+        def callback(done, total):
+            pass
+
         config = BatchConfig(
             chunk_size=500,
             parallel=True,
@@ -225,8 +246,7 @@ class TestBatchOperations:
 
     def test_bulk_insert_with_error_handling_skip(self):
         """Test bulk insert with error handling set to skip."""
-        db = Mock()
-        db.create = Mock(side_effect=[None, Exception("Error"), None])
+        db = _RefusesValueTwo()
 
         batch_ops = BatchOperations(db)
         df = pd.DataFrame({"value": [1, 2, 3]})
@@ -237,25 +257,25 @@ class TestBatchOperations:
         assert stats["inserted"] == 2
         assert stats["failed"] == 1
         assert len(stats["errors"]) == 0
+        assert sorted(r.get_value("value") for r in db.search(Query())) == [1, 3]
 
-    def test_bulk_insert_with_error_handling_log(self):
+    def test_bulk_insert_with_error_handling_log(self, caplog):
         """Test bulk insert with error handling set to log."""
-        db = Mock()
-        db.create = Mock(side_effect=[None, Exception("Test error"), None])
+        db = _RefusesValueTwo()
 
         batch_ops = BatchOperations(db)
         df = pd.DataFrame({"value": [1, 2, 3]})
 
         config = BatchConfig(error_handling="log", memory_efficient=False)
 
-        with patch("dataknobs_data.pandas.batch_ops.logger") as mock_logger:
+        with caplog.at_level(logging.ERROR, logger="dataknobs_data.pandas.batch_ops"):
             stats = batch_ops.bulk_insert_dataframe(df, config)
 
-            assert stats["inserted"] == 2
-            assert stats["failed"] == 1
-            assert len(stats["errors"]) == 1
-            assert "Test error" in stats["errors"][0]
-            mock_logger.error.assert_called()
+        assert stats["inserted"] == 2
+        assert stats["failed"] == 1
+        assert len(stats["errors"]) == 1
+        assert "value 2 refused" in stats["errors"][0]
+        assert any("value 2 refused" in r.getMessage() for r in caplog.records)
 
     def test_bulk_insert_with_error_handling_raise(self):
         """Test bulk insert with error handling set to raise."""

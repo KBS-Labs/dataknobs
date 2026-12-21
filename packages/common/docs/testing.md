@@ -218,11 +218,9 @@ def s3_test_bucket(make_localstack_s3_bucket):
 @requires_localstack
 @pytest.mark.asyncio
 async def test_s3_roundtrip(s3_test_bucket):
-    db = AsyncDatabaseFactory().create(
-        backend="s3",
-        bucket=s3_test_bucket["bucket"],
-        endpoint_url=s3_test_bucket["endpoint_url"],
-    )
+    # The whole config: bucket, endpoint, region and LocalStack's credentials.
+    # Without the credentials boto3 falls back to the machine's own AWS setup.
+    db = AsyncDatabaseFactory().create(backend="s3", **s3_test_bucket)
     await db.connect()
     try:
         ...  # Use the database

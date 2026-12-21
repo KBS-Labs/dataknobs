@@ -5,7 +5,10 @@ import os
 import tempfile
 import platform
 import threading
-from unittest.mock import MagicMock, patch
+
+# Windows' msvcrt stands in for a second lock holder in the one Windows-only test
+# below, which cannot be run where this suite is checked; see its docstring.
+from unittest.mock import MagicMock, patch  # noqa: TID251
 
 import pytest
 

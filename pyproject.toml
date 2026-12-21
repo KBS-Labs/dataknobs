@@ -622,7 +622,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 # in the SIM115 block below, the way io/adapters.py above carries both codes.
 "packages/fsm/tests/test_execution_real.py" = ["ASYNC240"]  # one `finally:` unlink of a temp config file
 "packages/data/tests/test_backends/test_file.py" = ["ASYNC240"]  # four fixture-teardown removes plus two assertions that the backend created its file; the fixture that needed no loop at all was made sync instead of waived
-"packages/data/tests/test_backends/test_file_edge_cases.py" = ["ASYNC240", "TID251"]  # ASYNC240: one `finally:` cleanup of a file and its .gz sibling. TID251: fakes Windows' msvcrt module, not yet moved to a per-line exception
+"packages/data/tests/test_backends/test_file_edge_cases.py" = ["ASYNC240"]  # one `finally:` cleanup of a file and its .gz sibling
 "packages/data/tests/test_file_temp_default.py" = ["ASYNC240"]  # four existence assertions — the temp-file lifecycle is what this suite asserts, so the stats are the test's subject-matter, not I/O it performs incidentally
 "packages/data/tests/test_vector_stores.py" = ["ASYNC230"]  # one pickle write constructing a legacy-format store to load
 "packages/data/tests/vector/stores/test_update_metadata_where.py" = ["ASYNC230"]  # a pickle read/write pair that downgrades a fixture to the legacy shape under test
@@ -635,16 +635,6 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 # TID251 (unittest.mock, banned in the banned-api table below) — the files not
 # yet moved onto a real construct. Each says what it mocks and what replaces it;
 # a file leaves this list in the change that moves it, and none joins it.
-"packages/data/tests/test_async_elasticsearch_native.py" = ["TID251"]  # mocks the Elasticsearch client; the real cluster fixture and a scripted server for its error replies replace it
-"packages/data/tests/test_pool_manager.py" = ["TID251"]  # mocks asyncpg.create_pool and its pools; the real Postgres fixture and a closed port replace them
-"packages/data/tests/test_sqlite_coverage.py" = ["TID251"]  # mocks a filter spec and patches id generation; real objects replace them
-"packages/data/tests/test_s3_config_integration.py" = ["TID251"]  # patches boto3.client; the LocalStack fixture replaces it
-"packages/data/tests/test_factory.py" = ["TID251"]  # patches boto3.client; the LocalStack fixture replaces it
-"packages/data/tests/test_pandas_batch_ops.py" = ["TID251"]  # mocks a database whose create fails once and a progress callback; a memory database and a plain callback replace them
-"packages/data/tests/test_hybrid.py" = ["TID251"]  # mocks records; real Record objects replace them
-"packages/data/tests/test_async_postgres_connect_release.py" = ["TID251"]  # mocks the asyncpg pool; the real Postgres fixture replaces it
-"packages/data/tests/examples/test_basic_vector_search.py" = ["TID251"]  # patches SentenceTransformer, which downloads a model; an injected embedder replaces it
-"packages/data/tests/test_vector_performance.py" = ["TID251"]  # one Mock standing in for a model; a real object replaces it
 "packages/fsm/tests/test_execution_stream.py" = ["TID251"]  # mocks sinks and the engine and patches time.time; real FSM objects and an injected clock replace them
 "packages/fsm/tests/test_streaming_core_extensions.py" = ["TID251"]  # mocks a sink that fails on a chunk and a chunk; MemoryStreamSink and StreamChunk replace them
 "packages/fsm/tests/test_api_advanced_real.py" = ["TID251"]  # mocks storage and the hooks; a memory store and plain callbacks replace them

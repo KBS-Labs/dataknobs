@@ -373,9 +373,8 @@ class TestS3Backend:
         factory = DatabaseFactory()
         db = factory.create(
             backend="s3",
-            bucket=s3_test_bucket["bucket"],
+            **s3_test_bucket,
             prefix="test-vectors/",
-            endpoint_url=s3_test_bucket["endpoint_url"],
             vector_enabled=True,
             vector_metric="cosine",
         )
@@ -416,9 +415,8 @@ class TestS3Backend:
         factory = AsyncDatabaseFactory()
         db = factory.create(
             backend="s3",
-            bucket=s3_test_bucket["bucket"],
+            **s3_test_bucket,
             prefix="test-vectors-async/",
-            endpoint_url=s3_test_bucket["endpoint_url"],
             vector_enabled=True,
             vector_metric="euclidean",
         )

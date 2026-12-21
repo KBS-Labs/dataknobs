@@ -1,330 +1,207 @@
-"""Tests for native async Elasticsearch backend with connection pooling."""
+"""Tests for the native async Elasticsearch backend and its shared client.
+
+Run against a real Elasticsearch: each test takes a fresh index name from
+``make_elasticsearch_test_index`` and writes to it (connecting creates it).
+What a test asserts is what the cluster then holds, read back through the
+client or the database.
+"""
 
 import pytest
 import pytest_asyncio
-from unittest.mock import AsyncMock, patch
+from dataknobs_common.testing import requires_real_elasticsearch
 
-from dataknobs_data.backends.elasticsearch_async import AsyncElasticsearchDatabase
+from dataknobs_data.backends.elasticsearch_async import (
+    AsyncElasticsearchDatabase,
+    _client_manager,
+)
+from dataknobs_data.query import Operator, Query
 from dataknobs_data.records import Record
-from dataknobs_data.query import Query, Operator
+
+pytestmark = requires_real_elasticsearch
+
+
+@pytest.fixture
+def es_config(make_elasticsearch_test_index):
+    """A fresh index name, created by whichever test connects to it."""
+    yield from make_elasticsearch_test_index("test_es_native_")
 
 
 @pytest_asyncio.fixture
-async def mock_es_client():
-    """Create a mock Elasticsearch client."""
-    client = AsyncMock()
-
-    # Mock index operations
-    client.indices.exists = AsyncMock(return_value=True)
-    client.indices.create = AsyncMock()
-
-    # Mock document operations
-    client.index = AsyncMock(return_value={"_id": "test-id"})
-    client.get = AsyncMock(
-        return_value={"_id": "test-id", "_source": {"data": {"name": "test"}, "metadata": {}}}
-    )
-    client.update = AsyncMock()
-    client.delete = AsyncMock()
-    client.exists = AsyncMock(return_value=True)
-    client.count = AsyncMock(return_value={"count": 5})
-    client.delete_by_query = AsyncMock(return_value={"deleted": 5})
-    client.search = AsyncMock(
-        return_value={
-            "hits": {"hits": [{"_id": "1", "_source": {"data": {"name": "doc1"}, "metadata": {}}}]}
-        }
-    )
-
-    # Mock scroll operations
-    client.scroll = AsyncMock(return_value={"_scroll_id": "scroll-123", "hits": {"hits": []}})
-    client.clear_scroll = AsyncMock()
-
-    # Mock bulk operations
-    client.bulk = AsyncMock()
-
-    # Mock close
-    client.close = AsyncMock()
-
-    return client
-
-
-@pytest_asyncio.fixture
-async def es_db():
-    """Create an Elasticsearch database instance."""
-    # Clear the global pool manager state to ensure fresh connections for each test
-    from dataknobs_data.backends.elasticsearch_async import _client_manager
-
+async def es_db(es_config):
+    """A database on a fresh index, not yet connected."""
     await _client_manager.close_all()
-
-    config = {"hosts": ["localhost:9200"], "index": "test_index"}
-    db = AsyncElasticsearchDatabase(config)
+    db = AsyncElasticsearchDatabase(es_config)
     yield db
-
-    # Cleanup after test
     if db._connected:
         await db.close()
     await _client_manager.close_all()
 
 
-@pytest.mark.asyncio
-async def test_connect_creates_client(es_db):
-    """Test that connect creates and validates Elasticsearch client."""
-    # Create a fresh mock client for this test
-    mock_client = AsyncMock()
-    mock_client.indices.exists = AsyncMock(return_value=True)
-    mock_client.indices.create = AsyncMock()
+@pytest_asyncio.fixture
+async def connected(es_db):
+    await es_db.connect()
+    return es_db
 
-    with patch(
-        "dataknobs_data.backends.elasticsearch_async.create_async_elasticsearch_client",
-        new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.return_value = mock_client
+
+@pytest.mark.asyncio
+async def test_connect_creates_client(es_db, es_config):
+    """Connecting takes a client that reaches the cluster."""
+    await es_db.connect()
+
+    assert es_db._connected is True
+    assert await es_db._client.ping()
+    assert await es_db._client.indices.exists(index=es_config["index"])
+
+
+@pytest.mark.asyncio
+async def test_connect_creates_index_if_missing(es_db, es_config):
+    """Connecting creates the index, with the backend's mappings, when it is absent."""
+    from elasticsearch import AsyncElasticsearch
+
+    url = f"http://{es_config['host']}:{es_config['port']}"
+    async with AsyncElasticsearch(hosts=[url]) as probe:
+        assert not await probe.indices.exists(index=es_config["index"])
 
         await es_db.connect()
 
-        assert es_db._connected is True
-        assert es_db._client is not None
-        mock_client.indices.exists.assert_called_once_with(index="test_index")
+        assert await probe.indices.exists(index=es_config["index"])
+        mapping = await probe.indices.get_mapping(index=es_config["index"])
+        assert mapping[es_config["index"]]["mappings"]["properties"]
 
 
 @pytest.mark.asyncio
-async def test_connect_creates_index_if_missing(es_db):
-    """Test that connect creates index if it doesn't exist."""
-    # Create a fresh mock client with index not existing
-    mock_client = AsyncMock()
-    mock_client.indices.exists = AsyncMock(return_value=False)
-    mock_client.indices.create = AsyncMock()
-
-    with patch(
-        "dataknobs_data.backends.elasticsearch_async.create_async_elasticsearch_client",
-        new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.return_value = mock_client
-
-        await es_db.connect()
-
-        mock_client.indices.create.assert_called_once()
-        call_args = mock_client.indices.create.call_args
-        assert call_args.kwargs["index"] == "test_index"
-        assert "mappings" in call_args.kwargs
-
-
-@pytest.mark.asyncio
-async def test_connect_releases_holder_when_index_setup_fails(es_db):
+async def test_connect_releases_holder_when_index_setup_fails(es_config):
     """A connect() that fails after acquiring the shared client must release it.
 
-    Reproduce-first for the partial-connect refcount leak: connect()
-    increments the manager holder count via get_pool, then runs
+    connect() increments the manager holder count via get_pool, then runs
     _ensure_index(). If index setup raises, _connected is never set, so a
-    later close() (guarded on _connected) would never release — leaking the
+    later close() (guarded on _connected) would never release, leaking the
     holder slot for the life of the process. connect() must release the
     holder before propagating, so the manager's count returns to baseline.
+
+    The failure is the cluster's own: it refuses an index with no shards.
     """
-    from dataknobs_data.backends.elasticsearch_async import _client_manager
+    from elasticsearch import BadRequestError
 
-    mock_client = AsyncMock()
-    # Make index setup fail inside _ensure_index (indices.exists raises).
-    mock_client.indices.exists = AsyncMock(side_effect=RuntimeError("es down"))
-    mock_client.close = AsyncMock()
-
+    await _client_manager.close_all()
     baseline = _client_manager.get_pool_count()
+    db = AsyncElasticsearchDatabase({**es_config, "settings": {"number_of_shards": 0}})
 
-    with patch(
-        "dataknobs_data.backends.elasticsearch_async.create_async_elasticsearch_client",
-        new_callable=AsyncMock,
-    ) as mock_create:
-        mock_create.return_value = mock_client
-
-        with pytest.raises(RuntimeError, match="es down"):
-            await es_db.connect()
+    with pytest.raises(BadRequestError):
+        await db.connect()
 
     # The failed connect must not leak a holder slot.
+    assert db._connected is False
+    assert db._client is None
+    assert _client_manager.get_pool_count() == baseline
+    await _client_manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_close_releases_client(es_db):
+    """Closing the last holder releases the shared client."""
+    baseline = _client_manager.get_pool_count()
+    await es_db.connect()
+    assert _client_manager.get_pool_count() == baseline + 1
+
+    await es_db.close()
+
     assert es_db._connected is False
     assert es_db._client is None
     assert _client_manager.get_pool_count() == baseline
 
 
 @pytest.mark.asyncio
-async def test_close_releases_client(es_db, mock_es_client):
-    """Test that close properly releases the client."""
-    es_db._client = mock_es_client
-    es_db._connected = True
+async def test_create_record(connected, es_config):
+    """A created record is stored under its id, its fields under ``data``."""
+    record_id = await connected.create(Record(data={"name": "test", "value": 42}))
 
-    await es_db.close()
-
-    assert es_db._connected is False
-    assert es_db._client is None
-    # Client is managed by pool manager, so close is not called directly
-    mock_es_client.close.assert_not_called()
+    stored = await connected._client.get(index=es_config["index"], id=record_id)
+    assert stored["_source"]["data"]["name"] == "test"
+    assert (await connected.read(record_id)).get_value("value") == 42
 
 
 @pytest.mark.asyncio
-async def test_create_record(es_db, mock_es_client):
-    """Test creating a record."""
-    es_db._client = mock_es_client
-    es_db._connected = True
+async def test_update_record(connected):
+    """An update replaces the stored fields."""
+    record_id = await connected.create(Record(data={"name": "original"}))
 
-    record = Record(data={"name": "test", "value": 42})
+    assert await connected.update(record_id, Record(data={"name": "updated"})) is True
 
-    result = await es_db.create(record)
-
-    assert result == "test-id"
-    mock_es_client.index.assert_called_once()
-    call_args = mock_es_client.index.call_args
-    assert call_args.kwargs["index"] == "test_index"
-    assert "data" in call_args.kwargs["document"]
-    assert call_args.kwargs["document"]["data"]["name"] == "test"
+    assert (await connected.read(record_id)).get_value("name") == "updated"
 
 
 @pytest.mark.asyncio
-async def test_update_record(es_db, mock_es_client):
-    """Test updating a record."""
-    es_db._client = mock_es_client
-    es_db._connected = True
+async def test_search_with_filters(connected):
+    """A filtered search returns only the matching records."""
+    await connected.create_batch([Record(data={"name": f"doc{i}"}) for i in range(3)])
 
-    record = Record(data={"name": "updated"})
+    results = await connected.search(Query().filter("name", Operator.EQ, "doc1").limit(10))
 
-    result = await es_db.update("test-id", record)
-
-    assert result is True
-    mock_es_client.update.assert_called_once()
-    call_args = mock_es_client.update.call_args
-    assert call_args.kwargs["index"] == "test_index"
-    assert call_args.kwargs["id"] == "test-id"
+    assert [r.get_field("name").value for r in results] == ["doc1"]
 
 
 @pytest.mark.asyncio
-async def test_search_with_filters(es_db, mock_es_client):
-    """Test searching with filters."""
-    es_db._client = mock_es_client
-    es_db._connected = True
+async def test_count_all(connected):
+    """Counting all records counts what the index holds."""
+    await connected.create_batch([Record(data={"n": i}) for i in range(5)])
 
-    query = Query().filter("name", Operator.EQ, "doc1").limit(10)
-
-    results = await es_db.search(query)
-
-    assert len(results) == 1
-    assert results[0].get_field("name").value == "doc1"
-
-    mock_es_client.search.assert_called_once()
-    call_args = mock_es_client.search.call_args
-    assert call_args.kwargs["index"] == "test_index"
-    assert "query" in call_args.kwargs
+    assert await connected._count_all() == 5
 
 
 @pytest.mark.asyncio
-async def test_count_all(es_db, mock_es_client):
-    """Test counting all records."""
-    es_db._client = mock_es_client
-    es_db._connected = True
+async def test_clear_all(connected):
+    """Clearing deletes every record and says how many."""
+    await connected.create_batch([Record(data={"n": i}) for i in range(5)])
 
-    count = await es_db._count_all()
-
-    assert count == 5
-    mock_es_client.count.assert_called_once_with(index="test_index")
+    assert await connected.clear() == 5
+    assert await connected._count_all() == 0
 
 
 @pytest.mark.asyncio
-async def test_clear_all(es_db, mock_es_client):
-    """Test clearing all records."""
-    es_db._client = mock_es_client
-    es_db._connected = True
+async def test_stream_read(connected):
+    """Streaming reads every record."""
+    await connected.create_batch([Record(data={"name": f"doc{i}"}) for i in (1, 2)])
 
-    count = await es_db.clear()
+    records = [record async for record in connected.stream_read()]
 
-    assert count == 5
-    mock_es_client.delete_by_query.assert_called_once()
-    call_args = mock_es_client.delete_by_query.call_args
-    assert call_args.kwargs["index"] == "test_index"
-    assert call_args.kwargs["query"]["match_all"] == {}
+    assert sorted(r.get_field("name").value for r in records) == ["doc1", "doc2"]
 
 
 @pytest.mark.asyncio
-async def test_stream_read(es_db, mock_es_client):
-    """Test streaming read."""
-    es_db._client = mock_es_client
-    es_db._connected = True
-
-    # Setup mock responses for scroll
-    mock_es_client.search.return_value = {
-        "_scroll_id": "scroll-123",
-        "hits": {
-            "hits": [
-                {"_id": "1", "_source": {"data": {"name": "doc1"}, "metadata": {}}},
-                {"_id": "2", "_source": {"data": {"name": "doc2"}, "metadata": {}}},
-            ]
-        },
-    }
-
-    records = []
-    async for record in es_db.stream_read():
-        records.append(record)
-
-    assert len(records) == 2
-    assert records[0].get_field("name").value == "doc1"
-    assert records[1].get_field("name").value == "doc2"
-
-    mock_es_client.search.assert_called_once()
-    mock_es_client.clear_scroll.assert_called_once_with(scroll_id="scroll-123")
-
-
-@pytest.mark.asyncio
-async def test_stream_write(es_db, mock_es_client):
-    """Test streaming write."""
-    es_db._client = mock_es_client
-    es_db._connected = True
+async def test_stream_write(connected):
+    """Streaming writes every record."""
 
     async def generate_records():
         for i in range(5):
             yield Record(data={"name": f"doc{i}"})
 
-    result = await es_db.stream_write(generate_records())
+    result = await connected.stream_write(generate_records())
 
     assert result.successful == 5
     assert result.failed == 0
     assert result.total_processed == 5
-
-    # Streaming INSERT routes through per-record create() (option b: the ES bulk
-    # API is non-atomic, so a bulk fast-path + per-record fallback would
-    # double-write). Each record is written via a single-doc index() create op.
-    mock_es_client.index.assert_called()
+    assert await connected._count_all() == 5
 
 
 @pytest.mark.asyncio
-async def test_connection_pooling():
-    """Test that connection pooling works across event loops."""
-    # Clean up any existing pool state first
-    from dataknobs_data.backends.elasticsearch_async import _client_manager
-
+async def test_connection_pooling(es_config):
+    """Two databases on one index and loop share one client."""
     await _client_manager.close_all()
+    baseline = _client_manager.get_pool_count()
+    db1 = AsyncElasticsearchDatabase(es_config)
+    db2 = AsyncElasticsearchDatabase(es_config)
 
-    config = {"hosts": ["localhost:9200"], "index": "test_index"}
-
-    with patch("dataknobs_data.backends.elasticsearch_async._client_manager") as mock_manager:
-        mock_pool = AsyncMock()
-        mock_manager.get_pool = AsyncMock(return_value=mock_pool)
-        mock_manager.close_all = AsyncMock()
-
-        # Create two databases
-        db1 = AsyncElasticsearchDatabase(config)
-        db2 = AsyncElasticsearchDatabase(config)
-
-        # Connect both
+    try:
         await db1.connect()
         await db2.connect()
 
-        # Should use the same pool for same config
-        assert mock_manager.get_pool.call_count == 2
-
-        # Verify pool config is passed correctly
-        calls = mock_manager.get_pool.call_args_list
-        assert calls[0][0][0] == calls[1][0][0]  # Same config
-
-        # Cleanup
+        assert db1._client is db2._client
+        assert _client_manager.get_pool_count() == baseline + 1
+    finally:
         await db1.close()
         await db2.close()
-
-    # Cleanup real manager state after test
-    await _client_manager.close_all()
+        await _client_manager.close_all()
 
 
 @pytest.mark.asyncio

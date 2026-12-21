@@ -1,16 +1,24 @@
 """Test backend factory functionality."""
 
 import pytest
-from unittest.mock import patch, MagicMock
 import tempfile
 import os
+import uuid
 
+from dataknobs_common.testing import requires_localstack
 from dataknobs_config import Config
 from dataknobs_data import DatabaseFactory, database_factory
 from dataknobs_data.backends.memory import SyncMemoryDatabase
 from dataknobs_data.backends.file import SyncFileDatabase
 from dataknobs_data.backends.s3 import SyncS3Database
 from dataknobs_data import Record
+
+
+@pytest.fixture
+def s3_config(make_localstack_s3_bucket):
+    """A LocalStack bucket's config, with a key prefix of this test's own."""
+    for config in make_localstack_s3_bucket("dataknobs-factory"):
+        yield {**config, "prefix": f"factory-{uuid.uuid4().hex[:10]}/"}
 
 
 class TestDatabaseFactory:
@@ -47,18 +55,20 @@ class TestDatabaseFactory:
             if os.path.exists(filepath):
                 os.unlink(filepath)
 
-    @patch("boto3.client")
-    def test_create_s3_backend(self, mock_boto_client):
-        """Test creating S3 backend via factory."""
-        # Mock S3 client
-        mock_s3 = MagicMock()
-        mock_boto_client.return_value = mock_s3
-        mock_s3.head_bucket.return_value = {}  # Bucket exists
-
+    @requires_localstack
+    def test_create_s3_backend(self, s3_config):
+        """The factory builds an S3 database that stores and reads back."""
         factory = DatabaseFactory()
 
-        db = factory.create(backend="s3", bucket="test-bucket", prefix="test/", region="us-west-2")
-        assert isinstance(db, SyncS3Database)
+        db = factory.create(backend="s3", **s3_config)
+        db.connect()
+        try:
+            assert isinstance(db, SyncS3Database)
+            record_id = db.create(Record({"name": "stored"}))
+            assert db.read(record_id).get_value("name") == "stored"
+        finally:
+            db.clear()
+            db.close()
 
     def test_backend_aliases(self):
         """Test that backend aliases work."""
@@ -110,18 +120,13 @@ class TestFactoryWithConfig:
         db = config.get_instance("databases", "test_db")
         assert isinstance(db, SyncMemoryDatabase)
 
-    @patch("boto3.client")
-    def test_factory_with_environment_variables(self, mock_boto_client, monkeypatch):
+    @requires_localstack
+    def test_factory_with_environment_variables(self, monkeypatch, s3_config):
         """Test factory with environment variable substitution."""
-        # Mock S3 client
-        mock_s3 = MagicMock()
-        mock_boto_client.return_value = mock_s3
-        mock_s3.head_bucket.return_value = {}
-
-        # Set environment variables
         monkeypatch.setenv("DB_BACKEND", "s3")
-        monkeypatch.setenv("S3_BUCKET", "env-bucket")
-        monkeypatch.setenv("S3_PREFIX", "env-prefix/")
+        monkeypatch.setenv("S3_BUCKET", s3_config["bucket"])
+        monkeypatch.setenv("S3_PREFIX", s3_config["prefix"])
+        connection = {k: v for k, v in s3_config.items() if k not in ("bucket", "prefix")}
 
         config = Config()
         config.register_factory("database", database_factory)
@@ -135,15 +140,22 @@ class TestFactoryWithConfig:
                         "backend": "${DB_BACKEND}",
                         "bucket": "${S3_BUCKET}",
                         "prefix": "${S3_PREFIX}",
+                        **connection,
                     }
                 ]
             }
         )
 
         db = config.get_instance("databases", "env_db")
-        assert isinstance(db, SyncS3Database)
-        assert db.bucket == "env-bucket"
-        assert db.prefix == "env-prefix/"
+        db.connect()
+        try:
+            assert isinstance(db, SyncS3Database)
+            assert db.bucket == s3_config["bucket"]
+            assert db.prefix == s3_config["prefix"]
+            assert db.read(db.create(Record({"name": "env"}))).get_value("name") == "env"
+        finally:
+            db.clear()
+            db.close()
 
     def test_multiple_backends_from_factory(self):
         """Test creating multiple backends from factory."""
