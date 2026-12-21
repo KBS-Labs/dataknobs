@@ -805,7 +805,9 @@ class TestFSMBuilder:
             main_network="main",
         )
 
-        with pytest.raises(ValueError, match="Custom resource requires 'class'"):
+        with pytest.raises(
+            ValueError, match="'invalid_resource' is of type 'custom' and needs a 'class'"
+        ):
             builder.build(invalid_config)
 
     def test_validate_completeness(self):

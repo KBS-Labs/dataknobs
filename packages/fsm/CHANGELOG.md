@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`dataknobs_fsm.resources.factory`**: `build_provider()` builds the provider
+  a resource entry's `type` names, `resource_entry()` reads a typed resource
+  dict as that entry, and `static_data()` reads an untyped one. A configuration
+  file's `resources:` and a dict given to `register_resource` both go through
+  them. `ResourceBuildError`, a `ValueError`, is `build_provider()`'s refusal of
+  an entry it has no provider for.
 - **`unreleased_resources`** on `ResourceManager`, `SimpleFSM`, `AdvancedFSM`
   and `AsyncSimpleFSM`: every release whose provider raised, during a run or at
   teardown, keyed by `(owner_id, resource_name)`, to the reason. Empty is the
@@ -116,6 +122,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: a resource dict with a `type` builds that provider.** A dict given
+  to `register_resource` (on `SimpleFSM`, `AsyncSimpleFSM` and `AdvancedFSM`),
+  to `SimpleFSM(resources=...)` or `AsyncSimpleFSM(resources=...)`, or to
+  `ResourceManager.register_from_dict()` is a configuration file's resource
+  entry without its name: `{"type": "filesystem", "config": {...}}`. It is
+  checked by the same schema, so an unknown or upper-case type, or a provider
+  parameter beside `type` rather than under `config`, raises `ValueError`
+  naming the resource; so does any failure to build its provider, with the
+  original error as its `__cause__`. A value that is not a dict raises
+  `TypeError` naming the resource. Such a dict used to be accepted and turned
+  into a provider handing out `{}`, whatever it said.
+- **BREAKING: a resource dict without a `type` takes only `data`.** It is still
+  static data, handed out as given; another key raises `ValueError` rather than
+  being dropped. Either kind of dict may also carry a `name`, if it is the one
+  the resource is registered under.
+- **BREAKING: a constructor resource that cannot be built fails the
+  constructor.** `SimpleFSM` and `AsyncSimpleFSM` logged a warning and built
+  the FSM without it, so the failure surfaced only at the first state that
+  needed the resource. The constructor now raises, after closing the providers
+  the configuration had opened, since the caller has no instance to close.
+- **A resource type with no provider is refused by name.** For `llm` and
+  `vector_store`, which the schema still accepts, `build_provider()` names the
+  resource and says what to use instead; it used to report
+  `Unsupported resource type: ResourceType.LLM`. A `custom` entry without a
+  `class` names the resource too.
 - **BREAKING: `ResourceManager.release_all()` raises an `ExceptionGroup`.** It
   attempts every resource the owner holds and then raises one group holding each
   release that failed, each with a note naming the resource. It used to raise the
@@ -398,6 +429,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The documented resource dicts are ones that build.** The `SimpleFSM` and
+  `AsyncSimpleFSM` docstrings, the FAQ and the resources guide showed
+  `'type': 'DATABASE'` with the provider's parameters beside it, a `provider:`
+  key the schema refuses, and types that do not exist; each now shows a
+  lowercase type with its parameters under `config`.
+- **The docs no longer present a resource entry's pool, timeout, retry and
+  health-check fields as working.** They are validated, but neither a
+  configuration file nor a resource dict builds a pool or applies them; the
+  resources guide, the configuration guides and `AsyncSimpleFSM`'s docstring
+  now say so, and that a provider is pooled only when registered with a
+  `pool_config`.
 - **A resource that fails to release no longer stops teardown.**
   `ResourceManager.close()`, documented never to raise, raised the first failed
   release and closed no provider at all; `cleanup()` did the same. Each release is

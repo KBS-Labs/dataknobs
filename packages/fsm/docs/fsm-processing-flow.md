@@ -838,6 +838,8 @@ resources:
       backend: "postgres"
       host: "localhost"
       database: "myapp"
+    # Validated but not yet applied --- no pool is built from them; register
+    # the provider with a `pool_config` to pool it.
     connection_pool_size: 10
     timeout_seconds: 30
 
@@ -845,8 +847,10 @@ resources:
     type: "http"
     config:
       base_url: "https://api.example.com"
-      auth_token: "${API_TOKEN}"
-    retry_attempts: 3
+      auth:
+        type: "bearer"
+        token: "${API_TOKEN}"
+    retry_attempts: 3  # Validated but not yet applied
 ```
 
 #### Resource Allocation and Scope

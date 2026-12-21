@@ -358,8 +358,8 @@ class SimpleFSM(ResourceSurface):
             data_mode=DataHandlingMode.COPY,
             resources={
                 'database': {
-                    'type': 'DATABASE',
-                    'backend': 'memory'
+                    'type': 'database',
+                    'config': {'backend': 'memory'}
                 }
             },
             custom_functions={
@@ -425,10 +425,15 @@ class SimpleFSM(ResourceSurface):
                 - DataHandlingMode.COPY (default): Deep copy for safety
                 - DataHandlingMode.REFERENCE: Lazy loading with locking
                 - DataHandlingMode.DIRECT: In-place modification (fastest)
-            resources: Optional resource configurations. Dict mapping resource
-                names to configuration dicts. Each config must have a 'type' key
-                (DATABASE, FILESYSTEM, HTTP, etc.) and type-specific parameters.
-                Example: {'db': {'type': 'DATABASE', 'backend': 'postgres', ...}}
+            resources: Optional resource configurations, by name. A dict with a
+                'type' is a configuration file's resource entry without its
+                name: a lowercase type ('database', 'async_database',
+                'filesystem', 'http' or 'custom') and the provider's
+                parameters under 'config'.
+                Example: {'db': {'type': 'database', 'config': {'backend': 'postgres', ...}}}
+                A dict without a 'type' is static data, {'data': {...}}. One
+                that cannot be built raises ValueError naming it, and a value
+                that is not a dict raises TypeError naming it.
             custom_functions: Optional custom state functions. Dict mapping function
                 names to callables. Functions receive data dict and return data dict.
                 Function names must match 'function' fields in state definitions.
@@ -490,17 +495,18 @@ class SimpleFSM(ResourceSurface):
             ```python
             resources = {
                 'database': {
-                    'type': 'DATABASE',
-                    'backend': 'postgres',
-                    'host': 'localhost',
-                    'database': 'mydb',
-                    'user': 'admin',
-                    'password': 'secret'
+                    'type': 'database',
+                    'config': {
+                        'backend': 'postgres',
+                        'host': 'localhost',
+                        'database': 'mydb',
+                        'user': 'admin',
+                        'password': 'secret'
+                    }
                 },
                 'http_client': {
-                    'type': 'HTTP',
-                    'base_url': 'https://api.example.com',
-                    'timeout': 30
+                    'type': 'http',
+                    'config': {'base_url': 'https://api.example.com', 'timeout': 30}
                 }
             }
 

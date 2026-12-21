@@ -145,26 +145,28 @@ class TestAdvancedFSMResourceManagement:
     """Test AdvancedFSM resource management with real components."""
 
     def test_register_resource_dict(self, advanced_fsm):
-        """Test registering resource from dictionary config."""
-        resource_config = {"type": "memory", "capacity": 1000, "data": {"key1": "value1"}}
+        """Test registering a static-data resource from a dictionary."""
+        resource_config = {"data": {"key1": "value1"}}
 
         advanced_fsm.register_resource("test_db", resource_config)
 
         assert "test_db" in advanced_fsm.get_resources()
 
-    def test_register_multiple_resources(self, advanced_fsm):
-        """Test registering multiple resources."""
+    def test_register_multiple_resources(self, advanced_fsm, tmp_path):
+        """Each dict form registers: a built-in type, a custom one, static data."""
         resources = {
-            "db": {"type": "database", "url": "test://localhost"},
-            "cache": {"type": "memory", "size": "100MB"},
-            "queue": {"type": "queue", "max_size": 1000},
+            "files": {"type": "filesystem", "config": {"base_path": str(tmp_path)}},
+            "custom": {
+                "type": "custom",
+                "config": {"class": "_resource_fixtures:ConformingResource"},
+            },
+            "settings": {"data": {"region": "us-east-1"}},
         }
 
         for name, config in resources.items():
             advanced_fsm.register_resource(name, config)
 
-        # All resources should be registered
-        # (exact verification depends on resource manager implementation)
+        assert set(resources) <= set(advanced_fsm.get_resources())
 
 
 class TestAdvancedFSMHooksAndBreakpoints:
@@ -471,7 +473,7 @@ class TestAdvancedFSMIntegration:
 
         # Configure all features
         fsm.set_execution_strategy(TraversalStrategy.BREADTH_FIRST)
-        fsm.register_resource("test_db", {"type": "memory", "data": {}})
+        fsm.register_resource("test_db", {"data": {}})
 
         # Set up hooks
         async def on_state_enter(*_args):
