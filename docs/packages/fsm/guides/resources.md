@@ -132,8 +132,17 @@ manager.register_provider("database", db_resource)
 from dataknobs_fsm.api.simple import SimpleFSM
 
 fsm = SimpleFSM(config)
-# Resources can be passed to SimpleFSM constructor
-fsm = SimpleFSM(config, resources={"database": db_config})
+# Or declare the resource to the constructor as a dict, which is built the way
+# a configuration file's entry is
+fsm = SimpleFSM(
+    config,
+    resources={
+        "database": {
+            "type": "database",
+            "config": {"backend": "postgres", "host": "localhost", "database": "mydb"},
+        }
+    },
+)
 ```
 
 #### Supported Backends
@@ -234,6 +243,12 @@ response = await llm.acomplete("Analyze this text")
 See the [LLM package documentation](../../llm/index.md) for complete details.
 
 ## Resource Pooling
+
+A provider is pooled when it is registered with a `pool_config`, as below, and
+only then. A resource entry's `connection_pool_size`, `timeout_seconds`,
+`retry_attempts`, `retry_delay_seconds` and `health_check_interval` are checked
+when a configuration file or a resource dict declares them, but neither builds a
+pool from them or applies them: the provider is registered unpooled.
 
 Configure connection pooling for better performance:
 
@@ -628,9 +643,31 @@ redis = RedisResourceProvider("cache", "localhost")
 manager.register_provider("redis", redis)
 ```
 
-## Simple Resource Provider
+## Resources From Dictionaries
 
-For testing or simple use cases, create resources from dictionaries:
+A dict with a `type` is one entry of a configuration file's `resources:`,
+without its `name` (that comes from the registration). It is checked by the
+same schema and built by the same function as the configuration file's entry,
+so it gets the same provider:
+
+```python
+manager.register_from_dict("files", {
+    "type": "filesystem",
+    "config": {"base_path": "/var/data"},
+})
+```
+
+The type is one of `database`, `async_database`, `filesystem`, `http` or
+`custom` (which names its provider with `config: {class: "pkg.module:Class"}`).
+An unknown or upper-case type, or a provider parameter written beside `type`
+rather than under `config`, raises `ValueError` naming the resource; so does a
+provider that cannot be built (`llm` and `vector_store` have none here, and a
+`custom` class may be missing, unimportable or refuse its `config`), with the
+original error as the `__cause__`. Either kind of dict may carry a `name`, as a
+configuration file's entry does, if it is the one being registered.
+
+A dict without a `type` is static data. Its only key is `data`, and the
+provider hands that value out; any other key raises `ValueError`:
 
 ```python
 # Create simple provider from dict
@@ -940,12 +977,16 @@ from dataknobs_fsm.api.simple import SimpleFSM
 fsm = SimpleFSM(
     config,
     resources={
-        "database": {"backend": "postgresql", "host": "localhost"},
-        "cache": {"type": "redis", "host": "localhost"}
+        "database": {
+            "type": "database",
+            "config": {"backend": "postgres", "host": "localhost"},
+        },
+        "settings": {"data": {"region": "us-east-1"}},
     }
 )
 
-# Resources are automatically registered and available in states
+# Resources are registered with the FSM and available in states. One that
+# cannot be built makes the constructor raise, naming it.
 ```
 
 ## Best Practices

@@ -723,8 +723,8 @@ Resources are external dependencies that states can use.
 > the `ResourceType` enum, so a config naming one loads without complaint,
 > but neither has a class behind it: the `llm` resource moved to
 > `dataknobs-llm` (see `dataknobs_llm.fsm_integration`), and `vector_store`
-> was never implemented. The builder raises
-> `ValueError: Unsupported resource type` for both. Use a `custom` resource
+> was never implemented. Building either raises a `ValueError` naming the
+> resource and its type, and saying what to use instead. Use a `custom` resource
 > pointing at the provider class instead — the `llm` entry in the example
 > below is written in that migrated form. It takes `provider`, `model`,
 > `api_key`, `endpoint`, `dimensions` and `allowed_destinations`, and
@@ -745,14 +745,17 @@ unrelated class's `__init__`.
             "name": "database",
             "type": "database",
             "config": {
-                "connection_string": "postgresql://localhost/mydb",
-                "pool_size": 10
+                "backend": "postgres",
+                "connection_string": "postgresql://localhost/mydb"
             },
-            "connection_pool_size": 10,  # Connection pool size
-            "timeout_seconds": 30,        # Operation timeout
-            "retry_attempts": 3,          # Retry count on failure
-            "retry_delay_seconds": 1.0,   # Delay between retries
-            "health_check_interval": 60   # Health check interval (seconds)
+            # The five fields below are validated but not yet applied: the
+            # resource is registered unpooled, with no retry or health checks.
+            # Pool a provider by registering it with a `pool_config`.
+            "connection_pool_size": 10,
+            "timeout_seconds": 30,
+            "retry_attempts": 3,
+            "retry_delay_seconds": 1.0,
+            "health_check_interval": 60
         },
         {
             "name": "api",

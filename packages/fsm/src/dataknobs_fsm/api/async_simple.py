@@ -186,11 +186,12 @@ Example:
             data_mode=DataHandlingMode.COPY,  # Safe for concurrent requests
             resources={
                 'database': {
-                    'type': 'DATABASE',
-                    'backend': 'postgres',
-                    'host': 'db.prod.example.com',
-                    'database': 'app_data',
-                    'pool_size': 20  # Connection pooling
+                    'type': 'database',
+                    'config': {
+                        'backend': 'postgres',
+                        'host': 'db.prod.example.com',
+                        'database': 'app_data'
+                    }
                 }
             }
         )
@@ -284,7 +285,6 @@ See Also:
     - :mod:`dataknobs_fsm.resources.manager`: Resource management and pooling
 """
 
-import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
@@ -303,8 +303,6 @@ from ..functions.base import RegisteredFunction
 from ..resources.manager import ResourceManager
 from ..streaming.core import StreamConfig as CoreStreamConfig
 from ._resource_surface import ResourceSurface
-
-logger = logging.getLogger(__name__)
 
 
 class AsyncSimpleFSM(ResourceSurface):
@@ -359,8 +357,11 @@ class AsyncSimpleFSM(ResourceSurface):
         or DIRECT modes, ensure external synchronization.
 
         **Resource Pooling:**
-        Resources (databases, HTTP clients) use connection pooling automatically.
-        Configure pool_size in resource definitions for optimal performance.
+        A resource is pooled only when its provider is registered with a
+        ``pool_config`` (``ResourceManager.register_provider``). A resource
+        entry's ``connection_pool_size`` and its timeout, retry and
+        health-check fields are validated but not applied, so a configured or
+        dict-declared resource is unpooled.
 
         **Error Handling:**
         Process methods return success/error dicts rather than raising exceptions,
@@ -437,10 +438,8 @@ class AsyncSimpleFSM(ResourceSurface):
                 'production.yaml',
                 resources={
                     'db': {
-                        'type': 'DATABASE',
-                        'backend': 'postgres',
-                        'pool_size': 20,  # Connection pooling
-                        'host': 'db.prod.example.com'
+                        'type': 'database',
+                        'config': {'backend': 'postgres', 'host': 'db.prod.example.com'}
                     }
                 }
             )
@@ -546,23 +545,34 @@ class AsyncSimpleFSM(ResourceSurface):
         if self._fsm.resource_manager is None:
             self._fsm.resource_manager = ResourceManager()
         self._resource_manager = self._fsm.resource_manager
-        self._setup_resources()
-
-        # Create async execution engine
-        self._async_engine = AsyncExecutionEngine(self._fsm)
+        try:
+            self._setup_resources()
+            self._async_engine = AsyncExecutionEngine(self._fsm)
+        except BaseException:
+            # A caller who gets an exception has no instance to close, so the
+            # providers built so far are closed here. Synchronously, because a
+            # constructor cannot await: a provider whose teardown is only
+            # `aclose` is skipped and recorded in `unclosed_providers`. No
+            # built-in provider holds a connection yet at this point ---
+            # `AsyncDatabaseResourceAdapter`, the one with an async teardown,
+            # connects on first use --- so what is skipped is a custom
+            # provider's, and only if it connects while being constructed.
+            self._resource_manager.close()
+            raise
 
     def _setup_resources(self) -> None:
         """Register the resources passed to the constructor.
 
         The configuration's own resources are already registered: building
         the FSM did that, with the manager this instance now uses.
+
+        Raises:
+            ValueError: Naming the resource, if one cannot be built. A resource
+                the caller asked for is not optional: building the FSM without
+                it only moves the failure to the first state that needs it.
         """
         for name, resource_config in self._resources.items():
-            try:
-                # Use ResourceManager factory method
-                self._resource_manager.register_from_dict(name, resource_config)
-            except Exception as e:
-                logger.warning("Failed to register resource '%s': %s", name, e)
+            self._resource_manager.register_from_dict(name, resource_config)
 
     async def process(self, data: dict[str, Any] | Record) -> dict[str, Any]:
         """Process a single record through the FSM asynchronously.

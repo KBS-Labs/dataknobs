@@ -29,6 +29,12 @@ from dataknobs_fsm.resources.base import (
     ResourceMetrics,
 )
 from dataknobs_fsm.resources.pool import ResourcePool, PoolConfig
+from dataknobs_fsm.resources.factory import (
+    ResourceBuildError,
+    build_provider,
+    resource_entry,
+    static_data,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -776,13 +782,53 @@ class ResourceManager:
     def create_provider_from_dict(self, name: str, config: Dict[str, Any]) -> IResourceProvider:
         """Create a resource provider from a dictionary configuration.
 
+        A dict with a ``type`` is one entry of a configuration file's
+        ``resources:`` without its ``name`` ---
+        ``{"type": "filesystem", "config": {"base_path": "/data"}}`` --- checked
+        by the same model and built by the same function
+        (:func:`~dataknobs_fsm.resources.factory.build_provider`), so it gets
+        the provider a configuration file declaring it would.
+
+        A dict without one is static data: ``{"data": {...}}`` makes a
+        provider that hands out that value. ``data`` is its only key.
+
+        Either may carry a ``name``, as a configuration file's entry does, if
+        it is the one the resource is registered under.
+
         Args:
             name: Resource name
             config: Dictionary configuration for the resource
 
         Returns:
             Resource provider instance
+
+        Raises:
+            ValueError: Naming the resource, if a typed dict is not a valid
+                resource entry (an unknown or upper-case ``type``, provider
+                parameters beside ``type`` rather than under ``config``), if
+                its provider cannot be built --- a type with no provider here,
+                a ``custom`` class that is missing, unimportable or not a
+                provider, or a constructor that refuses its ``config`` (the
+                original error is the ``__cause__``) --- if an untyped dict
+                carries a key other than ``data``, or if either names another
+                resource.
+            TypeError: Naming the resource, if ``config`` is not a dict.
         """
+        if not isinstance(config, Mapping):
+            raise TypeError(
+                f"Resource {name!r} must be configured by a dict, not "
+                f"{type(config).__name__}; register a provider instance with "
+                "register_provider()"
+            )
+        if "type" in config:
+            entry = resource_entry(name, config)
+            try:
+                return build_provider(entry)
+            except ResourceBuildError:
+                raise  # Already names the resource, and has no other cause.
+            except Exception as error:
+                raise ValueError(f"Resource {name!r} could not be built: {error}") from error
+        data = static_data(name, config)
 
         # Create a simple in-memory resource provider
         class SimpleResourceProvider(IResourceProvider):
@@ -825,7 +871,7 @@ class ResourceManager:
             def close(self) -> None:
                 """Nothing to release: the data is a dict from the config."""
 
-        return SimpleResourceProvider(name, config)
+        return SimpleResourceProvider(name, {"data": data})
 
     def create_simple_provider(self, name: str, data: Any) -> IResourceProvider:
         """Create a simple resource provider with static data.

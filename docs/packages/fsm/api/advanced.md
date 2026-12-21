@@ -599,8 +599,10 @@ on all three classes.
 ```python
 from dataknobs_fsm.resources.base import BaseResourceProvider
 
-# Register from a dict: builds a simple in-memory provider whose `acquire()`
-# returns the `data` mapping. Static configuration, no external transport.
+# Register from a dict. With a `type`, it is a configuration file's resource
+# entry without its name, and builds that provider:
+#   advanced_fsm.register_resource("files", {"type": "filesystem", "config": {...}})
+# Without one, it is static data: `acquire()` returns the `data` mapping.
 advanced_fsm.register_resource("defaults", {"data": {"region": "us-east-1"}})
 
 # Register a provider instance for anything else. `acquire` and `release` are

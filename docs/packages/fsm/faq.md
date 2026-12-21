@@ -148,10 +148,9 @@ Resources are typically configured in the FSM config:
 resources:
   - name: database
     type: database
-    provider: postgresql
     config:
+      backend: postgres
       connection_string: ${DATABASE_URL}
-      pool_size: 10
 ```
 
 Or programmatically:
@@ -162,7 +161,7 @@ from dataknobs_fsm.api.simple import SimpleFSM
 fsm = SimpleFSM(
     config,
     resources={
-        "db": {"type": "database", "provider": "postgresql", "connection": "..."}
+        "db": {"type": "database", "config": {"backend": "postgres", "host": "..."}}
     }
 )
 ```

@@ -136,7 +136,7 @@ def test_a_provider_that_defines_no_init_is_constructed() -> None:
 
 def test_a_custom_resource_without_a_class_is_still_a_value_error() -> None:
     """The pre-resolution guard is unchanged by adopting the resolver."""
-    with pytest.raises(ValueError, match="requires 'class'"):
+    with pytest.raises(ValueError, match="'fixture' is of type 'custom' and needs a 'class'"):
         FSMBuilder()._create_resource(ResourceConfig(name="fixture", type="custom", config={}))
 
 
@@ -152,7 +152,9 @@ def test_a_type_the_builder_cannot_build_reports_it_as_unsupported(
     promises for a type it cannot build — not a ``ModuleNotFoundError`` naming
     a module path that no longer exists.
     """
-    with pytest.raises(ValueError, match="Unsupported resource type"):
+    with pytest.raises(
+        ValueError, match=rf"'fixture' has type '{resource_type}', which dataknobs_fsm cannot build"
+    ):
         FSMBuilder()._create_resource(ResourceConfig(name="fixture", type=resource_type, config={}))
 
 

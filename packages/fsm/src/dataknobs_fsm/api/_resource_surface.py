@@ -46,17 +46,25 @@ class ResourceSurface:
 
         Args:
             name: The name transforms will use to acquire this resource.
-            resource: A provider instance, or a configuration dict for one --
-                the dict form is handed to
-                :meth:`~dataknobs_fsm.resources.manager.ResourceManager.register_from_dict`,
-                which builds the provider from its ``type`` field.
+            resource: A provider instance, or a configuration dict for one,
+                handed to
+                :meth:`~dataknobs_fsm.resources.manager.ResourceManager.register_from_dict`.
+                A dict with a ``type`` is a configuration file's resource entry
+                without its name --- ``{"type": "filesystem", "config": {...}}``
+                --- and builds that provider; one without is static data,
+                ``{"data": {...}}``.
 
         Raises:
             ResourceError: If this FSM has been closed. Teardown clears the
                 registry and there is no reopen, so registering afterwards is
                 always a bug and never a provider that would have been used.
-            ValueError: If ``name`` is already registered, or if the provider's
-                teardown method is named against its asyncness.
+            ValueError: If ``name`` is already registered, if the provider's
+                teardown method is named against its asyncness, or, naming the
+                resource, if a dict cannot be built: an unknown or upper-case
+                ``type``, provider parameters beside ``type`` rather than under
+                ``config``, a type or ``custom`` class with no provider, a
+                constructor refusing its ``config`` (the original error is the
+                ``__cause__``), or an untyped dict carrying more than ``data``.
         """
         if isinstance(resource, dict):
             self._resource_manager.register_from_dict(name, resource)

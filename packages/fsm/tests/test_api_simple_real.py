@@ -127,13 +127,9 @@ class TestSimpleFSMInitialization:
 
     def test_initialization_with_resources(self, simple_fsm_config):
         """Test FSM with additional resources."""
-        resources = {"test_resource": {"type": "memory", "data": {}}}
+        resources = {"test_resource": {"data": {}}}
         with SimpleFSM(simple_fsm_config, resources=resources) as fsm:
-            # Verify resources are available
-            resource_names = fsm.get_resources()
-            # Note: The exact resource names depend on implementation
-            # but we should be able to get a list
-            assert isinstance(resource_names, list)
+            assert "test_resource" in fsm.get_resources()
 
 
 class TestSimpleFSMProcessing:
