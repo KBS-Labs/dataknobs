@@ -8,6 +8,7 @@ import os
 import socket
 import sqlite3
 import tempfile
+import time
 
 import pytest
 import requests
@@ -350,6 +351,40 @@ class TestSyncHTTPProvider:
             mode=IOMode.READ, format="json", source=f"http://127.0.0.1:{_closed_port()}/"
         )
         assert provider.validate() is False
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda provider: provider.read(),
+            lambda provider: provider.write({"id": 1}),
+            lambda provider: list(provider.stream_read()),
+        ],
+        ids=["read", "write", "stream_read"],
+    )
+    def test_a_request_gives_up_after_the_configured_timeout(self, scripted_http_server, call):
+        scripted_http_server.answer("*", "/", json={}, delay=5)
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/", timeout=0.2
+        )
+        provider = SyncHTTPProvider(config)
+        provider.open()
+
+        with pytest.raises(requests.Timeout):
+            call(provider)
+        provider.close()
+
+    def test_a_server_slower_than_the_timeout_is_not_valid(self, scripted_http_server):
+        scripted_http_server.answer("HEAD", "/", delay=5)
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/", timeout=0.2
+        )
+        provider = SyncHTTPProvider(config)
+        provider.open()
+
+        started = time.monotonic()
+        assert provider.validate() is False
+        assert time.monotonic() - started < 2
+        provider.close()
 
     def test_a_provider_never_opened_is_not_valid(self, scripted_http_server):
         scripted_http_server.answer("HEAD", "/")

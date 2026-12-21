@@ -7,6 +7,8 @@ Driven through real clients: ``urllib`` for a synchronous caller and
 from __future__ import annotations
 
 import json
+import socket
+import threading
 import time
 import urllib.request
 from collections.abc import AsyncIterator
@@ -81,6 +83,32 @@ def test_an_exact_answer_comes_before_a_wildcard(scripted_http_server: ScriptedH
     assert _get(url + "/b")[2] == b"any"
 
 
+def test_an_answer_not_used_up_comes_before_any_standing_one_however_specific(
+    scripted_http_server: ScriptedHTTPServer,
+) -> None:
+    scripted_http_server.answer("GET", "/x", body="ok")
+    scripted_http_server.answer("GET", "/x?wait=1", body="waited")
+    scripted_http_server.answer("*", "*", status=503, times=1)
+    scripted_http_server.answer("GET", "/x", status=429, times=1)
+
+    first = _get(scripted_http_server.url + "/x?wait=1")[0]
+    second = _get(scripted_http_server.url + "/x?wait=1")[0]
+    third = _get(scripted_http_server.url + "/x?wait=1")
+
+    assert (first, second, third[0], third[2]) == (429, 503, 200, b"waited")
+
+
+def test_among_answers_not_used_up_the_more_specific_goes_first(
+    scripted_http_server: ScriptedHTTPServer,
+) -> None:
+    scripted_http_server.answer("GET", "*", status=500, times=1)
+    scripted_http_server.answer("GET", "/x", status=201, times=1)
+
+    statuses = [_get(scripted_http_server.url + "/x")[0] for _ in range(3)]
+
+    assert statuses == [201, 500, 404]
+
+
 def test_a_path_scripted_with_a_query_matches_only_that_query(
     scripted_http_server: ScriptedHTTPServer,
 ) -> None:
@@ -145,6 +173,87 @@ def test_a_head_request_gets_no_body(scripted_http_server: ScriptedHTTPServer) -
     status, _reason, body = _get(scripted_http_server.url + "/", "HEAD")
 
     assert (status, body) == (200, b"")
+
+
+def _exchange(server: ScriptedHTTPServer, raw: bytes) -> bytes:
+    """Send ``raw`` on a socket of its own and read until the server closes it."""
+    with socket.create_connection((server.host, server.port), timeout=5) as sock:
+        sock.sendall(raw)
+        sock.shutdown(socket.SHUT_WR)
+        received = b""
+        while chunk := sock.recv(4096):
+            received += chunk
+        return received
+
+
+def test_a_head_request_for_a_streamed_answer_gets_no_body(
+    scripted_http_server: ScriptedHTTPServer,
+) -> None:
+    scripted_http_server.answer("HEAD", "/stream", chunks=["not sent"])
+
+    received = _exchange(
+        scripted_http_server, b"HEAD /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )
+
+    head, _, after = received.partition(b"\r\n\r\n")
+    assert b"transfer-encoding: chunked" in head.lower()
+    assert after == b""
+
+
+@pytest.mark.parametrize(
+    ("framing", "why"),
+    [
+        (b"Transfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n", b"chunk size"),
+        (b"Content-Length: ten\r\n\r\n", b"Content-Length"),
+        (b"Content-Length: 10\r\n\r\nshort", b"ended after 5 of 10"),
+    ],
+)
+def test_a_body_that_cannot_be_read_is_refused_not_recorded(
+    scripted_http_server: ScriptedHTTPServer, framing: bytes, why: bytes
+) -> None:
+    scripted_http_server.answer("POST", "/upload", body="ok")
+
+    received = _exchange(scripted_http_server, b"POST /upload HTTP/1.1\r\nHost: x\r\n" + framing)
+
+    assert received.startswith(b"HTTP/1.1 400")
+    assert why in received
+    assert scripted_http_server.requests == []
+
+
+def test_an_answer_may_not_set_the_headers_the_server_frames_it_with() -> None:
+    for name in ("Content-Length", "transfer-encoding"):
+        with pytest.raises(ValueError, match="frames each answer itself"):
+            ScriptedResponse.of(body="ok", headers={name: "2"})
+
+
+def test_stopping_closes_connections_clients_hold_and_ends_their_threads() -> None:
+    before = set(threading.enumerate())
+    server = ScriptedHTTPServer().start()
+    server.answer("GET", "/", body="ok")
+    server.answer("GET", "/slow", body="late", delay=30)
+    idle = socket.create_connection((server.host, server.port), timeout=5)
+    waiting = socket.create_connection((server.host, server.port), timeout=5)
+    try:
+        idle.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        answered = b""
+        while not answered.endswith(b"\r\n\r\nok"):
+            answered += idle.recv(4096)
+        assert answered.startswith(b"HTTP/1.1 200")
+        waiting.sendall(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        deadline = time.monotonic() + 5
+        while len(server.requests) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        started = time.monotonic()
+        server.stop()
+
+        assert time.monotonic() - started < 5
+        assert set(threading.enumerate()) - before == set()
+        assert idle.recv(4096) == b""
+        assert waiting.recv(4096) == b""
+    finally:
+        idle.close()
+        waiting.close()
 
 
 def test_a_delayed_answer_waits_before_answering(

@@ -22,23 +22,34 @@ fixture is available to any package depending on ``dataknobs-common``:
 
 Answers are chosen by method and path. A path is matched without its query
 string, which is recorded separately, unless the path scripted carries one:
-``"/health?wait=yellow"`` matches that query string exactly, and comes before
-``"/health"``. ``"*"`` as the method or the path
-matches any. An answer given ``times=`` serves that many requests and is then
-used up; one without is a standing answer, serving every request it matches.
-A request takes the first answer not yet used up, in the order they were
-given, before any standing one, so "the next two requests are refused" can be
-scripted over a standing success. A new standing answer for a method and path
-replaces the one before. Among answers of one kind, an exact method and path
-comes before ``"*"``. A request nothing answers gets a 404 whose JSON body
-says what was asked.
+``"/health?wait=yellow"`` matches that query string exactly, as written.
+``"*"`` as the method or the path matches any.
+
+An answer given ``times=`` serves that many requests and is then used up; one
+without is a standing answer, serving every request it matches, and a new
+standing answer for a method and path replaces the one before. A request is
+answered by the most specific answer not yet used up, and only when there is
+none by the most specific standing answer. So "the next request is refused"
+can be scripted with ``("*", "*", times=1)`` over standing answers for exact
+paths. Most specific first, the order is: the path with its query string (the
+method, then ``"*"``), the method and path, ``"*"`` and the path, the method
+and ``"*"``, then ``"*"`` and ``"*"``. Answers not yet used up for the same
+method and path are used in the order they were given.
+
+A request nothing answers gets a 404 whose JSON body says what was asked. A
+request whose body cannot be read (a chunk size or ``Content-Length`` that is
+not a number, or a body cut short) gets a 400 saying why, and is not recorded.
+
+Stopping the server closes the connections clients still hold open and waits
+for their threads, so nothing it started outlives it.
 """
 
 from __future__ import annotations
 
 import json as jsonlib
+import socket
+import sys
 import threading
-import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,6 +67,13 @@ __all__ = [
 ]
 
 _ANY = "*"
+
+# The server frames every answer itself, so an answer may not set these.
+_FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding"})
+
+
+class _UnreadableBodyError(ValueError):
+    """A request's body could not be read as its headers say it is framed."""
 
 
 @dataclass(frozen=True)
@@ -85,6 +103,19 @@ class ScriptedResponse:
     # Compared field by field; its headers are a dict, so it has no hash. mypy
     # reads a body ``__hash__ = None`` as an override of ``object.__hash__``.
     __hash__ = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        """Refuse framing headers, which the server sets itself.
+
+        Raises:
+            ValueError: ``headers`` names ``Content-Length`` or
+                ``Transfer-Encoding``.
+        """
+        framing = sorted(n for n in self.headers if n.lower() in _FRAMING_HEADERS)
+        if framing:
+            raise ValueError(
+                f"the server frames each answer itself; do not set {', '.join(framing)}"
+            )
 
     @classmethod
     def of(
@@ -165,46 +196,73 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _handle(self) -> None:
         split = urlsplit(self.path)
+        try:
+            body = self._read_body()
+        except _UnreadableBodyError as refused:
+            self.send_error(400, f"unreadable request body: {refused}")
+            self.close_connection = True
+            return
         request = RecordedRequest(
             method=self.command,
             path=split.path,
             query=parse_qs(split.query, keep_blank_values=True),
             headers=dict(self.headers.items()),
-            body=self._read_body(),
+            body=body,
         )
         response = self.server._record_and_choose(request, self.path)
-        if response.delay:
-            time.sleep(response.delay)
+        if response.delay and self.server._stopping.wait(response.delay):
+            self.close_connection = True
+            return
         self.send_response(response.status, response.reason)
         for name, value in response.headers.items():
             self.send_header(name, value)
         if response.chunks is not None:
             self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            for chunk in response.chunks:
-                if chunk:
-                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
-                    self.wfile.flush()
-            self.wfile.write(b"0\r\n\r\n")
-            return
-        self.send_header("Content-Length", str(len(response.body)))
+        else:
+            self.send_header("Content-Length", str(len(response.body)))
         self.end_headers()
-        if self.command != "HEAD":
+        if self.command == "HEAD":
+            return
+        if response.chunks is None:
             self.wfile.write(response.body)
+            return
+        for chunk in response.chunks:
+            if chunk:
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                self.wfile.flush()
+        self.wfile.write(b"0\r\n\r\n")
+
+    def _read_exactly(self, size: int) -> bytes:
+        data = self.rfile.read(size)
+        if len(data) < size:
+            raise _UnreadableBodyError(f"the body ended after {len(data)} of {size} bytes")
+        return data
 
     def _read_body(self) -> bytes:
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
             parts: list[bytes] = []
             while True:
-                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                line = self.rfile.readline()
+                field_ = line.split(b";")[0].strip()
+                try:
+                    size = int(field_, 16)
+                except ValueError:
+                    raise _UnreadableBodyError(
+                        f"chunk size {field_!r} is not a hex number"
+                    ) from None
                 if size == 0:
                     # Trailers, ended by an empty line
                     while self.rfile.readline() not in (b"\r\n", b"\n", b""):
                         pass
                     return b"".join(parts)
-                parts.append(self.rfile.read(size))
+                parts.append(self._read_exactly(size))
                 self.rfile.readline()
-        return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        length = self.headers.get("Content-Length")
+        if length is None:
+            return b""
+        if not length.strip().isdigit():
+            raise _UnreadableBodyError(f"Content-Length {length!r} is not a number")
+        return self._read_exactly(int(length))
 
     # Names BaseHTTPRequestHandler dispatches on.
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _handle  # noqa: N815
@@ -220,11 +278,17 @@ class ScriptedHTTPServer(ThreadingHTTPServer):
     :func:`scripted_http_server` fixture.
     """
 
+    # Handler threads are daemons, so a server never stopped cannot hold the
+    # interpreter open. ``socketserver`` keeps no daemon thread to join, so the
+    # server keeps its own, and ``stop`` joins them.
     daemon_threads = True
 
     def __init__(self, host: str = "127.0.0.1") -> None:
         super().__init__((host, 0), _Handler)
         self._lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._connections: set[socket.socket] = set()
+        self._handlers: list[threading.Thread] = []
         self._limited: dict[tuple[str, str], list[_Answer]] = {}
         self._standing: dict[tuple[str, str], ScriptedResponse] = {}
         self._requests: list[RecordedRequest] = []
@@ -243,12 +307,57 @@ class ScriptedHTTPServer(ThreadingHTTPServer):
         return self
 
     def stop(self) -> None:
-        """Stop serving and release the port."""
+        """Stop serving, close every connection, and release the port.
+
+        A connection a client still holds open is closed from this end, and
+        an answer still waiting out its ``delay`` is abandoned, so the handler
+        threads end and are joined.
+        """
+        self._stopping.set()
         if self._thread is not None:
             self.shutdown()
             self._thread.join(timeout=5)
             self._thread = None
+        with self._lock:
+            open_now = list(self._connections)
+        for connection in open_now:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # the client closed it first
+        with self._lock:
+            handlers, self._handlers = self._handlers, []
+        for handler in handlers:
+            handler.join(timeout=5)
         self.server_close()
+
+    # -- connections ---------------------------------------------------------
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """Serve the connection on a thread, both tracked so ``stop`` ends them."""
+        handler = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+            name="scripted-http-connection",
+            daemon=True,
+        )
+        with self._lock:
+            self._connections.add(request)
+            self._handlers = [t for t in self._handlers if t.is_alive()]
+            self._handlers.append(handler)
+        handler.start()
+
+    def shutdown_request(self, request: Any) -> None:
+        """Forget the connection as it closes."""
+        with self._lock:
+            self._connections.discard(request)
+        super().shutdown_request(request)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Say nothing when a client goes away mid-answer; report anything else."""
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
 
     def __enter__(self) -> Self:
         return self.start()

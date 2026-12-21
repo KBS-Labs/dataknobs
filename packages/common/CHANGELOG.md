@@ -623,9 +623,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   method and path (status, JSON or raw body, headers, status phrase, delay, or a
   chunked body), as standing answers or for a number of requests, and asserts
   on the requests recorded (method, path, query, headers, body). It runs on its
-  own thread, so it serves synchronous and asynchronous clients alike. Exported
+  own thread, so it serves synchronous and asynchronous clients alike, and
+  stopping it closes the connections clients still hold and joins its threads.
+  Exported
   from `dataknobs_common.testing` with `ScriptedResponse` and `RecordedRequest`;
   the fixture is a pytest11 plugin.
+
 - **`unittest.mock` is banned in the repository's tests** (ruff `TID251`). The
   files that still import it are listed in the root `pyproject.toml`'s
   per-file ignores, each with what it mocks.
