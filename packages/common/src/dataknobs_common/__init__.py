@@ -93,6 +93,10 @@ from dataknobs_common.lifecycle import (
     close_if_owned,
     close_if_owned_sync,
 )
+from dataknobs_common.loop_shutdown import (
+    LoopShutdownHook,
+    at_loop_shutdown,
+)
 from dataknobs_common.bounded_cache import (
     BoundedLRUCache,
 )
@@ -568,6 +572,9 @@ __all__ = [
     "aclose_if_owned",
     "close_if_owned",
     "close_if_owned_sync",
+    # Loop shutdown
+    "LoopShutdownHook",
+    "at_loop_shutdown",
     # Bounded cache
     "BoundedLRUCache",
     # Capabilities

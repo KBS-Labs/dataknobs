@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+
+- **`ConnectionPoolManager` closes a loop's pools as that loop shuts down.**
+  A pool still held when its event loop ended (each `asyncio.run()` call ends
+  its own loop) was never closed, and stayed in the manager. This affects the
+  Postgres, Elasticsearch and S3 backends, which share their pools through it.
+  A loop closed directly with `loop.close()` still cannot close its pools.
+
 ### Changed
 
 - **BREAKING: an Elasticsearch `update` replaces the stored record**, as on the

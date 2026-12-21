@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- **`at_loop_shutdown(callback)`** (`dataknobs_common.loop_shutdown`) runs a
+  coroutine on the running event loop as that loop shuts down, while it is
+  still running, so connections kept per loop can be closed on the loop that
+  owns them. It works with any runner that calls `loop.shutdown_asyncgens()`:
+  `asyncio.run()`, `asyncio.Runner` and pytest-asyncio do. The returned
+  `LoopShutdownHook` can be cancelled from any thread.
+
 ### Fixed
 
 - **The Elasticsearch fixtures keep working after a `pytester` test.** pytester

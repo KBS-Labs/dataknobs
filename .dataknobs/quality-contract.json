@@ -234,7 +234,7 @@
         {
           "path": "packages/data/src",
           "tier": "transitional",
-          "ceiling": 32,
+          "ceiling": 21,
           "reason": "ratchet group"
         },
         {
