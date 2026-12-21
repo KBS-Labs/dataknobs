@@ -91,11 +91,14 @@ class ResourceManager:
         """Initialize the resource manager."""
         self._providers: Dict[str, IResourceProvider] = {}
         self._pools: Dict[str, IResourcePool] = {}
-        self._resources: Dict[str, Any] = {}
+        # Keyed by (owner_id, resource_name): a pair, never a joined string, so
+        # no owner id or resource name can collide with another's.
+        self._resources: Dict[tuple[str, str], Any] = {}
         self._resource_owners: Dict[str, Set[str]] = {}  # resource_name -> owner_ids
         self._lock = threading.RLock()
         self._closed = False
         self._unclosed_providers: Dict[str, str] = {}
+        self._unreleased_resources: Dict[tuple[str, str], str] = {}
 
     @property
     def unclosed_providers(self) -> Mapping[str, str]:
@@ -127,6 +130,36 @@ class ResourceManager:
         """Note that ``name``'s teardown did not complete."""
         with self._lock:
             self._unclosed_providers[name] = reason
+
+    @property
+    def unreleased_resources(self) -> Mapping[tuple[str, str], str]:
+        """Acquired resources a provider failed to take back, to the reason.
+
+        Keyed by ``(owner_id, resource_name)``. Empty is the normal answer.
+
+        Every failed :meth:`release` is recorded, whenever it happens. In
+        flight the failure is also raised, and the callers inside a run catch
+        and log it, so the record is the one place it is kept. At teardown it
+        is recorded and *not* raised: :meth:`close` and :meth:`cleanup` release
+        every resource still held before closing the providers that issued
+        them, a failure there does not stop the rest, and neither method may
+        raise --- both are reachable from ``__exit__`` / ``__aexit__``.
+
+        A resource from a pooled provider (registered with a ``pool_config``)
+        is returned to its pool, and while the pool is open it handles its
+        provider's failure to release one itself --- logged and counted in the
+        pool's metrics --- so it is not recorded here.
+
+        Kept apart from :attr:`unclosed_providers` because the two are
+        independent: a provider can close cleanly after failing to take one
+        resource back, and a resource can be released by a provider whose own
+        close later fails.
+
+        Lifetime-scoped and monotonic, like :attr:`unclosed_providers`. The
+        reason strings are diagnostic and may change; assert on the keys.
+        """
+        with self._lock:
+            return MappingProxyType(dict(self._unreleased_resources))
 
     def register_provider(
         self, name: str, provider: IResourceProvider, pool_config: PoolConfig | None = None
@@ -253,7 +286,7 @@ class ResourceManager:
                 )
 
             # Check if owner already has this resource
-            owner_key = f"{owner_id}:{name}"
+            owner_key = (owner_id, name)
             if owner_key in self._resources:
                 return self._resources[owner_key]
 
@@ -269,7 +302,7 @@ class ResourceManager:
         # Re-acquire lock to track ownership
         with self._lock:
             # Double-check that owner doesn't have resource (race condition check)
-            owner_key = f"{owner_id}:{name}"
+            owner_key = (owner_id, name)
             if owner_key in self._resources:
                 # Another thread already acquired for this owner, release the extra
                 if has_pool:
@@ -289,46 +322,78 @@ class ResourceManager:
     def release(self, name: str, owner_id: str) -> None:
         """Release a resource.
 
+        The owner stops holding the resource whether or not its provider
+        takes it back: the tracking entry is dropped before the provider is
+        asked, so a failed release cannot leave the owner "holding" a handle
+        its provider was already told to reclaim --- which :meth:`acquire`
+        would then hand out again, and teardown would release a second time.
+        A failure is recorded in :attr:`unreleased_resources`, then raised.
+
         Args:
             name: Resource name.
             owner_id: ID of the owner.
+
+        Raises:
+            Exception: Whatever the pool's or provider's ``release`` raised,
+                unchanged.
         """
         with self._lock:
-            owner_key = f"{owner_id}:{name}"
+            owner_key = (owner_id, name)
 
             if owner_key not in self._resources:
                 return  # Resource not acquired or already released
 
-            resource = self._resources[owner_key]
-
-            # Release to pool or provider
-            if name in self._pools:
-                self._pools[name].release(resource)
-            elif name in self._providers:
-                self._providers[name].release(resource)
-
-            # Clean up tracking
-            del self._resources[owner_key]
+            resource = self._resources.pop(owner_key)
             if name in self._resource_owners:
                 self._resource_owners[name].discard(owner_id)
+
+            try:
+                if name in self._pools:
+                    self._pools[name].release(resource)
+                elif name in self._providers:
+                    self._providers[name].release(resource)
+            except Exception as e:
+                self._unreleased_resources[owner_key] = f"release() raised: {e}"
+                raise
+
+    def _owned_resource_names(self, owner_id: str) -> list[str]:
+        """Names of the resources ``owner_id`` holds.
+
+        Read from ``_resource_owners``, which maps each name to its owners,
+        so an owner is matched exactly. Owner ids are built from state names,
+        which may contain ``":"``; matching them by prefix would claim the
+        resources of every owner whose id extends this one.
+        """
+        with self._lock:
+            return [name for name, owners in self._resource_owners.items() if owner_id in owners]
 
     def release_all(self, owner_id: str) -> None:
         """Release all resources owned by an owner.
 
+        Every resource is attempted: one whose release fails does not stop
+        the rest from being handed back.
+
         Args:
             owner_id: ID of the owner.
-        """
-        with self._lock:
-            # Find all resources owned by this owner
-            owner_resources = []
-            for key in list(self._resources.keys()):
-                if key.startswith(f"{owner_id}:"):
-                    resource_name = key.split(":", 1)[1]
-                    owner_resources.append(resource_name)
 
-            # Release them all
-            for resource_name in owner_resources:
-                self.release(resource_name, owner_id)
+        Raises:
+            ExceptionGroup: If any release failed, holding every failure, each
+                with a note naming the resource. Raised after all of them have
+                been attempted, and every one of them has left tracking.
+        """
+        failures: list[Exception] = []
+        with self._lock:
+            for resource_name in self._owned_resource_names(owner_id):
+                try:
+                    self.release(resource_name, owner_id)
+                except Exception as e:
+                    e.add_note(f"releasing resource {resource_name!r} for owner {owner_id!r}")
+                    failures.append(e)
+        if failures:
+            raise ExceptionGroup(
+                f"{len(failures)} resource(s) held by {owner_id!r} failed to release",
+                failures,
+            )
 
     def get_resource(self, name: str, owner_id: str) -> Any | None:
         """Get an acquired resource.
@@ -340,7 +405,7 @@ class ResourceManager:
         Returns:
             The resource if acquired, None otherwise.
         """
-        owner_key = f"{owner_id}:{name}"
+        owner_key = (owner_id, name)
         return self._resources.get(owner_key)
 
     def has_resource(self, name: str, owner_id: str) -> bool:
@@ -353,7 +418,7 @@ class ResourceManager:
         Returns:
             True if the owner has the resource.
         """
-        owner_key = f"{owner_id}:{name}"
+        owner_key = (owner_id, name)
         return owner_key in self._resources
 
     def validate_resource(self, name: str) -> bool:
@@ -502,11 +567,24 @@ class ResourceManager:
         Ordering is load-bearing: resources are released *before* providers
         are closed, since releasing hands them back to the provider that
         issued them.
+
+        Each release is isolated, as each provider's close is: one that
+        raises is recorded in :attr:`unreleased_resources` (by :meth:`release`)
+        and the sweep goes on, so the rest are still released, the pools still
+        closed, and the caller still reaches the providers.
         """
         with self._lock:
-            # Release all acquired resources
-            for owner_id in {key.split(":")[0] for key in self._resources.keys()}:
-                self.release_all(owner_id)
+            held = [
+                (owner_id, name)
+                for name, owners in self._resource_owners.items()
+                for owner_id in owners
+            ]
+            for owner_id, name in held:
+                try:
+                    self.release(name, owner_id)
+                except Exception as e:
+                    # Already recorded by `release`; logged here, not raised.
+                    logger.error("Error releasing %s held by %s: %s", name, owner_id, e)
 
             # Close all pools
             for pool in self._pools.values():
@@ -520,8 +598,9 @@ class ResourceManager:
         Use :meth:`cleanup` from async code — it does everything this does
         and additionally awaits providers whose cleanup is a coroutine.
 
-        Never raises: a provider that fails teardown is recorded in
-        :attr:`unclosed_providers` and the remaining providers are still
+        Never raises: a resource whose release fails is recorded in
+        :attr:`unreleased_resources`, a provider that fails teardown in
+        :attr:`unclosed_providers`, and the rest are still released and
         closed. This method is reachable from ``__exit__``, where propagating
         would replace whatever the ``with`` body was raising.
         """

@@ -525,6 +525,38 @@ print(f"Database is used by: {owners}")
 manager.release_all("state_123")
 ```
 
+### When a release fails
+
+A provider's `release` can raise — a connection already gone, a handle the
+provider no longer recognises. The manager treats the resource as handed back
+either way:
+
+- **`release(name, owner_id)`** drops the owner's tracking entry, then asks the
+  provider. The provider's exception reaches the caller unchanged, but the
+  owner no longer holds the resource, so `acquire` will not hand it out again
+  and teardown will not release it a second time. The failure is also
+  recorded in `unreleased_resources`.
+- **`release_all(owner_id)`** attempts every resource the owner holds, so one
+  failure does not strand the rest. If any failed it then raises an
+  `ExceptionGroup` holding each failure, with a note naming the resource.
+
+```python
+try:
+    manager.release_all("state_123")
+except* ConnectionError as group:
+    for error in group.exceptions:
+        logger.warning("release failed: %s (%s)", error, error.__notes__)
+```
+
+An owner is matched exactly. Owner ids are often built from state names, which
+may contain `":"`, and `release_all("o")` leaves the resources of an owner named
+`"o:x"` alone.
+
+Inside a run, the engine catches a failed release, logs it and goes on. At
+teardown a failed release is recorded, not raised. Either way it is in
+`unreleased_resources` — see
+[Checking what teardown could not finish](#checking-what-teardown-could-not-finish).
+
 ## Custom Resources
 
 Create custom resources by implementing the IResourceProvider interface:
@@ -775,6 +807,31 @@ Two things are easy to get wrong about it:
 
 The reason strings are diagnostic and may change. Assert on the keys.
 
+### Resources a provider could not take back
+
+`unreleased_resources` records every release whose provider raised, keyed by
+`(owner_id, resource_name)` — during a run, where the engine logs it and goes
+on, and at teardown:
+
+```python
+manager.close()
+
+assert not manager.unreleased_resources    # every release succeeded
+assert not manager.unclosed_providers      # every provider closed
+```
+
+Teardown hands back every resource still held before it closes the providers
+that issued them. A failed release does not stop it: the other resources are
+still released and every provider is still closed, and neither `close()` nor
+`cleanup()` raises. The record is kept apart from `unclosed_providers` because
+the two are independent — a provider can close cleanly after failing to take
+one resource back. It is monotonic over the manager's life in the same way,
+and its reason strings are likewise diagnostic.
+
+A provider registered with a pool is the exception while the pool is open: its
+resources go back to the pool, which logs a failure to release one and counts
+it in the pool's metrics, so nothing reaches this record.
+
 ### From the FSM you actually hold
 
 A consumer holds a `SimpleFSM`, an `AdvancedFSM` or an `AsyncSimpleFSM`, not a
@@ -789,11 +846,16 @@ with AdvancedFSM(config) as fsm:              # or SimpleFSM(config)
     ...
 
 assert not fsm.unclosed_providers             # nothing was left open
+assert not fsm.unreleased_resources           # every release succeeded
 ```
 
-All three methods are synchronous, including on `AsyncSimpleFSM`: registering
-and listing touch only the manager's own registry, and the record is read
-after teardown has finished.
+All of it is synchronous, including on `AsyncSimpleFSM`: registering and
+listing touch only the manager's own registry, and the records are read after
+teardown has finished.
+
+The manager is the built FSM's own on all three classes, so a resource the
+configuration declares is built once, when the FSM is built, and closed with
+the FSM.
 
 The three *answers* differ, though, because their teardown paths do:
 

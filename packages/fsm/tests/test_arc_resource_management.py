@@ -133,7 +133,7 @@ class TestResourceManager:
 
         assert resource == "resource_test_1"
         assert provider.acquired_count == 1
-        assert "owner1:database" in manager._resources
+        assert manager.has_resource("database", "owner1")
         assert "owner1" in manager._resource_owners["database"]
 
     def test_acquire_same_resource_same_owner(self):
@@ -176,7 +176,7 @@ class TestResourceManager:
         manager.release("database", "owner1")
 
         assert provider.released_count == 1
-        assert "owner1:database" not in manager._resources
+        assert not manager.has_resource("database", "owner1")
         assert "owner1" not in manager._resource_owners.get("database", set())
 
     def test_release_not_acquired_resource(self):
@@ -436,7 +436,7 @@ class TestResourcePoolIntegration:
         resource = manager.acquire("database", "owner1", timeout=1.0)
 
         assert resource is not None
-        assert "owner1:database" in manager._resources
+        assert manager.has_resource("database", "owner1")
 
     def test_pool_timeout(self):
         """Test timeout when acquiring from exhausted pool."""
@@ -488,14 +488,14 @@ class TestResourceFailureHandling:
             manager.acquire("database", "owner1")
 
         # No resources should be tracked
-        assert "owner1:database" not in manager._resources
+        assert not manager.has_resource("database", "owner1")
 
     def test_cleanup_on_release_error(self):
-        """A provider's failed release propagates, and the resource stays tracked.
+        """A provider's failed release propagates, and the owner stops holding it.
 
-        The manager does not catch the provider's exception, so the entry it
-        would have removed after the release is still there: the owner still
-        holds the resource, and closing the manager releases it again.
+        The provider was asked to take the resource back, so the manager drops
+        its entry either way: it must not hand the same handle to this owner
+        again, nor release it a second time when the manager closes.
         """
 
         class ReleaseFails(CountingResourceProvider):
@@ -514,7 +514,10 @@ class TestResourceFailureHandling:
             manager.release("database", "owner1")
 
         assert provider.release_attempts == 1
-        assert manager.has_resource("database", "owner1")
+        assert not manager.has_resource("database", "owner1")
+
+        manager.close()
+        assert provider.release_attempts == 1, "teardown released it a second time"
 
     def test_cascading_cleanup(self):
         """Test cascading cleanup when closing manager."""

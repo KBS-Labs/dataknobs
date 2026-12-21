@@ -293,7 +293,6 @@ from typing import Any, Self
 from dataknobs_common.callbacks import run_callback_off_loop
 from dataknobs_data import Record
 
-from ..config.builder import FSMBuilder
 from ..core.context_factory import ContextFactory
 from ..core.data_modes import DataHandlingMode
 from ..core.result_formatter import ResultFormatter
@@ -541,50 +540,29 @@ class AsyncSimpleFSM(ResourceSurface):
         self._fsm = build_fsm(config, custom_functions)
         self._config = self._fsm.config
 
-        # Initialize resource manager
-        self._resource_manager = ResourceManager()
+        # The built FSM's own manager: building registered every configured
+        # resource there, so a second manager would build each one again ---
+        # and run and close only the copy, leaving the first open.
+        if self._fsm.resource_manager is None:
+            self._fsm.resource_manager = ResourceManager()
+        self._resource_manager = self._fsm.resource_manager
         self._setup_resources()
 
         # Create async execution engine
         self._async_engine = AsyncExecutionEngine(self._fsm)
 
     def _setup_resources(self) -> None:
-        """Set up resources from configuration."""
-        # Register resources from config
-        if hasattr(self._config, "resources"):
-            for resource_config in self._config.resources:
-                try:
-                    resource = self._create_resource_provider(resource_config)
-                    self._resource_manager.register_provider(resource_config.name, resource)
-                except Exception as e:
-                    # Continue, but surface the failure — a silently-dropped
-                    # resource later fails with an opaque "Unknown resource"
-                    # when a state tries to acquire it.
-                    logger.warning(
-                        "Failed to register resource '%s': %s",
-                        getattr(resource_config, "name", "?"),
-                        e,
-                    )
+        """Register the resources passed to the constructor.
 
-        # Register additional resources passed to constructor
+        The configuration's own resources are already registered: building
+        the FSM did that, with the manager this instance now uses.
+        """
         for name, resource_config in self._resources.items():
             try:
                 # Use ResourceManager factory method
                 self._resource_manager.register_from_dict(name, resource_config)
             except Exception as e:
                 logger.warning("Failed to register resource '%s': %s", name, e)
-
-    def _create_resource_provider(self, resource_config: Any) -> Any:
-        """Create a resource provider from ResourceConfig.
-
-        Typed loosely on purpose: ``FSMBuilder._create_resource`` accepts the
-        several config shapes the loader produces and returns whichever
-        provider class matches, so naming one narrows a contract this method
-        only forwards.
-        """
-        # Use the same logic as FSMBuilder
-        builder = FSMBuilder()
-        return builder._create_resource(resource_config)
 
     async def process(self, data: dict[str, Any] | Record) -> dict[str, Any]:
         """Process a single record through the FSM asynchronously.

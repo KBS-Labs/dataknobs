@@ -1610,6 +1610,15 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             return
         try:
             resource_manager.release_all(owner_id)
+        except ExceptionGroup as group:
+            # One line per resource: the group's own message only counts them.
+            for error in group.exceptions:
+                logger.warning(
+                    "Failed to release a resource of owner '%s': %s (%s)",
+                    owner_id,
+                    error,
+                    "; ".join(getattr(error, "__notes__", ())),
+                )
         except Exception as e:
             logger.warning("Failed to release resources for owner '%s': %s", owner_id, e)
 

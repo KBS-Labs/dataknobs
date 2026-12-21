@@ -150,11 +150,7 @@ class TestAdvancedFSMResourceManagement:
 
         advanced_fsm.register_resource("test_db", resource_config)
 
-        # Verify resource was registered (exact verification depends on manager)
-        # The resource should be available through the resource manager
-        assert "test_db" in advanced_fsm._resource_manager._resources or hasattr(
-            advanced_fsm._resource_manager, "get_resource"
-        )
+        assert "test_db" in advanced_fsm.get_resources()
 
     def test_register_multiple_resources(self, advanced_fsm):
         """Test registering multiple resources."""

@@ -446,13 +446,14 @@ with SimpleFSM("workflow.yaml") as fsm:
     result = fsm.process({"value": 10})
 
 assert not fsm.unclosed_providers
+assert not fsm.unreleased_resources
 ```
 
 `register_resource` takes a provider instance or a config dict.
-`unclosed_providers` is empty unless a provider's teardown raised. See
-[the resources guide](../guides/resources.md)
+`unclosed_providers` is empty unless a provider's teardown raised, and
+`unreleased_resources` unless a provider failed to take a resource back. See [the resources guide](../guides/resources.md)
 for the provider contract, the teardown naming convention, and what
-`unclosed_providers` records.
+the two records hold.
 
 ## Error Handling
 
