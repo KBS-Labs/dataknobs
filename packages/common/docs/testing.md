@@ -1145,9 +1145,10 @@ parameter), `headers`, `body` (with any chunked encoding removed) and `.json()`.
 ### Mocks are refused in tests
 
 `unittest.mock` is banned by ruff's `TID251` (the `banned-api` table in the
-root `pyproject.toml`). The files that still import it are listed in that
-file's per-file ignores, each saying what it mocks, and leave the list as they
-move onto a real construct.
+root `pyproject.toml`), with no per-file exception. A dependency that cannot
+run where the suite runs takes a per-line `# noqa: TID251` beside a comment
+saying why — the one in the tree substitutes Windows' `msvcrt` in a
+Windows-only test.
 
 ---
 

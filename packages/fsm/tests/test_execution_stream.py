@@ -1,13 +1,25 @@
 """Tests for stream execution module."""
 
-import time
-from unittest.mock import Mock, patch
-import pytest
-
 from dataknobs_fsm.execution.stream import StreamExecutor, StreamPipeline, StreamProgress
 from dataknobs_fsm.core.fsm import FSM
 from dataknobs_fsm.core.network import StateNetwork
-from dataknobs_fsm.streaming.core import StreamChunk, StreamConfig
+from dataknobs_fsm.streaming.core import (
+    MemoryStreamSink,
+    MemoryStreamSource,
+    StreamChunk,
+    StreamConfig,
+)
+import pytest
+
+
+class SteppedClock:
+    """A clock that reads what it was last set to, for ``StreamProgress(clock=...)``."""
+
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
 
 
 class TestStreamProgress:
@@ -21,52 +33,50 @@ class TestStreamProgress:
         assert progress.bytes_processed == 0
         assert len(progress.errors) == 0
         assert progress.start_time > 0
-        assert progress.last_chunk_time > 0
+        assert progress.last_chunk_time == progress.start_time
+
+    def test_times_default_from_the_clock(self):
+        """Both times not given are the clock's reading at construction."""
+        progress = StreamProgress(clock=SteppedClock(1000.0))
+
+        assert progress.start_time == 1000.0
+        assert progress.last_chunk_time == 1000.0
 
     def test_elapsed_time(self):
-        """Test elapsed time calculation."""
-        progress = StreamProgress()
-        progress.start_time = time.time() - 5.0  # 5 seconds ago
+        """Elapsed time is the clock's reading less the start."""
+        clock = SteppedClock(1000.0)
+        progress = StreamProgress(clock=clock)
+        clock.now = 1005.0
 
-        elapsed = progress.elapsed_time
-        assert 4.9 < elapsed < 5.1  # Allow for small timing variations
+        assert progress.elapsed_time == 5.0
 
     def test_chunks_per_second_zero_elapsed(self):
-        """Test chunks per second with zero elapsed time."""
-        progress = StreamProgress()
-        progress.start_time = time.time()
-        progress.chunks_processed = 10
+        """With no time elapsed the rate is zero, not a division by zero."""
+        progress = StreamProgress(chunks_processed=10, clock=SteppedClock())
 
-        # When elapsed time is effectively 0, should return 0
-        with patch("time.time", return_value=progress.start_time):
-            assert progress.chunks_per_second == 0.0
+        assert progress.chunks_per_second == 0.0
 
     def test_chunks_per_second_normal(self):
         """Test chunks per second calculation."""
-        progress = StreamProgress()
-        progress.start_time = time.time() - 10.0  # 10 seconds ago
-        progress.chunks_processed = 100
+        clock = SteppedClock(1000.0)
+        progress = StreamProgress(chunks_processed=100, clock=clock)
+        clock.now = 1010.0
 
-        cps = progress.chunks_per_second
-        assert 9.9 < cps < 10.1  # Should be ~10 chunks/second
+        assert progress.chunks_per_second == 10.0
 
     def test_records_per_second_zero_elapsed(self):
-        """Test records per second with zero elapsed time."""
-        progress = StreamProgress()
-        progress.start_time = time.time()
-        progress.records_processed = 50
+        """With no time elapsed the rate is zero, not a division by zero."""
+        progress = StreamProgress(records_processed=50, clock=SteppedClock())
 
-        with patch("time.time", return_value=progress.start_time):
-            assert progress.records_per_second == 0.0
+        assert progress.records_per_second == 0.0
 
     def test_records_per_second_normal(self):
         """Test records per second calculation."""
-        progress = StreamProgress()
-        progress.start_time = time.time() - 5.0  # 5 seconds ago
-        progress.records_processed = 250
+        clock = SteppedClock(1000.0)
+        progress = StreamProgress(records_processed=250, clock=clock)
+        clock.now = 1005.0
 
-        rps = progress.records_per_second
-        assert 49.0 < rps < 51.0  # Should be ~50 records/second
+        assert progress.records_per_second == 50.0
 
     def test_error_tracking(self):
         """Test error tracking in progress."""
@@ -89,19 +99,18 @@ class TestStreamPipeline:
 
     def test_pipeline_initialization(self):
         """Test StreamPipeline initialization."""
-        mock_source = Mock()
-        mock_sink = Mock()
+        source = MemoryStreamSource([])
+        sink = MemoryStreamSink()
 
-        pipeline = StreamPipeline(source=mock_source, sink=mock_sink)
+        pipeline = StreamPipeline(source=source, sink=sink)
 
-        assert pipeline.source == mock_source
-        assert pipeline.sink == mock_sink
+        assert pipeline.source is source
+        assert pipeline.sink is sink
         assert len(pipeline.transformations) == 0
         assert len(pipeline.chunk_processors) == 0
 
     def test_pipeline_with_transformations(self):
         """Test pipeline with transformations."""
-        mock_source = Mock()
 
         def transform1(x):
             return x * 2
@@ -109,11 +118,18 @@ class TestStreamPipeline:
         def transform2(x):
             return x + 1
 
-        pipeline = StreamPipeline(source=mock_source, transformations=[transform1, transform2])
+        pipeline = StreamPipeline(
+            source=MemoryStreamSource([]), transformations=[transform1, transform2]
+        )
 
         assert len(pipeline.transformations) == 2
         assert pipeline.transformations[0] == transform1
         assert pipeline.transformations[1] == transform2
+
+
+def _records(*values: int) -> list[dict[str, int]]:
+    """Records the FSM can run: a record is a mapping, not a bare value."""
+    return [{"value": value} for value in values]
 
 
 class TestStreamExecutor:
@@ -172,96 +188,81 @@ class TestStreamExecutor:
 
     def test_executor_with_progress_callback(self, simple_fsm):
         """Test executor with progress callback."""
-        callback = Mock()
+
+        def callback(progress):
+            pass
+
         executor = StreamExecutor(fsm=simple_fsm, progress_callback=callback)
 
-        assert executor.progress_callback == callback
+        assert executor.progress_callback is callback
 
     def test_execute_stream_basic(self, simple_fsm, stream_config):
-        """Test basic stream execution."""
+        """Every record runs through the FSM and reaches the sink."""
         executor = StreamExecutor(fsm=simple_fsm, stream_config=stream_config)
+        sink = MemoryStreamSink()
+        records = _records(1, 2, 3, 4, 5, 6)
 
-        # Mock pipeline
-        mock_source = Mock()
-        mock_sink = Mock()
-
-        # Configure source to return chunks then None
-        chunk1 = StreamChunk(data=[1, 2, 3], chunk_id=0)
-        chunk2 = StreamChunk(data=[4, 5, 6], chunk_id=1)
-        mock_source.read_chunk.side_effect = [chunk1, chunk2, None]
-
-        pipeline = StreamPipeline(source=mock_source, sink=mock_sink)
-
-        # Mock engine execution
-        with patch.object(executor.engine, "execute", return_value=(True, "result")):
-            result = executor.execute_stream(pipeline)
-
-        # Verify results
-        assert "total_processed" in result
-        assert "successful" in result
-        assert result["chunks_processed"] == 2
-        assert result["total_processed"] == 6
-
-    def test_execute_stream_with_transformations(self, simple_fsm):
-        """Test stream execution with transformations."""
-        executor = StreamExecutor(fsm=simple_fsm)
-
-        # Mock pipeline with transformations
-        mock_source = Mock()
-        mock_sink = Mock()
-
-        # Transformation functions
-        transform_calls = []
-
-        def transform1(data):
-            transform_calls.append(("transform1", data))
-            return data * 2
-
-        def transform2(data):
-            transform_calls.append(("transform2", data))
-            return data + 1
-
-        pipeline = StreamPipeline(
-            source=mock_source, sink=mock_sink, transformations=[transform1, transform2]
+        result = executor.execute_stream(
+            StreamPipeline(source=MemoryStreamSource(records, chunk_size=3), sink=sink)
         )
 
-        # Configure source
-        chunk = StreamChunk(data=[1, 2], chunk_id=0)
-        mock_source.read_chunk.side_effect = [chunk, None]
+        assert result["chunks_processed"] == 2
+        assert result["total_processed"] == 6
+        assert result["successful"] == 6
+        assert result["failed"] == 0
+        assert sink.records == records
 
-        # Mock engine execution
-        with patch.object(executor.engine, "execute", return_value=(True, "result")):
-            executor.execute_stream(pipeline)
+    def test_execute_stream_with_transformations(self, simple_fsm):
+        """Each transformation runs on each record, in order, before the FSM."""
+        executor = StreamExecutor(fsm=simple_fsm)
+        sink = MemoryStreamSink()
+        transform_calls = []
 
-        # Verify transformations were applied
-        assert len(transform_calls) == 4  # 2 transforms x 2 records
+        def transform1(record):
+            transform_calls.append(("transform1", record["value"]))
+            return {"value": record["value"] * 2}
+
+        def transform2(record):
+            transform_calls.append(("transform2", record["value"]))
+            return {"value": record["value"] + 1}
+
+        result = executor.execute_stream(
+            StreamPipeline(
+                source=MemoryStreamSource(_records(1, 2)),
+                sink=sink,
+                transformations=[transform1, transform2],
+            )
+        )
+
+        assert transform_calls == [
+            ("transform1", 1),
+            ("transform2", 2),
+            ("transform1", 2),
+            ("transform2", 4),
+        ]
+        assert result["successful"] == 2
+        assert sink.records == _records(3, 5)
 
     def test_execute_stream_with_chunk_processors(self, simple_fsm):
-        """Test stream execution with chunk processors."""
+        """Each chunk passes through the chunk processors before its records run."""
         executor = StreamExecutor(fsm=simple_fsm)
-
-        mock_source = Mock()
         processor_calls = []
 
-        def chunk_processor(chunk):
+        def chunk_processor(chunk: StreamChunk) -> StreamChunk:
             processor_calls.append(chunk.chunk_id)
             return chunk
 
-        pipeline = StreamPipeline(source=mock_source, chunk_processors=[chunk_processor])
+        executor.execute_stream(
+            StreamPipeline(
+                source=MemoryStreamSource(_records(1, 2, 3, 4), chunk_size=2),
+                chunk_processors=[chunk_processor],
+            )
+        )
 
-        # Configure source
-        chunk1 = StreamChunk(data=[1, 2], chunk_id=0)
-        chunk2 = StreamChunk(data=[3, 4], chunk_id=1)
-        mock_source.read_chunk.side_effect = [chunk1, chunk2, None]
-
-        with patch.object(executor.engine, "execute", return_value=(True, "result")):
-            executor.execute_stream(pipeline)
-
-        # Verify chunk processors were called
-        assert processor_calls == [0, 1]
+        assert processor_calls == ["chunk_0", "chunk_1"]
 
     def test_execute_stream_with_progress_callback(self, simple_fsm):
-        """Test stream execution with progress callback."""
+        """The callback hears the running totals once per chunk."""
         progress_updates = []
 
         def progress_callback(progress):
@@ -271,23 +272,14 @@ class TestStreamExecutor:
 
         executor = StreamExecutor(fsm=simple_fsm, progress_callback=progress_callback)
 
-        mock_source = Mock()
-        mock_source.read_chunk.side_effect = [
-            StreamChunk(data=[1, 2], chunk_id=0),
-            StreamChunk(data=[3, 4], chunk_id=1),
-            None,
+        executor.execute_stream(
+            StreamPipeline(source=MemoryStreamSource(_records(1, 2, 3, 4), chunk_size=2))
+        )
+
+        assert progress_updates == [
+            {"chunks": 1, "records": 2},
+            {"chunks": 2, "records": 4},
         ]
-
-        pipeline = StreamPipeline(source=mock_source)
-
-        with patch.object(executor.engine, "execute", return_value=(True, "result")):
-            executor.execute_stream(pipeline)
-
-        # Verify progress was reported
-        assert len(progress_updates) > 0
-        # Verify progress was reported
-        # Just check that we got some updates
-        assert len(progress_updates) >= 2  # At least 2 chunks worth of updates
 
     def test_should_apply_backpressure_disabled(self, simple_fsm):
         """Test backpressure check when disabled."""

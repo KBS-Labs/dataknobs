@@ -11,7 +11,6 @@ import pytest
 import threading
 import time
 from contextlib import contextmanager
-from unittest.mock import Mock
 from typing import Any
 
 from dataknobs_fsm.resources.manager import ResourceManager
@@ -21,12 +20,12 @@ from dataknobs_fsm.resources.base import (
     ResourceMetrics,
 )
 from dataknobs_fsm.resources.pool import ResourcePool, PoolConfig
+from dataknobs_fsm.resources.properties import PropertiesResource
 from dataknobs_fsm.functions.base import ResourceError
 
 
-# Create a real test resource provider
-class MockResourceProvider:
-    """A simple resource provider for testing."""
+class CountingResourceProvider:
+    """A resource provider that counts what it hands out and takes back."""
 
     def __init__(self, name: str = "test"):
         self.name = name
@@ -84,7 +83,7 @@ class TestResourceManager:
     def test_register_provider(self):
         """Test registering a resource provider."""
         manager = ResourceManager()
-        provider = MockResourceProvider("db")
+        provider = CountingResourceProvider("db")
 
         manager.register_provider("database", provider)
 
@@ -94,7 +93,7 @@ class TestResourceManager:
     def test_register_provider_with_pool(self):
         """Test registering a provider with a pool."""
         manager = ResourceManager()
-        provider = MockResourceProvider("pooled")
+        provider = CountingResourceProvider("pooled")
         pool_config = PoolConfig(min_size=2, max_size=5)
 
         manager.register_provider("pooled_resource", provider, pool_config)
@@ -106,8 +105,8 @@ class TestResourceManager:
     def test_register_duplicate_provider(self):
         """Test registering duplicate provider raises error."""
         manager = ResourceManager()
-        provider1 = MockResourceProvider("p1")
-        provider2 = MockResourceProvider("p2")
+        provider1 = CountingResourceProvider("p1")
+        provider2 = CountingResourceProvider("p2")
 
         manager.register_provider("resource", provider1)
 
@@ -117,7 +116,7 @@ class TestResourceManager:
     def test_unregister_provider(self):
         """Test unregistering a provider."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
 
         manager.register_provider("resource", provider)
         manager.unregister_provider("resource")
@@ -127,7 +126,7 @@ class TestResourceManager:
     def test_acquire_resource(self):
         """Test acquiring a resource."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         resource = manager.acquire("database", "owner1")
@@ -140,7 +139,7 @@ class TestResourceManager:
     def test_acquire_same_resource_same_owner(self):
         """Test acquiring same resource by same owner returns cached."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         resource1 = manager.acquire("database", "owner1")
@@ -159,7 +158,7 @@ class TestResourceManager:
     def test_acquire_closed_manager(self):
         """Test acquiring from closed manager raises error."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("resource", provider)
 
         manager._closed = True
@@ -170,7 +169,7 @@ class TestResourceManager:
     def test_release_resource(self):
         """Test releasing a resource."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         manager.acquire("database", "owner1")
@@ -183,7 +182,7 @@ class TestResourceManager:
     def test_release_not_acquired_resource(self):
         """Test releasing not acquired resource is no-op."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         # Should not raise
@@ -194,8 +193,8 @@ class TestResourceManager:
     def test_release_all_owner_resources(self):
         """Test releasing all resources for an owner."""
         manager = ResourceManager()
-        provider1 = MockResourceProvider("db")
-        provider2 = MockResourceProvider("cache")
+        provider1 = CountingResourceProvider("db")
+        provider2 = CountingResourceProvider("cache")
 
         manager.register_provider("database", provider1)
         manager.register_provider("cache", provider2)
@@ -214,7 +213,7 @@ class TestResourceManager:
     def test_get_resource(self):
         """Test getting an acquired resource."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         resource = manager.acquire("database", "owner1")
@@ -225,7 +224,7 @@ class TestResourceManager:
     def test_get_not_acquired_resource(self):
         """Test getting not acquired resource returns None."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         retrieved = manager.get_resource("database", "owner1")
@@ -235,7 +234,7 @@ class TestResourceManager:
     def test_has_resource(self):
         """Test checking if owner has resource."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         assert not manager.has_resource("database", "owner1")
@@ -247,7 +246,7 @@ class TestResourceManager:
     def test_get_resource_status(self):
         """Test getting resource status."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         status = manager.get_resource_status("database")
@@ -259,8 +258,8 @@ class TestResourceManager:
     def test_get_all_resources(self):
         """Test getting all resources."""
         manager = ResourceManager()
-        provider1 = MockResourceProvider("db")
-        provider2 = MockResourceProvider("cache")
+        provider1 = CountingResourceProvider("db")
+        provider2 = CountingResourceProvider("cache")
 
         manager.register_provider("database", provider1)
         manager.register_provider("cache", provider2)
@@ -273,7 +272,7 @@ class TestResourceManager:
     def test_close_manager(self):
         """Test closing resource manager."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         manager.acquire("database", "owner1")
@@ -291,7 +290,7 @@ class TestResourceOwnership:
     def test_multiple_owners_different_resources(self):
         """Test multiple owners acquiring different resources."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         resource1 = manager.acquire("database", "owner1")
@@ -304,7 +303,7 @@ class TestResourceOwnership:
     def test_owner_tracking_cleanup(self):
         """Test owner tracking is cleaned up on release."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         manager.acquire("database", "owner1")
@@ -318,7 +317,7 @@ class TestResourceOwnership:
     def test_get_resource_owners(self):
         """Test getting all owners of a resource."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         manager.acquire("database", "owner1")
@@ -336,7 +335,7 @@ class TestResourceContention:
     def test_concurrent_acquire_different_owners(self):
         """Test concurrent acquisition by different owners."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         results = {}
@@ -368,7 +367,7 @@ class TestResourceContention:
     def test_concurrent_acquire_same_owner(self):
         """Test concurrent acquisition by same owner."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         results = []
@@ -395,7 +394,7 @@ class TestResourceContention:
     def test_concurrent_release(self):
         """Test concurrent release operations."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         # Acquire resources for multiple owners
@@ -426,7 +425,7 @@ class TestResourcePoolIntegration:
     def test_acquire_from_pool(self):
         """Test acquiring resource from pool."""
         manager = ResourceManager()
-        provider = MockResourceProvider("pooled")
+        provider = CountingResourceProvider("pooled")
         pool_config = PoolConfig(min_size=2, max_size=5)
 
         manager.register_provider("database", provider, pool_config)
@@ -442,7 +441,7 @@ class TestResourcePoolIntegration:
     def test_pool_timeout(self):
         """Test timeout when acquiring from exhausted pool."""
         manager = ResourceManager()
-        provider = MockResourceProvider("pooled")
+        provider = CountingResourceProvider("pooled")
         pool_config = PoolConfig(min_size=1, max_size=1)  # Very small pool
 
         manager.register_provider("database", provider, pool_config)
@@ -459,7 +458,7 @@ class TestResourcePoolIntegration:
     def test_release_to_pool(self):
         """Test releasing resource back to pool."""
         manager = ResourceManager()
-        provider = MockResourceProvider("pooled")
+        provider = CountingResourceProvider("pooled")
         pool_config = PoolConfig(min_size=1, max_size=2)
 
         manager.register_provider("database", provider, pool_config)
@@ -480,35 +479,42 @@ class TestResourceFailureHandling:
     def test_cleanup_on_provider_error(self):
         """Test cleanup when provider raises error."""
         manager = ResourceManager()
-        provider = Mock(spec=MockResourceProvider)
-        provider.acquire.side_effect = Exception("Provider error")
+        # A real provider with no room: it refuses every acquisition.
+        provider = PropertiesResource("database", max_instances=0)
 
         manager.register_provider("database", provider)
 
-        with pytest.raises(Exception, match="Provider error"):
+        with pytest.raises(ResourceError, match=r"Maximum instances \(0\) exceeded"):
             manager.acquire("database", "owner1")
 
         # No resources should be tracked
         assert "owner1:database" not in manager._resources
 
     def test_cleanup_on_release_error(self):
-        """Test cleanup continues even if release fails."""
+        """A provider's failed release propagates, and the resource stays tracked.
+
+        The manager does not catch the provider's exception, so the entry it
+        would have removed after the release is still there: the owner still
+        holds the resource, and closing the manager releases it again.
+        """
+
+        class ReleaseFails(CountingResourceProvider):
+            def release(self, resource: Any) -> None:
+                self.release_attempts += 1
+                raise RuntimeError("Release error")
+
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = ReleaseFails("test")
+        provider.release_attempts = 0
         manager.register_provider("database", provider)
 
         manager.acquire("database", "owner1")
 
-        # Mock release to fail
-        provider.release = Mock(side_effect=Exception("Release error"))
-
-        # The release method doesn't catch provider exceptions, it will propagate
-        # But resources should still be cleaned from tracking
-        with pytest.raises(Exception, match="Release error"):
+        with pytest.raises(RuntimeError, match="Release error"):
             manager.release("database", "owner1")
 
-        # Check that the mock was called
-        assert provider.release.called
+        assert provider.release_attempts == 1
+        assert manager.has_resource("database", "owner1")
 
     def test_cascading_cleanup(self):
         """Test cascading cleanup when closing manager."""
@@ -517,7 +523,7 @@ class TestResourceFailureHandling:
         # Register multiple providers
         providers = []
         for i in range(3):
-            provider = MockResourceProvider(f"p{i}")
+            provider = CountingResourceProvider(f"p{i}")
             providers.append(provider)
             manager.register_provider(f"resource{i}", provider)
 
@@ -537,7 +543,7 @@ class TestResourceFailureHandling:
     def test_resource_leak_detection(self):
         """Test detection of potential resource leaks."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         # Acquire without release
@@ -547,7 +553,7 @@ class TestResourceFailureHandling:
         # Check for leaks
         manager.get_resource_status("database")
 
-        # The MockResourceProvider's get_metrics calculates active_count as acquired - released
+        # The CountingResourceProvider's get_metrics calculates active_count as acquired - released
         assert provider.acquired_count == 2
         assert provider.released_count == 0
         assert len(manager._resource_owners.get("database", set())) == 2
@@ -563,7 +569,7 @@ class TestResourceContext:
     def test_context_manager_acquire_release(self):
         """Test using resource manager as context manager."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         @contextmanager
@@ -585,7 +591,7 @@ class TestResourceContext:
     def test_context_manager_with_exception(self):
         """Test context manager cleans up on exception."""
         manager = ResourceManager()
-        provider = MockResourceProvider("test")
+        provider = CountingResourceProvider("test")
         manager.register_provider("database", provider)
 
         @contextmanager

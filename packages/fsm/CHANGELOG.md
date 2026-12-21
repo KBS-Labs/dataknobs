@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`AsyncExecutionEngine(offload_functions=False)`** calls synchronous functions
   on the event loop, one at a time, rather than on worker threads. The default is
   unchanged.
+- **`StreamProgress(clock=...)`** takes what "now" is read from, `time.time`
+  unless given. `start_time` and `last_chunk_time` default to its reading at
+  construction, `elapsed_time` and both rates are measured against it, and both
+  stream executors stamp each chunk from it, so a caller with its own clock gets
+  readings from that clock alone.
 - **`config.schema.ResourceConfig.to_runtime()`** converts a resource as a
   configuration document declares it into `functions.base.ResourceConfig`, the
   runtime type a state actually holds. `config` becomes `connection_params`,

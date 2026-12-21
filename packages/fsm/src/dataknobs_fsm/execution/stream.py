@@ -4,6 +4,7 @@
 """Stream executor for chunk-based processing."""
 
 import logging
+import math
 import time
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -48,7 +49,14 @@ class StreamPipeline:
 
 @dataclass
 class StreamProgress:
-    """Progress tracking for stream processing."""
+    """Progress tracking for stream processing.
+
+    Attributes:
+        clock: What "now" is read from, in seconds. ``time.time`` unless
+            given; ``start_time`` and ``last_chunk_time`` default to its
+            reading at construction, and ``elapsed_time`` and both rates
+            are measured against it.
+    """
 
     chunks_processed: int = 0
     records_processed: int = 0
@@ -56,13 +64,21 @@ class StreamProgress:
     excluded_by_state: Dict[str, int] = field(default_factory=dict)
     bytes_processed: int = 0
     errors: List[Tuple[int, Exception]] = field(default_factory=list)
-    start_time: float = field(default_factory=time.time)
-    last_chunk_time: float = field(default_factory=time.time)
+    start_time: float = math.nan
+    last_chunk_time: float = math.nan
+    clock: Callable[[], float] = field(default=time.time, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Stamp the times not given from the clock."""
+        if math.isnan(self.start_time):
+            self.start_time = self.clock()
+        if math.isnan(self.last_chunk_time):
+            self.last_chunk_time = self.start_time
 
     @property
     def elapsed_time(self) -> float:
         """Get elapsed time."""
-        return time.time() - self.start_time
+        return self.clock() - self.start_time
 
     @property
     def chunks_per_second(self) -> float:
@@ -268,7 +284,7 @@ class StreamExecutor:
                 # Update progress
                 progress.chunks_processed += 1
                 progress.records_processed += len(chunk.data)
-                progress.last_chunk_time = time.time()
+                progress.last_chunk_time = progress.clock()
 
                 # Fire progress callback
                 if self.progress_callback:

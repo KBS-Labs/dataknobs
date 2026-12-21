@@ -251,7 +251,7 @@ class AsyncStreamExecutor:
             # Update progress
             progress.chunks_processed += 1
             progress.records_processed += len(items)
-            progress.last_chunk_time = time.time()
+            progress.last_chunk_time = progress.clock()
 
             # Fire progress callback
             if self.progress_callback:
