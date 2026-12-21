@@ -7,15 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-### Added
-
-- **`at_loop_shutdown(callback)`** (`dataknobs_common.loop_shutdown`) runs a
-  coroutine on the running event loop as that loop shuts down, while it is
-  still running, so connections kept per loop can be closed on the loop that
-  owns them. It works with any runner that calls `loop.shutdown_asyncgens()`:
-  `asyncio.run()`, `asyncio.Runner` and pytest-asyncio do. The returned
-  `LoopShutdownHook` can be cancelled from any thread.
-
 ### Fixed
 
 - **The Elasticsearch fixtures keep working after a `pytester` test.** pytester
@@ -626,6 +617,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.sources` still binds the name, so no existing import breaks.
 
 ### Added
+
+- **`at_loop_shutdown(callback)`** (`dataknobs_common.loop_shutdown`) runs a
+  coroutine on the running event loop as that loop shuts down, while it is
+  still running, so connections kept per loop can be closed on the loop that
+  owns them. It works with any runner that calls `loop.shutdown_asyncgens()`:
+  `asyncio.run()`, `asyncio.Runner` and pytest-asyncio do. The returned
+  `LoopShutdownHook` can be cancelled from any thread.
 
 - **`unknown_keys_error`: the unknown-key refusal for open keyword arguments.**
   A constructor that takes `**config` can raise the `ConfigFieldError` that
@@ -1833,15 +1831,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The vocabulary surface is on the package door.** `dataknobs_common` now
   exports the ontology family, the structural protocols and their walks, and
-  the resolution cascade — 134 names, taking the package's `__all__` to 373,
-  the thirty-three beyond them being the operation family, the near-spelling
+  the resolution cascade — 134 names, taking the package's `__all__` to 375,
+  the thirty-five beyond them being the operation family, the near-spelling
   rung, the surface-form catalogue, the index-source family, the edge rule's
   three functions, `narrowest`, the tokenizer family (`Tokenizer`,
   `TOKENIZERS`, `tokenizer_from_config`), `aclosing_iter`, `PluginConfig`,
   `naming_refusals`, `fingerprint_value`, `freeze_structure`,
   `thaw_structure`, `FrozenMapping`, `ConfigFieldError`, `PluginConfigError`,
   `FactoryValueError`, `PluginUnavailableError`, `surfaced_cause`,
-  `create_surfacing` and `create_surfacing_async`, each added by its own entry. `declared_candidates` is inside the 134 rather than beyond them,
+  `create_surfacing`, `create_surfacing_async`, `at_loop_shutdown` and
+  `LoopShutdownHook`, each added by its own entry. `declared_candidates` is inside the 134 rather than beyond them,
   which is what took that figure from 133.
   Every one of them was already importable by module path; what changes is that
   they are now a promise this package keeps rather than a path that happened to
