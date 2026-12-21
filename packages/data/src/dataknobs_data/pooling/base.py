@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from typing import Any, Generic, Protocol, TypeVar, TYPE_CHECKING
 from weakref import WeakValueDictionary
 
+from dataknobs_common.loop_shutdown import LoopShutdownHook, at_loop_shutdown
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
@@ -20,8 +22,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class PoolProtocol(Protocol):
+    """Protocol for connection pools."""
+
+    async def acquire(self) -> Any:
+        """Acquire a connection from the pool."""
+        ...
+
+    async def close(self) -> None:
+        """Close the pool."""
+        ...
+
+
+PoolType = TypeVar("PoolType", bound=PoolProtocol)
+
+
 @dataclass
-class _PoolEntry:
+class _PoolEntry(Generic[PoolType]):
     """Manager-owned record for one shared pool on one event loop.
 
     ``refcount`` is the number of live holders that obtained this pool via
@@ -30,24 +47,9 @@ class _PoolEntry:
     and evicted when the count reaches zero.
     """
 
-    pool: Any
+    pool: PoolType
     close_func: Callable | None = None
     refcount: int = 1
-
-
-class PoolProtocol(Protocol):
-    """Protocol for connection pools."""
-
-    async def acquire(self):
-        """Acquire a connection from the pool."""
-        ...
-
-    async def close(self):
-        """Close the pool."""
-        ...
-
-
-PoolType = TypeVar("PoolType", bound=PoolProtocol)
 
 
 class BasePoolConfig:
@@ -79,16 +81,22 @@ class ConnectionPoolManager(Generic[PoolType]):
     the close — a concurrent :meth:`get_pool` can never observe a pool that is
     mid-close.
 
+    A pool belongs to the loop it was opened on, so pools still held when
+    their loop shuts down are closed then, on that loop (see
+    :func:`~dataknobs_common.loop_shutdown.at_loop_shutdown`). A loop closed
+    without shutting down cannot close its pools, and they stay until
+    :meth:`close_all` or interpreter exit.
+
     Reference-counting does **not** absolve the application of calling
     :meth:`close_all` during shutdown: pools still open at interpreter exit
     (when a loop is running and cannot be driven from the synchronous
     ``atexit`` hook) are abandoned, not closed.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize the connection pool manager."""
         # Map of (config_hash, loop_id) -> _PoolEntry.
-        self._pools: dict[tuple, _PoolEntry] = {}
+        self._pools: dict[tuple, _PoolEntry[PoolType]] = {}
         # Weak references to event loops for cleanup
         self._loop_refs: WeakValueDictionary = WeakValueDictionary()
         # Per-loop locks guarding the entry-mutation critical sections
@@ -97,6 +105,9 @@ class ConnectionPoolManager(Generic[PoolType]):
         # Mutation is await-free -> atomic under asyncio; an idle lock is
         # evicted once its loop's last pool is gone.
         self._create_locks: dict[int, asyncio.Lock] = {}
+        # Per-loop hooks that close a loop's pools as the loop shuts down,
+        # cancelled once the loop has no pools left.
+        self._shutdown_hooks: dict[int, LoopShutdownHook] = {}
         # Register cleanup on exit
         atexit.register(self._cleanup_on_exit)
 
@@ -219,7 +230,17 @@ class ConnectionPoolManager(Generic[PoolType]):
                 refcount=carried + 1,
             )
             self._loop_refs[loop_id] = loop
+            if loop_id not in self._shutdown_hooks:
+                self._shutdown_hooks[loop_id] = await at_loop_shutdown(
+                    lambda: self._close_loop_pools(loop_id)
+                )
             return pool
+
+    async def _close_loop_pools(self, loop_id: int) -> None:
+        """Close the pools of the running loop, which is shutting down."""
+        self._shutdown_hooks.pop(loop_id, None)
+        for pool_key in [key for key in self._pools if key[1] == loop_id]:
+            await self._close_pool(pool_key)
 
     async def release_pool(self, config: BasePoolConfig) -> None:
         """Release one holder's claim on the shared pool for this config.
@@ -260,7 +281,7 @@ class ConnectionPoolManager(Generic[PoolType]):
             if entry.refcount <= 0:
                 await self._close_pool(pool_key)  # evicts + closes
 
-    def _evict_entry(self, pool_key: tuple) -> _PoolEntry | None:
+    def _evict_entry(self, pool_key: tuple) -> _PoolEntry[PoolType] | None:
         """Pop a pool entry out of the live map (await-free, atomic).
 
         Removing the entry *before* the close is awaited is what makes the
@@ -289,12 +310,15 @@ class ConnectionPoolManager(Generic[PoolType]):
         """
         if any(key[1] == loop_id for key in self._pools):
             return
+        hook = self._shutdown_hooks.pop(loop_id, None)
+        if hook is not None:
+            hook.cancel()
         lock = self._create_locks.get(loop_id)
         if lock is not None and lock.locked():
             return
         self._create_locks.pop(loop_id, None)
 
-    async def _close_pool(self, pool_key: tuple, close_func: Callable | None = None):
+    async def _close_pool(self, pool_key: tuple, close_func: Callable | None = None) -> None:
         """Close and remove a pool, ignoring the refcount (force teardown).
 
         The entry is evicted from the live map (:meth:`_evict_entry`)
@@ -306,7 +330,9 @@ class ConnectionPoolManager(Generic[PoolType]):
             return
         await self._close_entry(entry, close_func)
 
-    async def _close_entry(self, entry: _PoolEntry, close_func: Callable | None = None):
+    async def _close_entry(
+        self, entry: _PoolEntry[PoolType], close_func: Callable | None = None
+    ) -> None:
         """Await the close on an already-detached entry (never touches the map)."""
         pool = entry.pool
         close_func = close_func or entry.close_func
@@ -353,7 +379,7 @@ class ConnectionPoolManager(Generic[PoolType]):
             return True
         return False
 
-    async def close_all(self):
+    async def close_all(self) -> None:
         """Close all connection pools (force teardown, ignores holders)."""
         for pool_key in list(self._pools.keys()):
             await self._close_pool(pool_key)
@@ -373,7 +399,7 @@ class ConnectionPoolManager(Generic[PoolType]):
             info[key] = {"loop_id": loop_id, "config_hash": config_hash, "pool": str(entry.pool)}
         return info
 
-    def _cleanup_on_exit(self):
+    def _cleanup_on_exit(self) -> None:
         """Cleanup function called on program exit."""
         if not self._pools:
             return
@@ -405,3 +431,6 @@ class ConnectionPoolManager(Generic[PoolType]):
             )
             self._pools.clear()
             self._create_locks.clear()
+            for hook in self._shutdown_hooks.values():
+                hook.cancel()
+            self._shutdown_hooks.clear()

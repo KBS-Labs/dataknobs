@@ -23,6 +23,7 @@ The modules this page covers:
 - **`dataknobs_common.metadata`** - Layered-merge primitive with immutable-key enforcement
 - **`dataknobs_common.retry`** - Configurable retry execution with backoff strategies
 - **`dataknobs_common.lifecycle`** - Owned-vs-injected collaborator teardown guard
+- **`dataknobs_common.loop_shutdown`** - Run cleanup on an event loop as that loop shuts down
 - **`dataknobs_common.transitions`** - Stateless transition validation for status graphs
 
 The package ships more than these. Several of the modules below have a guide
@@ -1901,6 +1902,55 @@ is `async` and whose `aclose()` merely aliases it satisfies two of them,
 and either helper is correct for it.
 
 ---
+
+## Loop Shutdown Module
+
+### `at_loop_shutdown`
+
+```python
+async def at_loop_shutdown(
+    callback: Callable[[], Awaitable[object]],
+) -> LoopShutdownHook
+```
+
+Runs `callback` on the running event loop as that loop shuts down, while the
+loop is still running. A connection belongs to the loop it was opened on and
+only that loop can close it, so something that keeps connections per loop
+(serving one `asyncio.run()` call, then the next) closes a loop's connections
+this way rather than finding them later on a loop that is already closed.
+
+asyncio has no callback for a loop's end, but `asyncio.run()`,
+`asyncio.Runner` and pytest-asyncio all call `loop.shutdown_asyncgens()` before
+closing their loop, and that closes every asynchronous generator still open on
+it. `at_loop_shutdown` registers one, whose cleanup awaits the callback. An
+exception the callback raises is logged. The loop closes all its asynchronous
+generators together, so the callback runs alongside the cleanup of any other
+generator still open on it, in no set order.
+
+The handle need not be kept: the callback runs either way.
+`LoopShutdownHook.cancel()` stops it from running, from any thread; use it when
+the resource was closed some other way first. Until the callback runs or is
+cancelled, the hook keeps its loop and its callback alive, and with them
+whatever the callback refers to.
+
+```python
+from dataknobs_common import at_loop_shutdown
+
+class Connection:
+    def __init__(self, db: AsyncDatabase) -> None:
+        self._db = db
+
+    async def open(self) -> None:
+        await self._db.connect()
+        self._hook = await at_loop_shutdown(self._db.close)
+
+    async def close(self) -> None:
+        self._hook.cancel()
+        await self._db.close()
+```
+
+A loop closed without that step (`loop.close()` called directly) runs no
+callback, since no running loop is left to run it on.
 
 ## Package Information
 

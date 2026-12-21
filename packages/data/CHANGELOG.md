@@ -1953,6 +1953,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ConnectionPoolManager` closes a loop's pools as that loop shuts down.**
+  A pool still held when its event loop ended (each `asyncio.run()` call ends
+  its own loop) was never closed, and stayed in the manager. This affects the
+  Postgres, Elasticsearch and S3 backends, which share their pools through it.
+  A loop closed directly with `loop.close()` still cannot close its pools.
+
 - **A process that never closes an `AsyncSQLiteDatabase` exits.** The connection's
   worker thread kept the interpreter alive after the program had finished.
 - **`ChromaVectorStore` stays in process when the environment configures a

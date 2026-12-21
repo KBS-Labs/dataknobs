@@ -181,7 +181,9 @@ transform. Afterwards read the state.
 - An artifact catalog without a persistent backend is empty at the start of each
   call, since a catalog is not part of the state.
 - The connection behind a persistent `backend` stays open between calls, one for
-  each event loop. Call `await reasoning.close()` when you are done with the wizard.
+  each event loop. It is closed as its event loop shuts down (each
+  `asyncio.run()` call ends its own loop), or by `await reasoning.close()` on
+  that loop. Call `close()` when you are done with the wizard.
 
 ## Hooks
 

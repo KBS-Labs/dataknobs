@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
+from dataknobs_common import loop_shutdown
 from dataknobs_data import AsyncDatabase, Record
 from dataknobs_data.backends.memory import AsyncMemoryDatabase
+from dataknobs_data.backends.sqlite_async import AsyncSQLiteDatabase
 
 from dataknobs_bots.memory import ArtifactBank, BufferedDatabase, MemoryBank
 from dataknobs_bots.memory.bank import flush_banks
@@ -220,13 +223,46 @@ async def test_a_database_is_made_off_the_event_loop() -> None:
     assert made_on != [threading.get_ident()]
 
 
-def test_closing_says_which_connections_another_event_loop_still_has(
+def test_another_event_loops_connections_close_as_that_loop_ends(tmp_path: Path) -> None:
+    connections = BankConnections()
+
+    def create() -> AsyncSQLiteDatabase:
+        return AsyncSQLiteDatabase({"path": str(tmp_path / "notes.db"), "table": "notes"})
+
+    with asyncio.Runner() as other:
+        db = other.run(connections.get("notes", create))
+        asyncio.run(connections.close())
+        assert db.db is not None, "closed from a loop that does not own it"
+
+    assert db.db is None
+
+
+def test_connections_of_a_loop_closed_without_shutting_down_are_reported(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     connections = BankConnections()
-    with asyncio.Runner() as other:
-        other.run(connections.get("notes", AsyncMemoryDatabase))
-        with caplog.at_level(logging.WARNING):
-            asyncio.run(connections.close())
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(connections.get("notes", AsyncMemoryDatabase))
+    finally:
+        loop.close()
 
-    assert "notes" in caplog.text
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(connections.get("other", AsyncMemoryDatabase))
+
+    assert "['notes'] were not closed" in caplog.text
+
+
+def test_a_loop_closed_without_shutting_down_is_not_kept_waiting() -> None:
+    connections = BankConnections()
+    with asyncio.Runner() as runner:
+        runner.run(connections.get("notes", AsyncMemoryDatabase))
+        closed = asyncio.new_event_loop()
+        try:
+            closed.run_until_complete(connections.get("notes", AsyncMemoryDatabase))
+        finally:
+            closed.close()
+        # Already open on this loop, so nothing new waits on it.
+        runner.run(connections.get("notes", AsyncMemoryDatabase))
+
+        assert closed not in loop_shutdown._waiting

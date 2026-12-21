@@ -29,6 +29,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING
 
+from dataknobs_common.loop_shutdown import LoopShutdownHook, at_loop_shutdown
 from dataknobs_data import AsyncDatabase
 from dataknobs_data.backends.memory import SyncMemoryDatabase
 
@@ -203,13 +204,17 @@ class _LoopDatabases:
         self.opening = asyncio.Lock()
         self.seeding = asyncio.Lock()
         self.open: dict[str, AsyncDatabase] = {}
+        self.shutdown: LoopShutdownHook | None = None
 
 
 class BankConnections:
     """The databases behind a wizard's banks, each opened once and shared.
 
     A connection belongs to the event loop it was opened on, so each loop has
-    its own. Those of a loop that is gone cannot be closed, and are dropped.
+    its own, and they are closed on that loop: by :meth:`close`, or as the
+    loop shuts down (see :func:`~dataknobs_common.loop_shutdown.at_loop_shutdown`).
+    Those of a loop closed without shutting down cannot be closed, and are
+    dropped.
     """
 
     def __init__(self) -> None:
@@ -227,6 +232,9 @@ class BankConnections:
         databases = self._of_running_loop()
         async with databases.opening:
             if name not in databases.open:
+                if databases.shutdown is None:
+                    loop = asyncio.get_running_loop()
+                    databases.shutdown = await at_loop_shutdown(lambda: self._close_loop(loop))
                 # Off the loop: reading a backend's settings may read a file
                 db = await asyncio.to_thread(create)
                 try:
@@ -244,24 +252,32 @@ class BankConnections:
 
     def _of_running_loop(self) -> _LoopDatabases:
         for loop in [loop for loop in self._by_loop if loop.is_closed()]:
-            del self._by_loop[loop]
+            dropped = self._by_loop.pop(loop)
+            if dropped.shutdown is not None:
+                dropped.shutdown.cancel()
+            if dropped.open:
+                logger.warning(
+                    "The databases of memory banks %s were not closed: their event "
+                    "loop was closed without shutting down its asynchronous generators",
+                    sorted(dropped.open),
+                )
         return self._by_loop.setdefault(asyncio.get_running_loop(), _LoopDatabases())
 
     async def close(self) -> None:
-        """Close the running loop's databases and drop the others.
+        """Close the running loop's databases.
 
-        Those of another loop that is not closed stay open, since only that
-        loop can close them, and a warning says so.
+        Those of another loop that is still open are closed as that loop
+        shuts down, since only that loop can close them.
         """
-        databases = self._by_loop.pop(asyncio.get_running_loop(), None)
-        for loop, others in self._by_loop.items():
-            if others.open and not loop.is_closed():
-                logger.warning(
-                    "The databases of memory banks %s are left open: "
-                    "they were opened on another event loop, which has not been closed",
-                    sorted(others.open),
-                )
-        self._by_loop.clear()
+        loop = asyncio.get_running_loop()
+        databases = self._by_loop.get(loop)
+        if databases is not None and databases.shutdown is not None:
+            databases.shutdown.cancel()
+        await self._close_loop(loop)
+
+    async def _close_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Close the databases of ``loop``, which is the running loop."""
+        databases = self._by_loop.pop(loop, None)
         for name, db in (databases.open if databases else {}).items():
             try:
                 await db.close()
