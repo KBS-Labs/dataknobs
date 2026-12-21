@@ -1,7 +1,6 @@
 """Tests for FSM execute() implementation in config/builder.py."""
 
 import pytest
-from unittest.mock import patch
 
 from dataknobs_fsm.config.builder import FSMBuilder
 from dataknobs_fsm.config.schema import (
@@ -191,28 +190,24 @@ class TestFSMExecute:
         assert result["duration"] is not None  # Should have timing info
 
     @pytest.mark.asyncio
-    async def test_execute_engine_creation_error(self, fsm_instance):
-        """Test handling when engine creation fails."""
-        with patch.object(fsm_instance, "get_async_engine") as mock_get_engine:
-            mock_get_engine.side_effect = ValueError("Cannot create engine")
+    async def test_execute_reports_a_failure_before_execution(self, fsm_instance):
+        """A failure before the engine runs is reported as an error, keeping the input.
 
-            result = await fsm_instance.execute_async({"test": "data"})
+        The FSM's constructor and config both refuse a strategy that is not
+        one, so the attribute is reassigned afterwards: the engine is then
+        built from it for real, and refuses it. Preparing the context has no
+        failure of its own to provoke in any data mode: it stores its
+        arguments, wraps batch input in a list, and queues stream input on a
+        fresh queue whose overflow is returned as ``False`` rather than raised.
+        So this is the one path into the report.
+        """
+        fsm_instance.execution_strategy = "no_such_strategy"
 
-            assert result["status"] == "error"
-            assert "Cannot create engine" in result["error"]
-            assert result["data"] == {"test": "data"}
+        result = await fsm_instance.execute_async({"test": "data"})
 
-    @pytest.mark.asyncio
-    async def test_execute_context_creation_error(self, fsm_instance):
-        """Test handling when context creation fails."""
-        with patch("dataknobs_fsm.execution.context.ExecutionContext") as mock_context:
-            mock_context.side_effect = RuntimeError("Context error")
-
-            result = await fsm_instance.execute_async({"test": "data"})
-
-            assert result["status"] == "error"
-            assert "Context error" in result["error"]
-            assert result["data"] == {"test": "data"}
+        assert result["status"] == "error"
+        assert "'no_such_strategy' is not a valid TraversalStrategy" in result["error"]
+        assert result["data"] == {"test": "data"}
 
     @pytest.mark.asyncio
     async def test_execute_dry_principle(self, fsm_instance):

@@ -19,20 +19,22 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from typing import Any
-from unittest import mock
 
 import pytest
 from dataknobs_common.async_iter import aclosing_iter
 from dataknobs_data import Query
+from dataknobs_data.backends import async_backends
 from dataknobs_data.testing import HoldingStreamDatabase
 from dataknobs_fsm.core.exceptions import ETLError
 from dataknobs_fsm.io.adapters import AsyncDatabaseProvider, AsyncFileProvider
 from dataknobs_fsm.io.base import IOConfig, IOFormat, IOMode
-from dataknobs_fsm.patterns import etl as etl_module
 from dataknobs_fsm.patterns.etl import DatabaseETL
 from dataknobs_fsm.resources.database import AsyncDatabaseResourceAdapter
 
 ROWS = [{"id": str(index)} for index in range(6)]
+
+# A backend name no shipped backend uses, registered for one test and removed after it.
+_HOLDING_BACKEND = "holding-stream-source"
 
 
 def _io_config(source: Any) -> IOConfig:
@@ -78,28 +80,36 @@ async def test_an_etl_run_closes_the_extract_stream_when_it_gives_up() -> None:
     not enough --- nothing closes *it* unless this frame does, which is the
     same defect one frame up.
 
-    The source is substituted at the factory rather than the object: what
-    runs is the real ``run()`` over a real ``AsyncDatabase``, and nothing
-    here stands in for a code path.
+    The source is a backend registered under a name of its own, so ``run()``
+    opens it through the real ``AsyncDatabase.from_backend``: the registry
+    resolves the name, builds the database from the config and connects it.
     """
-    database = HoldingStreamDatabase(ROWS)
+    opened: list[HoldingStreamDatabase] = []
 
-    async def _from_backend(_backend: str, _config: Any) -> HoldingStreamDatabase:
-        return database
+    class RegisteredHoldingDatabase(HoldingStreamDatabase):
+        @classmethod
+        def from_config(cls, config: Any, **_components: Any) -> RegisteredHoldingDatabase:
+            database = cls(config["rows"])
+            opened.append(database)
+            return database
 
-    etl = DatabaseETL.from_config(
-        {
-            "source_db": {"type": "memory"},
-            "target_db": {"type": "memory"},
-            "batch_size": 2,
-            "error_threshold": -1.0,
-        }
-    )
-
-    with mock.patch.object(etl_module.AsyncDatabase, "from_backend", _from_backend):
+    async_backends.register(_HOLDING_BACKEND, RegisteredHoldingDatabase)
+    try:
+        etl = DatabaseETL.from_config(
+            {
+                "source_db": {"type": _HOLDING_BACKEND, "rows": ROWS},
+                "target_db": {"type": "memory"},
+                "batch_size": 2,
+                "error_threshold": -1.0,
+            }
+        )
         with pytest.raises(ETLError):
             await etl.run()
+    finally:
+        async_backends.unregister(_HOLDING_BACKEND)
 
+    [database] = opened
+    assert database.opens == 1, "the run never read its source"
     assert database.held == 0, "the run left its source read open while closing the source"
 
 

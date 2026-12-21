@@ -10,7 +10,6 @@ This module tests the completed loose end implementations for streaming:
 import pytest
 import asyncio
 import time
-from unittest.mock import Mock
 
 from dataknobs_fsm.streaming.core import (
     BasicStreamProcessor,
@@ -84,9 +83,16 @@ class TestBasicStreamProcessor:
     def test_processor_error_handling(self):
         """Test error handling in stream processing."""
         source = MemoryStreamSource([1, 2, 3], chunk_size=1)  # 3 chunks
-        sink = Mock()
-        sink.write_chunk = Mock(side_effect=[True, False, True])  # Fail on second chunk
-        sink.flush = Mock()
+
+        class RefusesTheSecondChunk(MemoryStreamSink):
+            """A memory sink that declines the chunk holding 2, as a full sink would."""
+
+            def write_chunk(self, chunk: StreamChunk) -> bool:
+                if chunk.data == [2]:
+                    return False
+                return super().write_chunk(chunk)
+
+        sink = RefusesTheSecondChunk()
 
         processor = BasicStreamProcessor(source, sink)
         stats = processor.process()
@@ -96,6 +102,7 @@ class TestBasicStreamProcessor:
         assert stats["processed_chunks"] == 2  # Only 2 successful (1st and 3rd)
         assert len(stats["errors"]) == 1
         assert "Failed to write chunk 1" in stats["errors"][0]  # Failed on chunk index 1
+        assert sink.records == [1, 3]
 
     def test_processor_transform_exception(self):
         """Test exception handling in transform function."""
@@ -246,16 +253,12 @@ class TestMemoryStreamSink:
         """Test write failure handling."""
         sink = MemoryStreamSink()
 
-        # Create a problematic chunk that will cause an exception
-        # when trying to extend records
-        chunk = Mock(spec=StreamChunk)
-
-        # Create a data object that looks iterable but fails when extended
+        # A data object that looks iterable but fails when extended
         class FailingIterable:
             def __iter__(self):
                 raise Exception("Iteration error")
 
-        chunk.data = FailingIterable()
+        chunk = StreamChunk(data=FailingIterable(), chunk_id="1")
 
         result = sink.write_chunk(chunk)
 

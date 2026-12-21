@@ -1,12 +1,12 @@
 """Tests for AdvancedFSM API - Using real implementations."""
 
 import pytest
-from unittest.mock import AsyncMock
 
 from dataknobs_fsm.api.advanced import AdvancedFSM, ExecutionMode, ExecutionHook, StepResult
 from dataknobs_fsm.core.data_modes import DataHandlingMode
 from dataknobs_fsm.execution.common import TraversalStrategy
 from dataknobs_fsm.config.builder import FSMBuilder
+from dataknobs_fsm.storage.base import StorageBackend, StorageConfig, StorageFactory
 from dataknobs_data import Record
 
 
@@ -376,13 +376,12 @@ class TestAdvancedFSMHistoryManagement:
 
     def test_enable_history_with_storage(self, advanced_fsm):
         """Test enabling history with storage backend."""
-        # Create a simple mock storage for testing
-        mock_storage = AsyncMock()
+        storage = StorageFactory.create(StorageConfig(backend=StorageBackend.MEMORY))
 
-        advanced_fsm.enable_history(storage=mock_storage, max_depth=100)
+        advanced_fsm.enable_history(storage=storage, max_depth=100)
 
         assert advanced_fsm._history is not None
-        assert advanced_fsm._storage == mock_storage
+        assert advanced_fsm._storage is storage
 
     @pytest.mark.asyncio
     async def test_history_tracking_during_execution(self, advanced_fsm):
@@ -479,8 +478,19 @@ class TestAdvancedFSMIntegration:
         fsm.register_resource("test_db", {"type": "memory", "data": {}})
 
         # Set up hooks
+        async def on_state_enter(*_args):
+            pass
+
+        async def on_state_exit(*_args):
+            pass
+
+        async def on_arc_execute(*_args):
+            pass
+
         hooks = ExecutionHook(
-            on_state_enter=AsyncMock(), on_state_exit=AsyncMock(), on_arc_execute=AsyncMock()
+            on_state_enter=on_state_enter,
+            on_state_exit=on_state_exit,
+            on_arc_execute=on_arc_execute,
         )
         fsm.set_hooks(hooks)
 

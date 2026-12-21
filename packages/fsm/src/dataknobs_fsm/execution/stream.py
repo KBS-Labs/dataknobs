@@ -4,6 +4,7 @@
 """Stream executor for chunk-based processing."""
 
 import logging
+import math
 import time
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
@@ -48,7 +49,14 @@ class StreamPipeline:
 
 @dataclass
 class StreamProgress:
-    """Progress tracking for stream processing."""
+    """Progress tracking for stream processing.
+
+    Attributes:
+        clock: What "now" is read from, in seconds. ``time.time`` unless
+            given; ``start_time`` defaults to its reading at construction
+            and ``last_chunk_time`` to ``start_time``, and ``elapsed_time``
+            and both rates are measured against it.
+    """
 
     chunks_processed: int = 0
     records_processed: int = 0
@@ -56,13 +64,21 @@ class StreamProgress:
     excluded_by_state: Dict[str, int] = field(default_factory=dict)
     bytes_processed: int = 0
     errors: List[Tuple[int, Exception]] = field(default_factory=list)
-    start_time: float = field(default_factory=time.time)
-    last_chunk_time: float = field(default_factory=time.time)
+    start_time: float = math.nan
+    last_chunk_time: float = math.nan
+    clock: Callable[[], float] = field(default=time.time, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Stamp the times not given from the clock."""
+        if math.isnan(self.start_time):
+            self.start_time = self.clock()
+        if math.isnan(self.last_chunk_time):
+            self.last_chunk_time = self.start_time
 
     @property
     def elapsed_time(self) -> float:
         """Get elapsed time."""
-        return time.time() - self.start_time
+        return self.clock() - self.start_time
 
     @property
     def chunks_per_second(self) -> float:
@@ -101,6 +117,7 @@ class StreamExecutor:
         *,
         bridge: SyncLoopBridge | None = None,
         timeout: float | None = None,
+        clock: Callable[[], float] = time.time,
     ):
         """Initialize stream executor.
 
@@ -128,6 +145,10 @@ class StreamExecutor:
                 rather than destroying it mid-flight. See
                 :func:`~dataknobs_common.bridged_operation`. ``None`` (the
                 default) waits for as long as the stream takes.
+            clock: What "now" is read from, in seconds: each operation's
+                :class:`StreamProgress` takes it, so the chunk stamps, the
+                rates and the reported ``duration`` are all its readings.
+                ``time.time`` unless given.
         """
         self.fsm = fsm
         self.stream_config = stream_config or StreamConfig()
@@ -135,6 +156,7 @@ class StreamExecutor:
         self.progress_callback = progress_callback
         self._bridge = bridge
         self._timeout = timeout
+        self._clock = clock
 
         # The single async execution engine; sync stream entry points drive it
         # through an async→sync bridge scoped to the operation, so a discarded
@@ -171,7 +193,7 @@ class StreamExecutor:
                 way out.
         """
         # Create progress tracker
-        progress = StreamProgress()
+        progress = StreamProgress(clock=self._clock)
 
         # Create base context
         if context_template is None:
@@ -268,7 +290,7 @@ class StreamExecutor:
                 # Update progress
                 progress.chunks_processed += 1
                 progress.records_processed += len(chunk.data)
-                progress.last_chunk_time = time.time()
+                progress.last_chunk_time = progress.clock()
 
                 # Fire progress callback
                 if self.progress_callback:
