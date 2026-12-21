@@ -489,6 +489,9 @@ flowchart TD
 - Parent state resources are restored/cleaned up appropriately
 - Subnetwork-specific resources are released
 - Resource inheritance attributes are removed from context
+- A run that ends inside the subnetwork (a failed transform, a dead end, the
+  transition limit) never returns from it; it releases each pushing state's
+  resources as it ends, innermost first
 
 #### Push Arc Error Handling
 
@@ -938,7 +941,7 @@ Resources are efficiently managed through pooling and caching mechanisms:
    ```
 
 3. **Caching Strategy**:
-   - ResourceManager caches resources by `owner_id` (combination of arc identifier and execution ID)
+   - ResourceManager caches resources by `owner_id` (combination of arc identifier and the run's `run_id`)
    - Within same execution, if same arc executes multiple times, it reuses the same resource instance
    - Resources are returned to pool after arc completion but remain available for reuse
 

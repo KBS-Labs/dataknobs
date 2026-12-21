@@ -479,13 +479,33 @@ context.transform_context_factory = lambda fc: MyAppContext(fc)
 
 ## Resource Lifecycle
 
+### How a run holds resources
+
+The engine acquires a state's resources when the run enters the state and an
+arc's when it takes the arc, and holds them under an owner that names the state
+or arc **and the run**. Each `ExecutionContext` has its own `run_id`, and
+`context.state_resource_owner(name)` and `context.arc_resource_owner(source,
+target)` build the owner from it. So two runs in the same state at once,
+concurrent `process` calls or the records of one batch, are two owners, and
+each gets and gives back a handle of its own.
+
+A state's resources are released when the run leaves the state. A state that
+pushes into a sub-network keeps its resources until the run returns from it,
+since the sub-network's states use them too. A run that ends inside a
+sub-network (a failed transform, a dead end, the transition limit) never
+returns, so the run releases each pushing state's resources as it ends,
+innermost first. A sub-network that refuses entry (a pre-validator or
+validator of its initial state says no) makes the pushing state current again,
+still holding its resources, and they are released with it. Nothing a run
+acquired outlives the run.
+
 ### Acquisition and Release Flow
 
 ```python
 # Resource lifecycle in state execution
 class StateExecution:
     def execute(self, state, context):
-        owner_id = f"state_{state.name}_{context.id}"
+        owner_id = context.state_resource_owner(state.name)
 
         # 1. Acquire required resources
         for resource_name in state.resources:
@@ -949,11 +969,13 @@ finally:
 
 ### 2. Use Owner IDs
 
-Always provide meaningful owner IDs:
+Always provide meaningful owner IDs, unique to whatever holds the resource.
+The engine's own name the state or arc and the run, so two runs never share
+one:
 
 ```python
-# Good - traceable owner
-owner_id = f"state_{state_name}_{execution_id}"
+# Good - traceable, and unique to this run
+owner_id = context.state_resource_owner(state_name)
 resource = manager.acquire("database", owner_id)
 
 # Bad - generic owner

@@ -305,10 +305,13 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             # transitions stop) is never "left", so without this its acquisitions
             # would be stranded until the resource manager is torn down. This
             # completes the "released on every exit path" contract for the run's
-            # last state. Idempotent (clears current_state_owned_resources), and
-            # touches only this state's own resources — any still-inherited
-            # ancestor resources belong to an ancestor that already unwound.
+            # last state. Idempotent (clears current_state_owned_resources).
             self._release_owned_state_resources(context)
+            # A run that stops inside a sub-network --- a failure, a dead end,
+            # the transition limit --- never pops, and the pop is where each
+            # pushing state's resources are released. Release them here,
+            # innermost first, consuming the frames so nothing releases twice.
+            self._release_unpopped_subflows(context)
 
     async def _enter_and_execute_child(
         self,
@@ -1601,9 +1604,10 @@ class AsyncExecutionEngine(BaseExecutionEngine):
     def _release_owner(self, context: ExecutionContext, owner_id: str) -> None:
         """Release every resource acquired under ``owner_id``.
 
-        Used on subflow pop to release the pushing state's acquisitions, whose
-        individual names the pop site no longer has — only the stable owner key
-        recorded on the frame at push time.
+        Used on subflow pop, and when a run ends without popping, to release a
+        pushing state's acquisitions, whose individual names those sites no
+        longer have --- only the stable owner key recorded on the frame at push
+        time.
         """
         resource_manager = getattr(context, "resource_manager", None)
         if not resource_manager:
@@ -1675,6 +1679,20 @@ class AsyncExecutionEngine(BaseExecutionEngine):
             context, getattr(state, "name", "unknown")
         )
 
+    def _release_unpopped_subflows(self, context: ExecutionContext) -> None:
+        """Release the resources of every pushing state the run never returned to.
+
+        Each frame on the subflow stack names the owner its pushing state holds
+        resources under. A completed run has popped every frame; one that
+        stopped inside a sub-network has not, and nothing else would release
+        them before the resource manager is torn down.
+        """
+        while (frame := context.pop_subflow_frame()) is not None:
+            context.pop_network()  # pushed and popped in pairs
+            self.restore_after_pop(context, frame)
+            if frame.pushing_state_owner:
+                self._release_owner(context, frame.pushing_state_owner)
+
     def _release_owned_state_resources(self, context: ExecutionContext) -> None:
         """Release the current state's owned resources when leaving it.
 
@@ -1703,13 +1721,11 @@ class AsyncExecutionEngine(BaseExecutionEngine):
     def _arc_resource_owner(context: ExecutionContext, arc: ArcDefinition) -> str:
         """Build the resource-ownership key for an arc's acquisitions.
 
-        Mirrors the sync ``ArcExecution`` owner-id shape so the two engines key
-        arc acquisitions the same way.
+        :meth:`ExecutionContext.arc_resource_owner` builds it, as it does for
+        ``ArcExecution``, so the two key an arc's acquisitions the same way.
         """
-        source = getattr(arc, "source_state", None) or getattr(context, "current_state", "unknown")
-        arc_identifier = f"{source}_to_{arc.target_state}"
-        execution_id = getattr(context, "execution_id", "unknown")
-        return f"arc_{arc_identifier}_{execution_id}"
+        source = getattr(arc, "source_state", None) or context.current_state or "unknown"
+        return context.arc_resource_owner(source, arc.target_state)
 
     async def _enter_initial_state(self, context: ExecutionContext) -> tuple[bool, str | None]:
         """Ensure the initial state is entered and its transforms executed.

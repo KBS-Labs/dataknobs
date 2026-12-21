@@ -561,14 +561,13 @@ class BaseExecutionEngine(ABC):
     def _state_resource_owner_for_name(context: ExecutionContext, state_name: str) -> str:
         """Owner key for a state's resource acquisitions, keyed by state *name*.
 
-        The key is fully determined by the state name + execution id, so the
-        release-on-exit path can rebuild it from ``context.current_state``
-        without re-resolving the state definition (which may live in a
-        sub-network the default ``get_state`` lookup would not find). Shared so
-        a state's acquire and its later release cannot drift onto two formats.
+        See :meth:`ExecutionContext.state_resource_owner`, which builds it: the
+        state name and the run, so the release-on-exit path can rebuild it from
+        ``context.current_state`` without re-resolving the state definition
+        (which may live in a sub-network the default ``get_state`` lookup would
+        not find), and concurrent runs never share one.
         """
-        execution_id = getattr(context, "execution_id", "unknown")
-        return f"state_{state_name}_{execution_id}"
+        return context.state_resource_owner(state_name)
 
     def begin_subflow(
         self,
@@ -618,13 +617,18 @@ class BaseExecutionEngine(ABC):
         """Undo a committed push whose initial-state entry failed.
 
         Pops the frame and network, restores the parent's data object and
-        inherited-resource view. No result mapping is applied (the push did not
-        complete).
+        inherited-resource view, and makes the pushing state current again with
+        the resources it held, so whatever ends the run releases them as it
+        would any current state's. No result mapping is applied (the push did
+        not complete).
         """
         frame = context.pop_subflow_frame()
         context.pop_network()
         if frame is not None:
             context.data = frame.parent_data
+            context.current_state = frame.pushing_state
+            context.current_state_resources = frame.pushing_state_resources
+            context.current_state_owned_resources = frame.pushing_state_owned_resources
         self.restore_after_pop(context, frame)
 
     def subflow_at_final_state(self, context: ExecutionContext) -> bool:

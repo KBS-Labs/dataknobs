@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`ExecutionContext.run_id`, `state_resource_owner()` and
+  `arc_resource_owner()`**: the run a context belongs to, and the owner keys its
+  states and arcs hold resources under. Every context has its own `run_id`,
+  including each clone and child context, so each batch item and stream record
+  is a run of its own. The engine and `ArcExecution` both build owner keys
+  through these two methods.
+
 - **`unreleased_resources`** on `ResourceManager`, `SimpleFSM`, `AdvancedFSM`
   and `AsyncSimpleFSM`: every release whose provider raised, during a run or at
   teardown, keyed by `(owner_id, resource_name)`, to the reason. Empty is the
@@ -397,6 +404,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `current_network` metadata key.
 
 ### Fixed
+
+- **Concurrent runs no longer share resource handles.** Every owner key ended in
+  a run id read from an `execution_id` attribute `ExecutionContext` has never
+  had, so all runs used `unknown`. Two runs in the same state were one owner:
+  the second was given the first run's handle, and whichever left first released
+  it while the other was still using it. Concurrent `process` calls and the
+  concurrent records of a batch or stream were all affected. Owner keys now end
+  in the context's own `run_id`, and state owners also name how many
+  sub-networks deep the run is, so a pushing state and a same-named state it
+  pushes into are two owners.
+- **A run that ends inside a sub-network releases what its pushing states
+  hold.** Only the return from a sub-network released a pushing state's
+  resources, so a run that failed, hit a dead end or reached the transition
+  limit inside one left them held until the resource manager was torn down. The
+  run now releases them as it ends, innermost first. A push whose sub-network
+  refuses entry also releases them: the rollback makes the pushing state
+  current again, still holding what it held, rather than discarding the record
+  of it.
+- **`FSM.execute()` and `FSM.execute_async()` report the transitions a
+  single-record run made.** Their results read `execution_id` and
+  `transition_count` from context attributes that have never existed, so every
+  result said `0` transitions. Both now come from
+  `ExecutionContext.get_execution_stats()`. In batch and stream mode the
+  records run on contexts of their own, so the count still reads `0` there, and
+  `execution_id` is `None` unless the context's `metadata` names one, which
+  these two methods do not.
 
 - **A resource that fails to release no longer stops teardown.**
   `ResourceManager.close()`, documented never to raise, raised the first failed
