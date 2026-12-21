@@ -1,20 +1,20 @@
 {
-  "timestamp": "2026-12-21T14:23:03Z",
+  "timestamp": "2026-12-21T14:59:48Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
-  "packages": "bots common config data fsm legacy llm structures utils xization",
+  "packages": "bots fsm",
   "tested_packages": [
     "bots",
     "fsm"
   ],
-  "coverage_percent": 89.3,
+  "coverage_percent": 89.5,
   "package_hashes": {
     "bots": "6bc11cd4480e9250e92679793eb83c7d3ae9c530489ae568dd19b73cb3edeb98",
     "common": "a0c7c12617cb97f1533452f3813a51e2131261c5e24af2fb346afaa5c30c103d",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
     "data": "4ca63a8a2be7faf495847f750350e7b2ab91b00ec0f650de49880c7890335d12",
-    "fsm": "800a4f66f4c630261e5a9d0214e3e74dbd24b4d41451504a7baedfe2585838c4",
+    "fsm": "d3ab50b586e0eb02ab46dc8c588c42bdad54e9df70b94514b33ca6f4d48e987a",
     "legacy": "62c8bb7efa5e96033069ccb6f7e6a9d76c48a96d617983f2c15282d1ad89d32b",
     "llm": "d8fdf83d44c8adaf0758ab8982efbe6f7e71f759a3cc77a5cc7c5115f46a122d",
     "structures": "545ea57390dc2b94d696140966730e6841716893d67c1a3b87622b0709ed26ee",
@@ -26,10 +26,10 @@
     "toolchain": "82f37e702b42f4e947585485893fad0fb6a6c5094170d6494011fe2784940060",
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
-    "workspace_tests": "c426f452211fcd9d162d01a3c74cd73a28818a179c270824e3e984debc7621be",
+    "workspace_tests": "c04d9c4bb79c8e6792fbfad77e473b88238f2b985e9ca235c9d317216d094198",
     "docs": "1b6170c92f7c30bd24c9b8aa7f96cb0adbad8a5617ef17064d9bfd66b2baa761"
   },
-  "total_seconds": 87,
+  "total_seconds": 65,
   "checks": {
     "workflow_lint": {
       "status": "pass",
@@ -41,20 +41,20 @@
       "status": "pass",
       "exit_code": 0,
       "tool": "lint-shell.sh",
-      "duration_seconds": 4
+      "duration_seconds": 5
     },
     "contract": {
       "status": "pass",
       "exit_code": 0,
       "tool": "quality-contract.py",
-      "duration_seconds": 4
+      "duration_seconds": 1
     },
     "validation": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 24
+      "duration_seconds": 13
     },
     "provisioning": {
       "status": "pass",
@@ -67,20 +67,20 @@
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 41,
-      "workspace_guards_seconds": 40,
+      "duration_seconds": 34,
+      "workspace_guards_seconds": 30,
       "suite_seconds": {
-        "bots": 29,
-        "fsm": 12
+        "bots": 26,
+        "fsm": 14
       }
     },
     "integration_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 8,
+      "duration_seconds": 7,
       "suite_seconds": {
-        "bots": 8
+        "bots": 7
       }
     },
     "documentation": {
