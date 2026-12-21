@@ -12,24 +12,23 @@ from dataknobs_data.pandas.converter import DataFrameConverter
 from dataknobs_data.records import Record
 from dataknobs_data.query import Query
 from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
+from dataknobs_data.testing import ScriptedSyncMemoryDatabase
 
 
-class _RefusesValueTwo(SyncMemoryDatabase):
+def _refuses_value_two() -> ScriptedSyncMemoryDatabase:
     """A memory database refusing any row whose ``value`` is 2, as a constraint would.
 
     A batch holding such a row fails as a whole, and the row fails alone, so
     the batch path falls back to writing row by row and that row is refused.
     """
+    db = ScriptedSyncMemoryDatabase()
 
-    def create(self, record):
-        if record.get_value("value") == 2:
-            raise ValueError(f"value 2 refused: {record.get_value('value')}")
-        return super().create(record)
+    def is_two(record: Record) -> bool:
+        return record.get_value("value") == 2
 
-    def create_batch(self, records):
-        if any(record.get_value("value") == 2 for record in records):
-            raise ValueError("a row in the batch was refused")
-        return super().create_batch(records)
+    db.fail_on("create", ValueError("value 2 refused: 2"), where=is_two)
+    db.fail_on("create_batch", ValueError("a row in the batch was refused"), where=is_two)
+    return db
 
 
 class TestBatchConfig:
@@ -246,7 +245,7 @@ class TestBatchOperations:
 
     def test_bulk_insert_with_error_handling_skip(self):
         """Test bulk insert with error handling set to skip."""
-        db = _RefusesValueTwo()
+        db = _refuses_value_two()
 
         batch_ops = BatchOperations(db)
         df = pd.DataFrame({"value": [1, 2, 3]})
@@ -261,7 +260,7 @@ class TestBatchOperations:
 
     def test_bulk_insert_with_error_handling_log(self, caplog):
         """Test bulk insert with error handling set to log."""
-        db = _RefusesValueTwo()
+        db = _refuses_value_two()
 
         batch_ops = BatchOperations(db)
         df = pd.DataFrame({"value": [1, 2, 3]})
@@ -279,20 +278,12 @@ class TestBatchOperations:
 
     def test_bulk_insert_with_error_handling_raise(self):
         """Test bulk insert with error handling set to raise."""
-
-        # Create a custom database that fails on certain values
-        class FailingDatabase(SyncMemoryDatabase):
-            def create(self, record):
-                # Fail on specific value
-                if record.get_value("value") == 2:
-                    raise ValueError("Test error on value 2")
-                return super().create(record)
-
-            def create_batch(self, records):
-                # Force individual processing by always failing batch
-                raise ValueError("Batch creation disabled for testing")
-
-        db = FailingDatabase()
+        db = ScriptedSyncMemoryDatabase()
+        db.fail_on(
+            "create", ValueError("Test error on value 2"), where=lambda r: r.get_value("value") == 2
+        )
+        # Force individual processing by always failing the batch
+        db.fail_on("create_batch", ValueError("Batch creation disabled for testing"))
         batch_ops = BatchOperations(db)
         df = pd.DataFrame({"value": [1, 2, 3]})
 
@@ -303,14 +294,9 @@ class TestBatchOperations:
 
     def test_bulk_insert_with_progress_callback(self):
         """Test bulk insert with progress callback."""
-
-        # Create a database that forces individual record processing
-        class IndividualProcessingDB(SyncMemoryDatabase):
-            def create_batch(self, records):
-                # Force fallback to individual processing
-                raise ValueError("Batch disabled to test progress callbacks")
-
-        db = IndividualProcessingDB()
+        # A database that forces individual record processing
+        db = ScriptedSyncMemoryDatabase()
+        db.fail_on("create_batch", ValueError("Batch disabled to test progress callbacks"))
         batch_ops = BatchOperations(db)
 
         progress_calls = []

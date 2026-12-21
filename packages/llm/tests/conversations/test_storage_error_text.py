@@ -13,6 +13,7 @@ import pytest
 
 from dataknobs_data import Record
 from dataknobs_data.backends.memory import AsyncMemoryDatabase
+from dataknobs_data.testing import FaultError, ScriptedAsyncMemoryDatabase
 from dataknobs_llm.conversations.storage import (
     ConversationNode,
     ConversationState,
@@ -25,15 +26,16 @@ from dataknobs_structures.tree import Tree
 _DSN = "postgresql://svc:hunter2@db.internal/chat"
 
 
-class UnreachableDatabase(AsyncMemoryDatabase):
-    """A memory database whose operations fail as a driver's do."""
+#: The operations the conversation store reaches its database through.
+_DATABASE_OPERATIONS = ("upsert", "read", "delete", "search", "count")
 
-    error_type: type[Exception] = ConnectionError
 
-    async def _unreachable(self, *args: Any, **kwargs: Any) -> Any:
-        raise self.error_type(f"could not connect to {_DSN}")
-
-    upsert = read = delete = search = count = _unreachable
+def _failing_database(error: FaultError) -> ScriptedAsyncMemoryDatabase:
+    """A memory database whose every operation the store uses raises ``error``."""
+    database = ScriptedAsyncMemoryDatabase()
+    for operation in _DATABASE_OPERATIONS:
+        database.fail_on(operation, error)
+    return database
 
 
 class _UnwritableStorage(DataknobsConversationStorage):
@@ -62,9 +64,10 @@ _OPERATIONS = {
 @pytest.mark.parametrize("error_type", [ConnectionError, ValueError])
 @pytest.mark.parametrize("operation", _OPERATIONS)
 async def test_what_the_driver_said_is_the_cause_and_not_the_message(operation, error_type):
-    database = UnreachableDatabase()
-    database.error_type = error_type
-    storage = DataknobsConversationStorage(database)
+    # Failing as a driver's operations do: its text names the connection.
+    storage = DataknobsConversationStorage(
+        _failing_database(lambda call: error_type(f"could not connect to {_DSN}"))
+    )
 
     with pytest.raises(StorageError) as excinfo:
         await _OPERATIONS[operation](storage)
@@ -73,18 +76,12 @@ async def test_what_the_driver_said_is_the_cause_and_not_the_message(operation, 
     assert _DSN in str(excinfo.value.__cause__)
 
 
-class RefusingDatabase(AsyncMemoryDatabase):
-    """Refuses each operation in the store's own error type."""
-
-    async def _refuse(self, *args: Any, **kwargs: Any) -> Any:
-        raise StorageError("the store is read-only today")
-
-    upsert = read = delete = search = count = _refuse
-
-
 @pytest.mark.parametrize("operation", _OPERATIONS)
 async def test_a_storage_error_passes_through_unwrapped(operation):
-    storage = DataknobsConversationStorage(RefusingDatabase())
+    # Refusing each operation in the store's own error type.
+    storage = DataknobsConversationStorage(
+        _failing_database(lambda call: StorageError("the store is read-only today"))
+    )
     with pytest.raises(StorageError, match=r"^the store is read-only today$"):
         await _OPERATIONS[operation](storage)
 

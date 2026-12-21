@@ -36,7 +36,7 @@ from dataknobs_data.backends.memory import (
     AsyncMemoryDatabase,
     SyncMemoryDatabase,
 )
-from dataknobs_data.records import Record
+from dataknobs_data.testing import ScriptedAsyncMemoryDatabase, ScriptedSyncMemoryDatabase
 from dataknobs_data.user import (
     AsyncUserStateStore,
     UserStateStore,
@@ -316,30 +316,29 @@ def test_persist_migration_writes_back_sync(migrator: Any) -> None:
         store_v2.close()
 
 
-class _ConflictOnUpdateAsyncDB(AsyncMemoryDatabase):
-    """Real async backend whose ``update`` always signals a CAS conflict.
+def _conflict_on_update[DB: (ScriptedAsyncMemoryDatabase, ScriptedSyncMemoryDatabase)](
+    db: DB,
+) -> DB:
+    """A real memory backend whose ``update`` always signals a CAS conflict.
 
-    A purpose-built test construct (not a mock) exercising the persist-on-read
-    ``ConcurrencyError`` swallow path: seeding still goes through the real
-    ``create`` / ``upsert`` code, only the migration write-back conflicts.
+    Exercises the persist-on-read ``ConcurrencyError`` swallow path: seeding
+    still goes through the real ``create`` / ``upsert`` code, only the
+    migration write-back conflicts.
     """
-
-    async def update(self, id: str, record: Record, *, expected_version: str | None = None) -> bool:
-        raise ConcurrencyError("simulated concurrent bump", context={"id": id})
-
-
-class _ConflictOnUpdateSyncDB(SyncMemoryDatabase):
-    """Sync mirror of :class:`_ConflictOnUpdateAsyncDB`."""
-
-    def update(self, id: str, record: Record, *, expected_version: str | None = None) -> bool:
-        raise ConcurrencyError("simulated concurrent bump", context={"id": id})
+    db.fail_on(
+        "update",
+        lambda call: ConcurrencyError(
+            "simulated concurrent bump", context={"id": call.arguments["id"]}
+        ),
+    )
+    return db
 
 
 async def test_persist_migration_cas_conflict_swallowed_async(
     migrator: Any,
 ) -> None:
     migrator("prefs", 1, _rename_color_to_theme)
-    db = _ConflictOnUpdateAsyncDB()
+    db = _conflict_on_update(ScriptedAsyncMemoryDatabase())
     store_v1 = AsyncUserStateStore.from_components(
         UserStateStoreConfig.from_dict(_doc_cfg(1)), db=db
     )
@@ -368,7 +367,7 @@ async def test_persist_migration_cas_conflict_swallowed_async(
 
 def test_persist_migration_cas_conflict_swallowed_sync(migrator: Any) -> None:
     migrator("prefs", 1, _rename_color_to_theme)
-    db = _ConflictOnUpdateSyncDB()
+    db = _conflict_on_update(ScriptedSyncMemoryDatabase())
     store_v1 = UserStateStore.from_components(UserStateStoreConfig.from_dict(_doc_cfg(1)), db=db)
     store_v2 = UserStateStore.from_components(
         UserStateStoreConfig.from_dict(_doc_cfg(2, persist_migrations=True)),

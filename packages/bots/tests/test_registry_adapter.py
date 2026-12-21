@@ -9,6 +9,7 @@ import pytest
 from dataknobs_bots.registry import DataKnobsRegistryAdapter, Registration
 from dataknobs_data import SortOrder, SortSpec
 from dataknobs_data.backends.memory import AsyncMemoryDatabase
+from dataknobs_data.testing import ScriptedAsyncMemoryDatabase
 
 
 class TestDataKnobsRegistryAdapter:
@@ -913,25 +914,21 @@ class TestDataKnobsRegistryAdapterSurfaceCompletion:
         assert await adapter.count_all(filter_metadata=None) == 2
 
 
-#: Every database the probe backend built, and every ``connect`` each received.
-_BUILT: list["_CountingMemoryDatabase"] = []
+#: Every database the probe backend built; each records the calls it received.
+_BUILT: list["_RecordsItsBuild"] = []
 
 
-class _CountingMemoryDatabase(AsyncMemoryDatabase):
-    """The in-process store, recording that it was built and how often it was opened.
+class _RecordsItsBuild(ScriptedAsyncMemoryDatabase):
+    """The in-process store, recording that it was built.
 
     Registered as a backend under its own name, so the adapter builds it through
-    the real factory, exactly as it builds any backend it is named.
+    the real factory, exactly as it builds any backend it is named. A registry
+    entry is a class, so recording the build takes a class of its own.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.connects = 0
         _BUILT.append(self)
-
-    async def connect(self) -> None:
-        self.connects += 1
-        await super().connect()
 
 
 async def test_two_concurrent_initializes_build_and_open_one_database() -> None:
@@ -947,13 +944,13 @@ async def test_two_concurrent_initializes_build_and_open_one_database() -> None:
     from dataknobs_data.backends import async_backends
 
     _BUILT.clear()
-    async_backends.register("counting_memory_test", _CountingMemoryDatabase)
+    async_backends.register("counting_memory_test", _RecordsItsBuild)
     adapter = DataKnobsRegistryAdapter(backend_type="counting_memory_test")
     try:
         await asyncio.gather(adapter.initialize(), adapter.initialize())
 
         assert len(_BUILT) == 1, "two concurrent initializes built two databases"
-        assert _BUILT[0].connects == 1, "one database was connected more than once"
+        assert len(_BUILT[0].calls_to("connect")) == 1, "one database was connected more than once"
         assert adapter._db is _BUILT[0]
     finally:
         await adapter.close()

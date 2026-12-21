@@ -1524,7 +1524,9 @@ change either.
 `dataknobs_data.testing` provides deterministic vector draws — for this
 package's own tests, and for consumers testing their own implementations of the
 `VectorStore` protocol — plus `HoldingStreamDatabase`, for testing that a
-consumer of `stream_read` closes the read it opened, and
+consumer of `stream_read` closes the read it opened,
+`ScriptedSyncMemoryDatabase` and `ScriptedAsyncMemoryDatabase`, for a memory
+database that records its calls and fails where a test tells it to, and
 `seed_elasticsearch_records`, for seeding a shared Elasticsearch corpus.
 
 Each helper builds its own `numpy.random.Generator`. Nothing here touches the
@@ -1596,6 +1598,77 @@ Filters are not applied, so every row reaches the consumer and a break is the
 consumer's own decision rather than an empty read's. `limit` is applied,
 because a bounded read is where a caller most expects the generator to have
 finished on its own — and it has not, which is usually the point.
+
+### `ScriptedSyncMemoryDatabase` and `ScriptedAsyncMemoryDatabase`
+
+A memory database that records every call it receives and raises where a test
+tells it to. Use it for a test of what a caller does when its database fails —
+a batch refused, one record refused, a connection that will not open — or of
+what the caller asked the database to do, rather than writing a subclass that
+overrides one method to raise or to count. Every call not told to fail runs
+the memory backend's own code, and what it stored is really stored.
+
+```python
+from dataknobs_data import Record
+from dataknobs_data.testing import ScriptedSyncMemoryDatabase
+
+db = ScriptedSyncMemoryDatabase()
+db.fail_on("create_batch", ValueError("batch refused"), calls=1)
+db.fail_on("create", ValueError("refused"), where=lambda r: r.get_value("n") == 2)
+
+rows = [Record({"n": n}) for n in (1, 2, 3)]
+try:
+    db.create_batch(rows)                   # the first batch is refused...
+except ValueError:
+    for row in rows:                        # ...so fall back to one at a time
+        try:
+            db.create(row)
+        except ValueError:
+            pass                            # n == 2 is refused
+
+assert sorted(r.get_value("n") for r in db.all()) == [1, 3]
+assert len(db.calls_to("create")) == 3
+assert db.calls_to("create_batch")[0].arguments["records"] == rows
+```
+
+`fail_on(operation, error, *, calls=None, where=None, when=None)` makes
+`operation` raise before it does anything, so a refused write writes nothing.
+A call fails when every filter given holds for it:
+
+| Argument | Meaning |
+|---|---|
+| `error` | an exception, raised as it is; an exception class, raised with a message naming the operation; or a factory taking the `DatabaseCall` and returning the exception |
+| `calls` | which calls to the operation fail, counting from 1 and counting every call to it since the database was made — `calls=1` fails the first only; `None` fails every call |
+| `where` | fails a call carrying a record this returns true for; for a batch, a call carrying any such record. Only for the operations that carry records: `create`, `update`, `upsert`, `create_batch`, `update_batch`, `upsert_batch` |
+| `when` | fails a call this returns true for, given the whole `DatabaseCall` — for what `where` cannot see, such as the `id` passed to `update` or `read` |
+
+It returns an `InjectedFault`, whose `clear()` lets the operation succeed again
+and whose `fired` counts how often it raised. A fault that could never fire is
+refused when it is set: an operation that is not scripted, a call number below
+1, or `where` on an operation that carries no record each raise `ValueError`,
+and an `error` that is a class but not an exception raises `TypeError`.
+
+| Member | Meaning |
+|---|---|
+| `calls` | every call received, in order, as `DatabaseCall(operation, arguments)`; `arguments` maps parameter name to what the caller passed. Clear it to start counting afresh; that does not renumber the calls a fault's `calls` names |
+| `calls_to(operation)` | the calls to one operation |
+| `SCRIPTED_OPERATIONS` | the operations recorded and scriptable: the record surface, the batch and streaming operations, `connect` and `close`. The vector surface is not among them |
+
+Two things follow from recording at the method rather than at the store. The
+calls the database makes to itself are recorded and can fail too: the memory
+`all()` and `stream_read(query)` call `search`, so a fault on `search` reaches
+both, and `update_batch` calls `update` once per record. And a `stream_read` is
+recorded, and fails, when it is first iterated, as a backend's own read does —
+not when it is called; a read created and never iterated leaves no record, so
+assert on `calls` as a whole when the claim is that the store was not reached.
+
+The log holds the caller's own objects rather than copies. A subclass that
+overrides an operation replaces its wrapper, so the override is recorded and
+scripted only if it calls `super()`. Nothing is locked: drive one instance from
+one thread or one event loop.
+
+The two classes are twins: the same arguments and the same log, with
+`fail_on` and `calls_to` synchronous on both, since neither waits on anything.
 
 ### `seed_elasticsearch_records`
 

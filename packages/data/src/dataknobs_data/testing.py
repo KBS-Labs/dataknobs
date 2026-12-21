@@ -6,7 +6,9 @@
 Deterministic vector draws, for this package's own tests and for consumers
 testing their own ``VectorStore`` implementations against the same protocol,
 plus :class:`HoldingStreamDatabase` for testing that a consumer of
-``stream_read`` closes the read it opened, and :func:`seed_elasticsearch_records`
+``stream_read`` closes the read it opened, :class:`ScriptedSyncMemoryDatabase`
+and :class:`ScriptedAsyncMemoryDatabase` for a memory database that records its
+calls and fails where a test tells it to, and :func:`seed_elasticsearch_records`
 for seeding a shared Elasticsearch corpus.
 
 Every helper here builds its own ``numpy.random.Generator`` rather than reading
@@ -26,14 +28,19 @@ Example:
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import functools
 import hashlib
+import inspect
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
+from dataknobs_common.callbacks import is_async_callable
 
-from dataknobs_data.backends.memory import AsyncMemoryDatabase
+from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
 from dataknobs_data.records import Record
 
 if TYPE_CHECKING:
@@ -42,14 +49,22 @@ if TYPE_CHECKING:
     from dataknobs_data.vector.embedding import TextEmbedder
 
 __all__ = [
+    "SCRIPTED_OPERATIONS",
+    "DatabaseCall",
     "DeterministicEmbedder",
+    "FaultError",
     "HoldingStreamDatabase",
+    "InjectedFault",
+    "ScriptedAsyncMemoryDatabase",
+    "ScriptedSyncMemoryDatabase",
     "chroma_embedding_function",
     "seed_elasticsearch_records",
     "text_embedding",
     "vector",
     "vectors",
 ]
+
+_T = TypeVar("_T")
 
 
 def vectors(count: int, dim: int, seed: int = 0) -> np.ndarray:
@@ -358,6 +373,326 @@ class HoldingStreamDatabase(AsyncMemoryDatabase):
                 yield Record(data=dict(row))
         finally:
             self.held -= 1
+
+
+SCRIPTED_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "connect", "close",
+        "create", "read", "update", "delete", "upsert", "exists", "get_version",
+        "search", "count", "all", "clear",
+        "create_batch", "read_batch", "update_batch", "upsert_batch", "delete_batch",
+        "stream_read", "stream_write",
+    }
+)  # fmt: skip
+"""The operations a scripted memory database records, and can be told to fail.
+
+The record surface and the lifecycle. The vector surface is not among them.
+"""
+
+#: The operations that carry records, and so the ones a fault's ``where`` can match.
+_RECORD_OPERATIONS: dict[str, Callable[[Mapping[str, Any]], list[Record]]] = {
+    "create": lambda arguments: [arguments["record"]],
+    "update": lambda arguments: [arguments["record"]],
+    "upsert": lambda arguments: [
+        value
+        for value in (arguments.get("id_or_record"), arguments.get("record"))
+        if isinstance(value, Record)
+    ],
+    "create_batch": lambda arguments: list(arguments["records"]),
+    "upsert_batch": lambda arguments: list(arguments["records"]),
+    "update_batch": lambda arguments: [record for _, record in arguments["updates"]],
+}
+
+
+@dataclass
+class DatabaseCall:
+    """One call a scripted memory database received.
+
+    Compared field by field, so a test can assert the call it expected. Not
+    hashable: its arguments are the caller's own objects, which need not be.
+
+    Attributes:
+        operation: The method called, such as ``"create_batch"``.
+        arguments: The arguments it was called with, by parameter name, as
+            the caller passed them; a parameter left to its default is absent.
+            The values are the caller's own objects, not copies, so a list
+            the caller changes afterwards reads changed here too.
+    """
+
+    operation: str
+    arguments: Mapping[str, Any]
+
+
+FaultError = BaseException | type[BaseException] | Callable[[DatabaseCall], BaseException]
+"""What a fault raises: an exception, an exception class, or a factory taking the call."""
+
+
+@dataclass(eq=False)
+class InjectedFault:
+    """A failure a scripted memory database was told to raise.
+
+    Returned by :meth:`ScriptedSyncMemoryDatabase.fail_on`; the database's
+    twin returns the same type.
+
+    Attributes:
+        operation: The operation that fails.
+        calls: Which calls to ``operation`` fail, counting from 1, or ``None``
+            for every call.
+        where: Which records fail, or ``None`` for any record.
+        when: Which calls fail, judged on the whole call, or ``None`` for any.
+        fired: How many times this fault has raised.
+    """
+
+    operation: str
+    error: FaultError
+    calls: frozenset[int] | None
+    where: Callable[[Record], bool] | None
+    when: Callable[[DatabaseCall], bool] | None
+    fired: int = 0
+    _faults: list[InjectedFault] = field(default_factory=list, repr=False)
+
+    @property
+    def active(self) -> bool:
+        """Whether the fault is still set, so that a matching call raises."""
+        return self in self._faults
+
+    def clear(self) -> None:
+        """Stop raising, so the operation succeeds from the next call on."""
+        if self in self._faults:
+            self._faults.remove(self)
+
+    def _matches(self, nth: int, call: DatabaseCall) -> bool:
+        if self.calls is not None and nth not in self.calls:
+            return False
+        if self.when is not None and not self.when(call):
+            return False
+        if self.where is None:
+            return True
+        return any(
+            self.where(record) for record in _RECORD_OPERATIONS[self.operation](call.arguments)
+        )
+
+    def _raise(self, call: DatabaseCall) -> None:
+        self.fired += 1
+        error = self.error
+        if isinstance(error, BaseException):
+            raise error
+        if isinstance(error, type):
+            raise error(f"{call.operation} failed: injected fault")
+        raised = error(call)
+        if not isinstance(raised, BaseException):
+            raise TypeError(
+                f"the error factory for {call.operation} returned {raised!r}, not an exception"
+            )
+        raise raised
+
+
+class _ScriptedDatabase:
+    """What both scripted memory databases share: the call log and the faults."""
+
+    calls: list[DatabaseCall]
+    _faults: list[InjectedFault]
+    _received: collections.Counter[str]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # Before the backend's own construction, which may call an operation.
+        self.calls = []
+        self._faults = []
+        # Kept apart from the log, so a test clearing the log to count afresh
+        # does not renumber the calls a fault is waiting for.
+        self._received = collections.Counter()
+        super().__init__(*args, **kwargs)
+
+    def calls_to(self, operation: str) -> list[DatabaseCall]:
+        """The calls to ``operation``, in the order they arrived."""
+        _check_operation(operation)
+        return [call for call in self.calls if call.operation == operation]
+
+    def fail_on(
+        self,
+        operation: str,
+        error: FaultError,
+        *,
+        calls: int | Iterable[int] | None = None,
+        where: Callable[[Record], bool] | None = None,
+        when: Callable[[DatabaseCall], bool] | None = None,
+    ) -> InjectedFault:
+        """Make ``operation`` raise ``error`` before it does anything.
+
+        Args:
+            operation: One of :data:`SCRIPTED_OPERATIONS`.
+            error: What to raise. An exception is raised as it is, the same
+                instance each time. An exception class is raised with a message
+                naming the operation. Anything else is called with the
+                :class:`DatabaseCall` and must return the exception to raise.
+            calls: Which calls to ``operation`` fail, counting from 1 and
+                counting every call to it since the database was made,
+                whether or not ``where`` matches; clearing :attr:`calls`
+                does not renumber them.
+                ``None``, the default, fails every call.
+            where: Fail only a call carrying a record this returns true for;
+                for a batch, a call carrying any such record. Only for an
+                operation that carries records: ``create``, ``update``,
+                ``upsert``, ``create_batch``, ``update_batch`` and
+                ``upsert_batch``.
+            when: Fail only a call this returns true for, given the
+                :class:`DatabaseCall`; for what ``where`` cannot see, such as
+                the ``id`` passed to ``update`` or ``read``.
+
+            A call fails when every one of ``calls``, ``where`` and ``when``
+            that was given holds for it.
+
+        Returns:
+            The fault; :meth:`InjectedFault.clear` lets the operation succeed
+            again.
+
+        Raises:
+            ValueError: For an operation that is not scripted, a call number
+                below 1, or ``where`` on an operation that carries no record.
+            TypeError: For an ``error`` that is a class but not an exception.
+        """
+        _check_operation(operation)
+        if where is not None and operation not in _RECORD_OPERATIONS:
+            raise ValueError(
+                f"{operation} carries no record for `where` to match; "
+                f"it can match {sorted(_RECORD_OPERATIONS)}"
+            )
+        if isinstance(error, type) and not issubclass(error, BaseException):
+            raise TypeError(f"{error!r} is a class but not an exception")
+        numbers = None if calls is None else frozenset([calls] if isinstance(calls, int) else calls)
+        if numbers is not None and any(number < 1 for number in numbers):
+            raise ValueError(f"calls count from 1; got {sorted(numbers)}")
+        fault = InjectedFault(operation, error, numbers, where, when, _faults=self._faults)
+        self._faults.append(fault)
+        return fault
+
+    def _enter(
+        self,
+        operation: str,
+        signature: inspect.Signature,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        """Record the call, then raise the first fault set on it that matches."""
+        bound = signature.bind(self, *args, **kwargs).arguments
+        call = DatabaseCall(operation, dict(list(bound.items())[1:]))
+        self.calls.append(call)
+        self._received[operation] += 1
+        nth = self._received[operation]
+        for fault in self._faults:
+            if fault.operation == operation and fault._matches(nth, call):
+                fault._raise(call)
+
+
+def _check_operation(operation: str) -> None:
+    if operation not in SCRIPTED_OPERATIONS:
+        raise ValueError(
+            f"{operation!r} is not scripted; scripted are {sorted(SCRIPTED_OPERATIONS)}"
+        )
+
+
+def _scripted(operation: str, body: Callable[..., Any]) -> Callable[..., Any]:
+    """``body``, recording each call and raising a matching fault before it runs.
+
+    Keeps ``body``'s flavour. A generator is entered on its first step, as a
+    backend's own read fails when it is first iterated, and is closed when its
+    consumer closes the wrapper.
+    """
+    signature = inspect.signature(body)
+
+    if inspect.isasyncgenfunction(body):
+
+        @functools.wraps(body)
+        async def scripted_async_gen(self: _ScriptedDatabase, *args: Any, **kwargs: Any) -> Any:
+            self._enter(operation, signature, args, kwargs)
+            async with contextlib.aclosing(body(self, *args, **kwargs)) as inner:
+                async for item in inner:
+                    yield item
+
+        return scripted_async_gen
+
+    if is_async_callable(body):
+
+        @functools.wraps(body)
+        async def scripted_async(self: _ScriptedDatabase, *args: Any, **kwargs: Any) -> Any:
+            self._enter(operation, signature, args, kwargs)
+            return await body(self, *args, **kwargs)
+
+        return scripted_async
+
+    if inspect.isgeneratorfunction(body):
+
+        @functools.wraps(body)
+        def scripted_gen(self: _ScriptedDatabase, *args: Any, **kwargs: Any) -> Any:
+            self._enter(operation, signature, args, kwargs)
+            return (yield from body(self, *args, **kwargs))
+
+        return scripted_gen
+
+    @functools.wraps(body)
+    def scripted(self: _ScriptedDatabase, *args: Any, **kwargs: Any) -> Any:
+        self._enter(operation, signature, args, kwargs)
+        return body(self, *args, **kwargs)
+
+    return scripted
+
+
+def _script_operations(cls: type[_T]) -> type[_T]:
+    """Wrap each of :data:`SCRIPTED_OPERATIONS` that ``cls`` inherits.
+
+    Installed after the class is made, so the operation gate does not wrap the
+    wrappers; each calls the inherited body, which asks the gate itself.
+    """
+    for operation in sorted(SCRIPTED_OPERATIONS):
+        setattr(cls, operation, _scripted(operation, getattr(cls, operation)))
+    return cls
+
+
+@_script_operations
+class ScriptedSyncMemoryDatabase(_ScriptedDatabase, SyncMemoryDatabase):
+    """A ``SyncMemoryDatabase`` that records its calls and fails where it is told to.
+
+    For a test of what a caller does when its database fails, or of what it
+    asked the database to do. Not a mock: every call that is not told to fail
+    runs the memory backend's own code, and what it stored is really stored.
+
+    A fault raises before the operation does anything, so a refused write
+    writes nothing. Every call is recorded, failed or not, in
+    :attr:`calls`, including the calls the database makes to itself: the
+    memory ``stream_read`` given a query calls ``search``, ``all`` calls
+    ``search``, and ``update_batch`` calls ``update`` per record, so a fault
+    on ``search`` reaches the first two.
+
+    The operations are wrapped on this class. A subclass that overrides one
+    replaces the wrapper, so its override is not recorded or scripted unless
+    it calls ``super()``. The log and the call counts take no lock: drive one
+    instance from one thread, or from one event loop.
+
+    Attributes:
+        calls: Every call received, in order, as :class:`DatabaseCall`.
+
+    Example:
+        ```python
+        db = ScriptedSyncMemoryDatabase()
+        db.fail_on("create_batch", ValueError("batch refused"), calls=1)
+        db.fail_on("create", ValueError("refused"), where=lambda r: r.get_value("n") == 2)
+
+        # the first batch fails; a caller falling back to one row at a time
+        # stores every row but the one with n == 2
+        ...
+        assert len(db.calls_to("create_batch")) == 1
+        ```
+    """
+
+
+@_script_operations
+class ScriptedAsyncMemoryDatabase(_ScriptedDatabase, AsyncMemoryDatabase):
+    """The async twin of :class:`ScriptedSyncMemoryDatabase`.
+
+    The same faults and the same call log, over ``AsyncMemoryDatabase``.
+    ``fail_on`` and ``calls_to`` are synchronous on both, because neither
+    waits on anything.
+    """
 
 
 def seed_elasticsearch_records(

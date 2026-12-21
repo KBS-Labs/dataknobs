@@ -26,13 +26,12 @@ from typing import TYPE_CHECKING, Any
 
 from dataknobs_common.testing import requires_package
 
-from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
+from dataknobs_data.testing import ScriptedAsyncMemoryDatabase, ScriptedSyncMemoryDatabase
 from dataknobs_data.user.store import AsyncUserStateStore, UserStateStore
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from dataknobs_data.records import Record
 
 SECTIONS = [{"name": "notes", "kind": "collection"}]
 
@@ -90,42 +89,28 @@ async def test_an_injected_async_handle_is_not_connected_by_the_store() -> None:
     called, rather than by inspecting private connection state -- the claim is
     about who makes the call.
     """
-    calls: list[str] = []
-
-    class _RecordsConnect(AsyncMemoryDatabase):
-        async def connect(self) -> None:
-            calls.append("connect")
-            await super().connect()
-
-    database = _RecordsConnect()
+    database = ScriptedAsyncMemoryDatabase()
     await database.connect()
-    calls.clear()
+    database.calls.clear()
 
     store = AsyncUserStateStore.from_components(config={"sections": list(SECTIONS)}, db=database)
     try:
         await store.add_record("user-1", "notes", {"text": "hello"})
-        assert calls == []
+        assert database.calls_to("connect") == []
     finally:
         await store.close()
 
 
 def test_an_injected_sync_handle_is_not_connected_by_the_store() -> None:
     """The twin's half of the same boundary."""
-    calls: list[str] = []
-
-    class _RecordsConnect(SyncMemoryDatabase):
-        def connect(self) -> None:
-            calls.append("connect")
-            super().connect()
-
-    database = _RecordsConnect()
+    database = ScriptedSyncMemoryDatabase()
     database.connect()
-    calls.clear()
+    database.calls.clear()
 
     store = UserStateStore.from_components(config={"sections": list(SECTIONS)}, db=database)
     try:
         store.add_record("user-1", "notes", {"text": "hello"})
-        assert calls == []
+        assert database.calls_to("connect") == []
     finally:
         store.close()
 
@@ -143,20 +128,16 @@ def test_an_injected_sync_handle_is_not_connected_by_the_store() -> None:
 # ownership of it closes a collaborator its caller is still using.
 
 
+def _creates_and_closes(
+    database: ScriptedAsyncMemoryDatabase | ScriptedSyncMemoryDatabase,
+) -> list[str]:
+    """The writes and closes ``database`` received, in order."""
+    return [call.operation for call in database.calls if call.operation in ("create", "close")]
+
+
 async def test_an_async_handle_injected_with_a_config_is_used_and_not_owned() -> None:
     """One handle, supplied through the config door: it is used, and left open."""
-    calls: list[str] = []
-
-    class _RecordsCalls(AsyncMemoryDatabase):
-        async def create(self, record: Record) -> str:
-            calls.append("create")
-            return await super().create(record)
-
-        async def close(self) -> None:
-            calls.append("close")
-            await super().close()
-
-    database = _RecordsCalls()
+    database = ScriptedAsyncMemoryDatabase()
     store = await AsyncUserStateStore.from_config(
         {"backend": "memory", "sections": list(SECTIONS)}, db=database
     )
@@ -164,27 +145,16 @@ async def test_an_async_handle_injected_with_a_config_is_used_and_not_owned() ->
     await store.close()
 
     # The write went through this handle, and ``close()`` left it alone.
-    assert calls == ["create"]
+    assert _creates_and_closes(database) == ["create"]
 
 
 def test_a_sync_handle_injected_with_a_config_is_used_and_not_owned() -> None:
     """The twin's half of the same door."""
-    calls: list[str] = []
-
-    class _RecordsCalls(SyncMemoryDatabase):
-        def create(self, record: Record) -> str:
-            calls.append("create")
-            return super().create(record)
-
-        def close(self) -> None:
-            calls.append("close")
-            super().close()
-
-    database = _RecordsCalls()
+    database = ScriptedSyncMemoryDatabase()
     store = UserStateStore.from_config(
         {"backend": "memory", "sections": list(SECTIONS)}, db=database
     )
     store.add_record("user-1", "notes", {"text": "hello"})
     store.close()
 
-    assert calls == ["create"]
+    assert _creates_and_closes(database) == ["create"]

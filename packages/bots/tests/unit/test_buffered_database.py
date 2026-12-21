@@ -13,28 +13,21 @@ from dataknobs_common import loop_shutdown
 from dataknobs_data import AsyncDatabase, Record
 from dataknobs_data.backends.memory import AsyncMemoryDatabase
 from dataknobs_data.backends.sqlite_async import AsyncSQLiteDatabase
+from dataknobs_data.testing import InjectedFault, ScriptedAsyncMemoryDatabase
 
 from dataknobs_bots.memory import ArtifactBank, BufferedDatabase, MemoryBank
 from dataknobs_bots.memory.bank import flush_banks
 from dataknobs_bots.memory.buffered import BankConnections
 
 
-class Refusing(AsyncMemoryDatabase):
-    """Refuses to store a record with one of ``refused`` as its name."""
-
-    refused: tuple[str, ...] = ()
-
-    async def create(self, record: Record) -> str:
-        self._check(record)
-        return await super().create(record)
-
-    async def update(self, id: str, record: Record, **kwargs: Any) -> bool:
-        self._check(record)
-        return await super().update(id, record, **kwargs)
-
-    def _check(self, record: Record) -> None:
-        if record.get_value("name") in self.refused:
-            raise ConnectionError("refused")
+def _refuse(db: ScriptedAsyncMemoryDatabase, *names: str) -> list[InjectedFault]:
+    """Have ``db`` refuse to store a record with one of ``names`` as its name."""
+    return [
+        db.fail_on(
+            operation, ConnectionError("refused"), where=lambda r: r.get_value("name") in names
+        )
+        for operation in ("create", "update")
+    ]
 
 
 async def _bank(db: AsyncDatabase, **kwargs: Any) -> MemoryBank:
@@ -76,12 +69,12 @@ async def test_nothing_is_read_or_written_before_the_records_are_read() -> None:
 
 
 async def test_a_refused_change_and_those_after_it_are_undone() -> None:
-    db = Refusing()
+    db = ScriptedAsyncMemoryDatabase()
     bank = await _bank(db)
     ann = bank.add({"name": "Ann"})
     await bank.flush()
 
-    db.refused = ("Bad",)
+    refused = _refuse(db, "Bad")
     bank.add({"name": "Bob"})
     bank.update(ann, {"name": "Bad"})
     bank.add({"name": "Cy"})
@@ -89,14 +82,16 @@ async def test_a_refused_change_and_those_after_it_are_undone() -> None:
         await bank.flush()
 
     assert sorted(_names(bank)) == await _stored(db)
-    db.refused = ()
+    for fault in refused:
+        fault.clear()
     await bank.flush()
     assert "Bad" not in await _stored(db)
 
 
 async def test_a_bank_that_cannot_be_flushed_undoes_the_banks_after_it() -> None:
-    dbs = [AsyncMemoryDatabase(), Refusing(), AsyncMemoryDatabase()]
-    dbs[1].refused = ("Ann",)
+    refusing = ScriptedAsyncMemoryDatabase()
+    _refuse(refusing, "Ann")
+    dbs = [AsyncMemoryDatabase(), refusing, AsyncMemoryDatabase()]
     banks = [await _bank(db) for db in dbs]
     for bank in banks:
         bank.add({"name": "Ann"})
@@ -196,19 +191,20 @@ async def test_a_bank_that_stores_as_it_is_called_needs_neither() -> None:
 
 
 async def test_a_database_that_could_not_be_connected_is_tried_again() -> None:
-    class Down(AsyncMemoryDatabase):
-        down = True
+    down = True
 
-        async def connect(self) -> None:
-            if self.down:
-                raise ConnectionError("unreachable")
+    def create() -> ScriptedAsyncMemoryDatabase:
+        db = ScriptedAsyncMemoryDatabase()
+        if down:
+            db.fail_on("connect", ConnectionError("unreachable"))
+        return db
 
     connections = BankConnections()
     with pytest.raises(ConnectionError):
-        await connections.get("notes", Down)
-    Down.down = False
-    first = await connections.get("notes", Down)
-    assert await connections.get("notes", Down) is first
+        await connections.get("notes", create)
+    down = False
+    first = await connections.get("notes", create)
+    assert await connections.get("notes", create) is first
 
 
 async def test_a_database_is_made_off_the_event_loop() -> None:

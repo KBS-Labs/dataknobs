@@ -1,22 +1,24 @@
 {
-  "timestamp": "2026-12-21T15:58:54Z",
+  "timestamp": "2026-12-21T16:47:08Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
-  "packages": "bots fsm",
+  "packages": "bots data fsm llm",
   "tested_packages": [
     "bots",
-    "fsm"
+    "data",
+    "fsm",
+    "llm"
   ],
-  "coverage_percent": 89.6,
+  "coverage_percent": 90.6,
   "package_hashes": {
-    "bots": "6bc11cd4480e9250e92679793eb83c7d3ae9c530489ae568dd19b73cb3edeb98",
+    "bots": "52066085f1b387cd72f3c80b97dcd5b0d58a77484ea0cc9bbbd8001483b90da6",
     "common": "a0c7c12617cb97f1533452f3813a51e2131261c5e24af2fb346afaa5c30c103d",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
-    "data": "4ca63a8a2be7faf495847f750350e7b2ab91b00ec0f650de49880c7890335d12",
+    "data": "8043654d6ff87fac5737ccc28d8544fc3b1b1ded37de76fffb051d5df07b5bdf",
     "fsm": "dbfced46300dc6026da191a358128b2b593432148a3b7d0d52f93dc85fe15bcc",
     "legacy": "62c8bb7efa5e96033069ccb6f7e6a9d76c48a96d617983f2c15282d1ad89d32b",
-    "llm": "d8fdf83d44c8adaf0758ab8982efbe6f7e71f759a3cc77a5cc7c5115f46a122d",
+    "llm": "8f824efba7efa443e010b44aa50be890102e2747fe707129c89b42f8962830b3",
     "structures": "545ea57390dc2b94d696140966730e6841716893d67c1a3b87622b0709ed26ee",
     "utils": "717e2421eec51c7db8dcd2d0bf9d1c0848fa099dd10f45a6753c6baf349997b8",
     "xization": "cc1b1380f17894997a87f0c6525a0163ca13235d4de8f621a47208be19be1099",
@@ -27,9 +29,9 @@
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
     "workspace_tests": "2f7027e64190faf4e1563d0ad282af7d5ff2edd23e6282f7d5b3e112d61b3d31",
-    "docs": "ee6f5cef031e6ee5c3602f5a098f1ba3619e143fe5ae03f7364a227245df6351"
+    "docs": "efe8a4496f83ead4ce4a42c00b74f29d5784075e5f98ae72ecdf3a5f8e789ecd"
   },
-  "total_seconds": 65,
+  "total_seconds": 114,
   "checks": {
     "workflow_lint": {
       "status": "pass",
@@ -54,7 +56,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 13
+      "duration_seconds": 19
     },
     "provisioning": {
       "status": "pass",
@@ -67,20 +69,24 @@
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 34,
-      "workspace_guards_seconds": 31,
+      "duration_seconds": 52,
+      "workspace_guards_seconds": 30,
       "suite_seconds": {
-        "bots": 26,
-        "fsm": 13
+        "bots": 22,
+        "data": 47,
+        "fsm": 10,
+        "llm": 42
       }
     },
     "integration_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 7,
+      "duration_seconds": 28,
       "suite_seconds": {
-        "bots": 7
+        "bots": 10,
+        "data": 28,
+        "llm": 5
       }
     },
     "documentation": {
@@ -88,7 +94,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "mkdocs",
-      "duration_seconds": 34
+      "duration_seconds": 37
     },
     "documentation_versions": {
       "status": "pass",
@@ -102,7 +108,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "docs-mirror-check.py",
-      "duration_seconds": 0
+      "duration_seconds": 1
     }
   }
 }
