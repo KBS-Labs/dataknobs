@@ -536,14 +536,8 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
         super().__init__(llm_config, prompt_builder=prompt_builder)
         self.adapter = OpenAIAdapter()
 
-    # Same finding as ``AsyncLLMProvider.initialize`` one level up, and the
-    # same answer: ``LLMProvider`` declares the pair sync, so the whole async
-    # subtree contradicts its own base. Resolving it moves the pair down into
-    # ``SyncLLMProvider`` --- a public-ABC contract change needing consumer
-    # verification, argued and deferred where the base declares it. Suppressed
-    # here for that decision, not because this override is wrong.
-    async def initialize(self) -> None:  # type: ignore[override]
-        """Initialize OpenAI client."""
+    async def _open_client(self) -> None:
+        """Build the OpenAI SDK client."""
         try:
             import openai
 
@@ -564,7 +558,6 @@ class OpenAIProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 ),
             )
             await self._check_start()
-            self._is_initialized = True
         except ImportError as e:
             raise ImportError(
                 "openai package not installed. Install with: pip install openai"

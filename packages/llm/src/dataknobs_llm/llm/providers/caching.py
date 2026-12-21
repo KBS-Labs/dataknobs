@@ -210,38 +210,58 @@ class SqliteEmbeddingCache(EmbeddingCache):
     def __init__(self, db_path: str | Path) -> None:
         self._db_path = Path(db_path)
         self._conn: Any = None  # aiosqlite.Connection
+        self._opening: asyncio.Task[None] | None = None
 
     async def initialize(self) -> None:
         """Open the database and create the embeddings table if needed.
 
         Idempotent — safe to call multiple times. Subsequent calls are
-        no-ops if the connection is already open.
+        no-ops if the connection is already open, and a call made while
+        another is opening it waits for that one.
         """
         if self._conn is not None:
             return
+        loop = asyncio.get_running_loop()
+        opening = self._opening
+        if opening is None or opening.get_loop() is not loop:
+            opening = loop.create_task(self._open())
+            # Read when nobody is left to await it, so it is not reported as lost
+            opening.add_done_callback(lambda task: task.cancelled() or task.exception())
+            self._opening = opening
+        await asyncio.shield(opening)
 
+    async def _open(self) -> None:
         try:
-            import aiosqlite
-        except ImportError:
-            raise ImportError(
-                "SqliteEmbeddingCache requires aiosqlite. "
-                "Install it with: pip install 'dataknobs-llm[sqlite-cache]'"
-            ) from None
+            try:
+                import aiosqlite
+            except ImportError:
+                raise ImportError(
+                    "SqliteEmbeddingCache requires aiosqlite. "
+                    "Install it with: pip install 'dataknobs-llm[sqlite-cache]'"
+                ) from None
 
-        await asyncio.to_thread(self._db_path.parent.mkdir, parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(str(self._db_path))
-        await self._conn.execute("PRAGMA journal_mode=WAL")
-        await self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS embeddings (
-                cache_key TEXT PRIMARY KEY,
-                model TEXT NOT NULL,
-                vector BLOB NOT NULL,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-            """
-        )
-        await self._conn.commit()
+            await asyncio.to_thread(self._db_path.parent.mkdir, parents=True, exist_ok=True)
+            conn = await aiosqlite.connect(str(self._db_path))
+            try:
+                await conn.execute("PRAGMA journal_mode=WAL")
+                await conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS embeddings (
+                        cache_key TEXT PRIMARY KEY,
+                        model TEXT NOT NULL,
+                        vector BLOB NOT NULL,
+                        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                    )
+                    """
+                )
+                await conn.commit()
+            except BaseException:
+                await conn.close()
+                raise
+            self._conn = conn
+        finally:
+            if self._opening is asyncio.current_task():
+                self._opening = None
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -472,58 +492,33 @@ class CachingEmbedProvider(AsyncLLMProvider):
 
     # -- Lifecycle ---------------------------------------------------------
 
-    # Same finding as ``AsyncLLMProvider.initialize`` one level up, and the
-    # same answer: ``LLMProvider`` declares the pair sync, so the whole async
-    # subtree contradicts its own base. Resolving it moves the pair down into
-    # ``SyncLLMProvider`` --- a public-ABC contract change needing consumer
-    # verification, argued and deferred where the base declares it. Suppressed
-    # here for that decision, not because this override is wrong.
-    async def initialize(self) -> None:  # type: ignore[override]
-        """Initialize the inner provider (if not already) and the cache.
+    async def _open_client(self) -> None:
+        """Start the inner provider (if it is not started) and open the cache.
 
-        Skips inner initialization when the inner provider is already
-        initialized — e.g. when wrapping a provider that was created and
-        initialized by ``DynaBot.from_config()``. Re-initializing would
-        open duplicate connections (aiohttp sessions for Ollama, etc.).
-
-        When the inner IS initialized here, ``_owns_inner`` is set to
-        ``True`` so that ``close()`` knows to close it. When the inner
-        was already initialized (pre-owned), ``close()`` leaves it alone.
+        An inner provider already started, e.g. one created and started by
+        ``DynaBot.from_config()``, is not started again: it belongs to
+        whoever started it. One started here belongs to this wrapper, and
+        :meth:`close` closes it.
         """
         if not self._inner.is_initialized:
             await self._inner.initialize()
             self._owns_inner = True
         await self._cache.initialize()
-        self._is_initialized = True
 
-    # Same finding as ``AsyncLLMProvider.initialize`` one level up, and the
-    # same answer: ``LLMProvider`` declares the pair sync, so the whole async
-    # subtree contradicts its own base. Resolving it moves the pair down into
-    # ``SyncLLMProvider`` --- a public-ABC contract change needing consumer
-    # verification, argued and deferred where the base declares it. Suppressed
-    # here for that decision, not because this override is wrong.
-    async def close(self) -> None:  # type: ignore[override]
-        """Close the cache, and the inner provider only if we own it.
-
-        When the inner provider was already initialized before wrapping
-        (pre-owned), the original owner is responsible for closing it.
-        Only providers that were initialized by this wrapper are closed.
-        """
-        if self._is_closing:
-            return
-        self._is_closing = True
-        await close_if_owned(
-            self._inner,
-            self._owns_inner,
-            on_error=lambda _exc: logger.exception("Error closing inner provider"),
-        )
+    async def _close_client(self) -> None:
+        """Close the cache, and the inner provider only if this wrapper started it."""
+        try:
+            await close_if_owned(
+                self._inner,
+                self._owns_inner,
+                on_error=lambda _exc: logger.exception("Error closing inner provider"),
+            )
+        finally:
+            self._owns_inner = False
         try:
             await self._cache.close()
         except Exception:
             logger.exception("Error closing embedding cache")
-        self._is_initialized = False
-        self._is_closing = False
-        self._owns_inner = False
 
     # -- Passthrough methods -----------------------------------------------
 

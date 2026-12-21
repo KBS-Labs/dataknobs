@@ -1308,13 +1308,32 @@ with SyncLLMProvider(config={"model": "llama3.2"}) as provider:
 
 Using `async with` on an `AsyncLLMProvider` calls `initialize()` on entry and `close()` on exit. Using `with` on an async provider raises `TypeError` — always use `async with`.
 
+### Starting a Provider
+
+An async provider's client belongs to the event loop it was opened on, and
+`initialize()` opens it once per loop:
+
+- A provider already started on the running loop is left as it is, so calling
+  `initialize()` again, or entering `async with` after it, opens no second
+  client.
+- Callers that start a provider at the same time share one start. If it fails,
+  each of them gets its error, and the next call starts again.
+- The client is closed by `close()`, or as its event loop shuts down
+  (`asyncio.run()` and pytest-asyncio both shut their loops down). The provider
+  can then be started on the next loop.
+- A client whose loop was closed without shutting down cannot be closed. The
+  next start drops it, logs a warning, and opens a new one.
+- A provider whose client is open on another loop that is still running, in
+  another thread, refuses to start with `ConcurrencyError`. A provider holds
+  one client, so it serves one loop at a time.
+
 ### Provider Close Behavior
 
 `close()` is idempotent and safe to call multiple times. On close:
 
 1. In-flight requests are cancelled via `asyncio.Task.cancel()`
 2. The `_close_client()` hook is called (subclass extension point)
-3. Provider state is reset (`_is_initialized = False`)
+3. Provider state is reset (`_is_initialized = False`), even if the hook raised
 
 ### Readiness Guard
 
@@ -1322,21 +1341,25 @@ All completion and embedding methods call `_check_ready()` before processing. Th
 
 ### Implementing Custom Providers
 
-When subclassing `AsyncLLMProvider`, override `_close_client()` to clean up provider-specific HTTP clients:
+When subclassing `AsyncLLMProvider`, open the client in `_open_client()` and close it in `_close_client()`. Leave `initialize()` and `close()` to the base class, which call them:
 
 ```python
 class MyProvider(AsyncLLMProvider):
-    async def initialize(self) -> None:
-        await super().initialize()
+    async def _open_client(self) -> None:
+        """Open the httpx client."""
         self._client = httpx.AsyncClient(timeout=30.0)
 
     async def _close_client(self) -> None:
         """Close the httpx client."""
-        if hasattr(self, "_client"):
+        if self._client is not None:
             await self._client.aclose()
 ```
 
-The base `_close_client()` is a no-op — only override it if your provider manages an HTTP client or other closeable resource.
+`_open_client()` is called once per event loop, as described under
+[Starting a Provider](#starting-a-provider). A provider that overrides
+`initialize()` instead opens a client each time it is called, and nothing
+closes the one before. Both base hooks are no-ops, so override only what your
+provider has to open and close.
 
 ---
 

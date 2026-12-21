@@ -95,11 +95,13 @@ if TYPE_CHECKING:
 
 from dataknobs_common.clock import utc_now
 from dataknobs_common.exceptions import (
+    ConcurrencyError,
     OperationError,
     RateLimitError,
     ResourceError,
     ValidationError,
 )
+from dataknobs_common.loop_shutdown import LoopShutdownHook, at_loop_shutdown
 from dataknobs_common.structured_config import StructuredConfig
 from dataknobs_llm.exceptions import ContextLengthExceededError, DestinationNotAllowedError
 from .destinations import check_allowed_destinations, destination_allowed
@@ -112,6 +114,13 @@ from dataknobs_llm.prompts import AsyncPromptBuilder, PromptBuilder
 from dataknobs_config.config import Config
 
 logger = logging.getLogger(__name__)
+
+
+def _read_outcome(task: asyncio.Task[Any]) -> None:
+    """Read a finished task's exception, which its awaiters have already raised."""
+    if not task.cancelled():
+        task.exception()
+
 
 # Item value yielded by a vendor stream, threaded through _iter_translated.
 _StreamItem = TypeVar("_StreamItem")
@@ -3402,7 +3411,18 @@ class ConfigOverrideMixin:
 
 
 class AsyncLLMProvider(LLMProvider, ConfigOverrideMixin):
-    """Async LLM provider interface."""
+    """Async LLM provider interface.
+
+    A provider's client belongs to the event loop it was opened on.
+    :meth:`initialize` opens it once per loop, through :meth:`_open_client`,
+    and it is closed by :meth:`close` or as its loop shuts down.
+    """
+
+    # The loop the open client belongs to, a start under way, and the hook
+    # that closes the client as its loop shuts down.
+    _client_loop: asyncio.AbstractEventLoop | None = None
+    _starting: asyncio.Task[None] | None = None
+    _shutdown: LoopShutdownHook | None = None
 
     @abstractmethod
     async def complete(
@@ -3827,8 +3847,92 @@ class AsyncLLMProvider(LLMProvider, ConfigOverrideMixin):
     # design decision. The ceiling falls by two for this reason rather than
     # because the code improved.
     async def initialize(self) -> None:  # type: ignore[override]
-        """Initialize the async LLM client."""
-        self._is_initialized = True
+        """Open the provider's client on the running event loop.
+
+        Once per loop. A provider already started on this loop is left as it
+        is, and a caller arriving while a start is under way waits for that
+        start, and gets its error if it fails; the next call starts again.
+        The client is closed by :meth:`close`, or as its loop shuts down,
+        after which the provider can be started on another loop.
+
+        A provider builds its client in :meth:`_open_client`, not here. One
+        that overrides this method instead opens a client each time it is
+        called, as every provider used to.
+
+        Raises:
+            ConcurrencyError: The client is open, or opening, on another event
+                loop that is still running. A provider holds one client, so it
+                serves one loop at a time.
+        """
+        loop = asyncio.get_running_loop()
+        starting = self._starting
+        if starting is not None and starting.get_loop() is loop:
+            await asyncio.shield(starting)
+            return
+        if self._is_initialized and self._client_loop is loop:
+            return
+        self._let_go_of_another_loops_client()
+        task = loop.create_task(self._start())
+        # Read when nobody is left to await it, so it is not reported as lost
+        task.add_done_callback(_read_outcome)
+        self._starting = task
+        await asyncio.shield(task)
+
+    async def _start(self) -> None:
+        """Open the client, and close it as its loop shuts down."""
+        try:
+            await self._open_client()
+            self._client_loop = asyncio.get_running_loop()
+            self._is_initialized = True
+            self._shutdown = await at_loop_shutdown(self._close_as_loop_ends)
+        finally:
+            if self._starting is asyncio.current_task():
+                self._starting = None
+
+    def _let_go_of_another_loops_client(self) -> None:
+        """Forget a client opened on another loop, which only that loop can close.
+
+        Raises:
+            ConcurrencyError: That loop is still running.
+        """
+        starting = self._starting
+        if starting is not None and not starting.get_loop().is_closed():
+            raise ConcurrencyError(
+                f"{type(self).__name__} is starting on another event loop; "
+                "a provider serves one loop at a time"
+            )
+        other = self._client_loop
+        if other is None or not self._is_initialized:
+            return
+        if other.is_running():
+            raise ConcurrencyError(
+                f"{type(self).__name__} is open on another event loop that is still "
+                "running; a provider serves one loop at a time"
+            )
+        logger.warning(
+            "The client of %s was not closed: its event loop was %s",
+            type(self).__name__,
+            "closed without shutting down its asynchronous generators"
+            if other.is_closed()
+            else "stopped without being closed",
+        )
+        if self._shutdown is not None:
+            self._shutdown.cancel()
+            self._shutdown = None
+        self._client_loop = None
+        self._is_initialized = False
+
+    async def _open_client(self) -> None:
+        """Open the client requests are sent through (hook).
+
+        Called by :meth:`initialize`, once per event loop. A provider that
+        refuses its server (:meth:`_check_start`) does so here. Default:
+        nothing to open.
+        """
+
+    async def _close_as_loop_ends(self) -> None:
+        self._shutdown = None
+        await self.close()
 
     async def _check_start(self) -> None:
         """Refuse to start when the server itself is not allowed.
@@ -3908,11 +4012,18 @@ class AsyncLLMProvider(LLMProvider, ConfigOverrideMixin):
             await asyncio.gather(*self._in_flight, return_exceptions=True)
             self._in_flight.clear()
 
-        # Close the HTTP client (subclass hook)
-        await self._close_client()
+        # Closed now, so not again as its loop shuts down
+        if self._shutdown is not None:
+            self._shutdown.cancel()
+            self._shutdown = None
 
-        self._is_initialized = False
-        self._is_closing = False
+        try:
+            # Close the HTTP client (subclass hook)
+            await self._close_client()
+        finally:
+            self._client_loop = None
+            self._is_initialized = False
+            self._is_closing = False
 
     async def _close_client(self) -> None:
         """Close the underlying HTTP client.

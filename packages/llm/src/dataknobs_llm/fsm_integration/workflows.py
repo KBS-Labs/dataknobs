@@ -14,12 +14,15 @@ from typing import Any, Dict, List, Union, Callable
 from dataclasses import dataclass
 from enum import Enum
 import asyncio
+import logging
 
 from dataknobs_fsm.api.simple import SimpleFSM
 from dataknobs_fsm.core.data_modes import DataHandlingMode
 from dataknobs_llm.llm.base import AsyncLLMProvider, LLMConfig, LLMMessage, LLMResponse
 from dataknobs_llm.llm.providers import create_llm_provider
 from dataknobs_llm.llm.utils import MessageTemplate, MessageBuilder, ResponseParser
+
+logger = logging.getLogger(__name__)
 
 
 class WorkflowType(Enum):
@@ -387,12 +390,14 @@ class LLMWorkflow:
             step.model_config if step and step.model_config else self.config.default_model_config
         )
 
-        for built_from, provider in self._providers:
-            if built_from == config:
-                return provider
-
-        provider = create_llm_provider(config, is_async=True)
-        self._providers.append((config, provider))
+        provider = next(
+            (built for built_from, built in self._providers if built_from == config), None
+        )
+        if provider is None:
+            provider = create_llm_provider(config, is_async=True)
+            self._providers.append((config, provider))
+        # Every time: another execution may have started it and still be
+        # waiting for it, and a started provider returns at once
         await provider.initialize()
         return provider
 
@@ -642,9 +647,25 @@ Based on the reasoning above, provide the final solution:"""
         await self._retriever.index_documents(documents)
 
     async def close(self) -> None:
-        """Close all providers."""
+        """Close all providers.
+
+        Each is closed even if another cannot be. The first failure is
+        raised once all have been tried, and any later one is logged.
+
+        Raises:
+            Exception: The first error a provider's ``close()`` raised.
+        """
+        failure: Exception | None = None
         for _, provider in self._providers:
-            await provider.close()
+            try:
+                await provider.close()
+            except Exception as exc:
+                if failure is None:
+                    failure = exc
+                else:
+                    logger.exception("Error closing a workflow provider")
+        if failure is not None:
+            raise failure
 
 
 def create_simple_llm_workflow(
