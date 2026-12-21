@@ -586,10 +586,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `load_into()` changes the target's sections in memory, and
     `await target.flush()` stores them.
   - `auto_save(artifact)` stores the artifact's sections, then saves the
-    artifact if it validates. A failed save is logged, not raised. The wizard
-    and the bank tools save through it, so the catalog never holds a record
-    that a section's database refused. `save_to_catalog` also stores the
-    sections before it saves.
+    artifact if it validates. A section write the database refuses is raised,
+    as it is wherever a bank is stored; a failed catalog save is logged, not
+    raised. The wizard and the bank tools save through it, so the catalog
+    never holds a record that a section's database refused. `save_to_catalog`
+    also stores the sections before it saves.
   - A bank tool saves the artifact once per call, after its change is stored.
     It used to register a hook on the bank that saved the whole artifact for
     each record changed afterwards, by anything. `create_auto_save_hook` is

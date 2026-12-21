@@ -1553,7 +1553,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         else:
             db = await asyncio.to_thread(create)
             await db.connect()
-        # Unless another of the conversation's turns opened it meanwhile
+        # Unless another of the conversation's turns opened it meanwhile;
+        # a memory database left over then holds nothing that needs closing
         slot.catalog = slot.catalog or ArtifactBankCatalog(
             db,
             artifact_config=self._artifact_config,
