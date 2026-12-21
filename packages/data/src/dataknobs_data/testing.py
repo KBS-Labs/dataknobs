@@ -404,9 +404,12 @@ _RECORD_OPERATIONS: dict[str, Callable[[Mapping[str, Any]], list[Record]]] = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass
 class DatabaseCall:
     """One call a scripted memory database received.
+
+    Compared field by field, so a test can assert the call it expected. Not
+    hashable: its arguments are the caller's own objects, which need not be.
 
     Attributes:
         operation: The method called, such as ``"create_batch"``.
