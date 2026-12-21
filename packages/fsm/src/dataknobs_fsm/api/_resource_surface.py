@@ -11,9 +11,9 @@ with no shared base, and each grew its own resource surface. They grew
 offered no way to add one, and the advanced class could add one but not list
 them. A caller wanting both had to pick the class by which half it had.
 
-This module is the shared layer that difference was evidence for. All three
-methods are synchronous on every class --- registering and listing touch only
-the manager's own dict, and the record is read after teardown has finished ---
+This module is the shared layer that difference was evidence for. Every
+member is synchronous on every class --- registering and listing touch only
+the manager's own dict, and the records are read after teardown has finished ---
 so one mixin serves the async class as well as the two sync ones.
 
 Private module, public methods: the mixin is not an extension point and is not
@@ -119,3 +119,24 @@ class ResourceSurface:
         exactly one of the three, which is the case this record exists for.
         """
         return self._resource_manager.unclosed_providers
+
+    @property
+    def unreleased_resources(self) -> Mapping[tuple[str, str], str]:
+        """Acquired resources a provider failed to take back, to the reason.
+
+        Keyed by ``(owner_id, resource_name)``. Empty is the normal answer,
+        and the companion of :attr:`unclosed_providers`: a caller checking
+        that nothing was left open asserts both::
+
+            with SimpleFSM(config) as fsm:
+                ...
+            assert not fsm.unclosed_providers
+            assert not fsm.unreleased_resources
+
+        A release that fails during a run is logged by the engine and the run
+        goes on; one that fails at teardown does not stop teardown. Either way
+        it is recorded here. A pooled provider's resources go back to its
+        pool, which while open handles a failure itself, so none is recorded. See
+        :attr:`~dataknobs_fsm.resources.manager.ResourceManager.unreleased_resources`.
+        """
+        return self._resource_manager.unreleased_resources

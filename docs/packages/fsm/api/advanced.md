@@ -1051,6 +1051,7 @@ for entry in trace:
 | `register_resource(name, resource)` | Register a provider, by instance or config dict | None |
 | `get_resources()` | Names of the registered providers | list[str] |
 | `unclosed_providers` | *(property)* Providers whose teardown did not complete | Mapping[str, str] |
+| `unreleased_resources` | *(property)* Resources whose release failed, by `(owner_id, resource_name)` | Mapping[tuple[str, str], str] |
 | `get_available_transitions(state_name)` | Get available transitions | List[Dict] |
 | `inspect_state(state_name)` | Inspect state config | Dict |
 | `visualize_fsm()` | Generate DOT visualization | str |

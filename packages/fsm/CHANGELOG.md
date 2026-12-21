@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`unreleased_resources`** on `ResourceManager`, `SimpleFSM`, `AdvancedFSM`
+  and `AsyncSimpleFSM`: every release whose provider raised, during a run or at
+  teardown, keyed by `(owner_id, resource_name)`, to the reason. Empty is the
+  normal answer; assert it beside `unclosed_providers`. Read-only and kept for
+  the manager's life, like `unclosed_providers`. A pooled provider's failures
+  stay with its pool and are not recorded here.
+
 - **`AsyncExecutionEngine(offload_functions=False)`** calls synchronous functions
   on the event loop, one at a time, rather than on worker threads. The default is
   unchanged.
@@ -104,6 +111,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the operation's own, and an unbounded wait.
 
 ### Changed
+
+- **BREAKING: `ResourceManager.release_all()` raises an `ExceptionGroup`.** It
+  attempts every resource the owner holds and then raises one group holding each
+  release that failed, each with a note naming the resource. It used to raise the
+  first provider's exception and leave the owner's remaining resources
+  unreleased. `except Exception` still catches it; code catching a specific
+  provider exception from `release_all` moves to `except*`.
+- **`ResourceManager.release()` drops the owner's entry even when the provider's
+  `release` raises.** The failure is recorded in `unreleased_resources` and still
+  propagates. The owner no longer holds the resource afterwards, so `acquire`
+  does not hand it out again and teardown does not release it a second time.
+- **The engine logs each resource that fails to release when a subflow
+  returns.** It logged only the count `release_all` reports.
 
 - **BREAKING: `execution_strategy` chooses the arc.** The key was accepted and
   never read: every FSM ran `depth_first`. The builder now passes it to
@@ -364,6 +384,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `current_network` metadata key.
 
 ### Fixed
+
+- **A resource that fails to release no longer stops teardown.**
+  `ResourceManager.close()`, documented never to raise, raised the first failed
+  release and closed no provider at all; `cleanup()` did the same. Each release is
+  now isolated: a failure is recorded in `unreleased_resources`, the remaining
+  resources are released, and every provider is closed.
+- **`release_all()` releases only its own owner's resources.** Owners were found
+  by matching the start of a `"owner:resource"` key, so `release_all("o")` also
+  took the resources of an owner named `"o:x"` out of tracking without returning
+  them to their provider, and teardown did the same to any owner whose id
+  contained `":"`. Owner ids are built from state names, which may contain one.
+  The key is now the `(owner, resource)` pair, so owner `"o:x"` holding `"db"`
+  and owner `"o"` holding `"x:db"` are also no longer one entry.
+- **`SimpleFSM` and `AsyncSimpleFSM` build each configured resource once.** Both
+  built every resource the configuration declares twice and closed only the
+  second, so the first stayed open until garbage collection; for a database
+  resource, a connection. They now use the built FSM's own resource manager, as
+  `AdvancedFSM` does.
 
 - **A step through `AdvancedFSM` supplies the resources a state or arc
   declares.** `context.resources` was empty in every function a step ran, so one

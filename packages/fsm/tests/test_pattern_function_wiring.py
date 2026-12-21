@@ -14,9 +14,9 @@ They FAIL against the unwired pattern and PASS once the instances are routed
 through ``custom_functions=`` plus state-level ``functions`` blocks (the
 idiom proven by ``examples/database_etl.py``).
 
-Construction touches no filesystem (resource providers are created lazily
-and ``_setup_resources`` logs construction errors today), so these tests
-use throwaway paths and assert purely on the built FSM's structure.
+Construction touches no filesystem (the configured resource providers are
+built with the FSM but open nothing until first used), so these tests use
+throwaway paths and assert purely on the built FSM's structure.
 """
 
 from __future__ import annotations
