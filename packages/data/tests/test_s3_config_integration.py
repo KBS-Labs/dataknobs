@@ -1,8 +1,11 @@
-"""Test S3 backend configuration integration."""
+"""Test S3 backend configuration integration.
+
+These build databases from configuration and never connect, so they need no
+S3: the backend makes its client in ``connect()``, not on construction.
+"""
 
 import os
 import pytest
-from unittest.mock import patch, MagicMock
 from dataknobs_config import Config
 from dataknobs_data.backends.s3 import SyncS3Database
 
@@ -10,14 +13,8 @@ from dataknobs_data.backends.s3 import SyncS3Database
 class TestS3ConfigIntegration:
     """Test S3 backend integration with Config class."""
 
-    @patch("boto3.client")
-    def test_s3_config_integration(self, mock_boto_client):
+    def test_s3_config_integration(self):
         """Test that SyncS3Database can be instantiated via Config."""
-        # Mock S3 client
-        mock_s3 = MagicMock()
-        mock_boto_client.return_value = mock_s3
-        mock_s3.head_bucket.return_value = {}  # Bucket exists
-
         # Create configuration
         config = Config()
         config.load(
@@ -45,14 +42,8 @@ class TestS3ConfigIntegration:
         assert db.region == "us-west-2"
         assert db.max_workers == 20
 
-    @patch("boto3.client")
-    def test_s3_config_with_environment_variables(self, mock_boto_client, monkeypatch):
+    def test_s3_config_with_environment_variables(self, monkeypatch):
         """Test S3 configuration with environment variable substitution."""
-        # Mock S3 client
-        mock_s3 = MagicMock()
-        mock_boto_client.return_value = mock_s3
-        mock_s3.head_bucket.return_value = {}  # Bucket exists
-
         # Detect if we're running in Docker container
         if os.path.exists("/.dockerenv") or os.environ.get("DOCKER_CONTAINER"):
             localstack_host = "localstack"
@@ -91,14 +82,8 @@ class TestS3ConfigIntegration:
         assert db.region == "eu-west-1"
         assert db.endpoint_url == f"http://{localstack_host}:4566"
 
-    @patch("boto3.client")
-    def test_s3_config_with_defaults(self, mock_boto_client, monkeypatch):
+    def test_s3_config_with_defaults(self, monkeypatch):
         """Test S3 configuration with default values."""
-        # Mock S3 client
-        mock_s3 = MagicMock()
-        mock_boto_client.return_value = mock_s3
-        mock_s3.head_bucket.return_value = {}  # Bucket exists
-
         # Remove environment variable if set
         monkeypatch.delenv("S3_BUCKET", raising=False)
 
@@ -126,14 +111,8 @@ class TestS3ConfigIntegration:
         assert db.prefix == "default-prefix/"
         assert db.region == "us-east-1"
 
-    @patch("boto3.client")
-    def test_s3_from_config_directly(self, mock_boto_client):
+    def test_s3_from_config_directly(self):
         """Test creating SyncS3Database directly with from_config."""
-        # Mock S3 client
-        mock_s3 = MagicMock()
-        mock_boto_client.return_value = mock_s3
-        mock_s3.head_bucket.return_value = {}  # Bucket exists
-
         config_dict = {
             "bucket": "direct-bucket",
             "prefix": "direct/",

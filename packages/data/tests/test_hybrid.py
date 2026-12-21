@@ -1,8 +1,8 @@
 """Tests for hybrid search module."""
 
 import pytest
-from unittest.mock import MagicMock
 
+from dataknobs_data.records import Record
 from dataknobs_data.vector.hybrid import (
     FusionStrategy,
     HybridSearchConfig,
@@ -96,11 +96,10 @@ class TestHybridSearchResult:
 
     def test_result_creation(self):
         """Test creating a hybrid search result."""
-        mock_record = MagicMock()
-        mock_record.id = "test-id"
+        record = Record({"text": "a"}, id="test-id")
 
         result = HybridSearchResult(
-            record=mock_record,
+            record=record,
             combined_score=0.85,
             text_score=0.9,
             vector_score=0.8,
@@ -115,12 +114,11 @@ class TestHybridSearchResult:
 
     def test_result_sorting(self):
         """Test that results sort by combined score descending."""
-        mock_record = MagicMock()
-        mock_record.id = "test-id"
+        record = Record({"text": "a"}, id="test-id")
 
-        result1 = HybridSearchResult(record=mock_record, combined_score=0.5)
-        result2 = HybridSearchResult(record=mock_record, combined_score=0.8)
-        result3 = HybridSearchResult(record=mock_record, combined_score=0.3)
+        result1 = HybridSearchResult(record=record, combined_score=0.5)
+        result2 = HybridSearchResult(record=record, combined_score=0.8)
+        result3 = HybridSearchResult(record=record, combined_score=0.3)
 
         results = sorted([result1, result2, result3])
         assert results[0].combined_score == 0.8
@@ -129,11 +127,10 @@ class TestHybridSearchResult:
 
     def test_result_repr(self):
         """Test string representation of result."""
-        mock_record = MagicMock()
-        mock_record.id = "doc-123"
+        record = Record({"text": "a"}, id="doc-123")
 
         result = HybridSearchResult(
-            record=mock_record,
+            record=record,
             combined_score=0.75,
             text_score=0.8,
             vector_score=0.7,

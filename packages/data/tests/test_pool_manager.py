@@ -2,10 +2,10 @@
 
 import asyncio
 from dataclasses import dataclass
-from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote, urlparse
 
 import pytest
+from dataknobs_common.testing import requires_postgres
 
 from dataknobs_data.pooling import (
     BasePoolConfig,
@@ -221,8 +221,8 @@ class TestPostgresPoolConfig:
 
 
 @dataclass
-class MockPoolConfig(BasePoolConfig):
-    """Mock implementation of BasePoolConfig for testing."""
+class KeyedPoolConfig(BasePoolConfig):
+    """A pool config keyed on host and port, for a manager of ``CountingPool``."""
 
     host: str = "localhost"
     port: int = 5432
@@ -234,16 +234,22 @@ class MockPoolConfig(BasePoolConfig):
         return (self.host, self.port)
 
 
-class MockPool:
-    """Mock pool implementation."""
+class CountingPool:
+    """A pool that counts how often it was closed.
+
+    The manager is generic over the pool it holds, so a pool of any type is a
+    real argument to it; this one records what the manager did to it.
+    """
+
+    def __init__(self) -> None:
+        self.closes = 0
 
     async def acquire(self):
-        """Mock acquire method."""
-        pass
+        """Hand out nothing; the manager never acquires."""
 
     async def close(self):
-        """Mock close method."""
-        pass
+        """Count the close."""
+        self.closes += 1
 
 
 class TestConnectionPoolManager:
@@ -252,29 +258,29 @@ class TestConnectionPoolManager:
     @pytest.mark.asyncio
     async def test_get_pool_creates_new(self):
         """Test that get_pool creates a new pool when none exists."""
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
         async def create_pool(cfg):
-            return MockPool()
+            return CountingPool()
 
         pool = await manager.get_pool(config, create_pool)
 
-        assert isinstance(pool, MockPool)
+        assert isinstance(pool, CountingPool)
         assert manager.get_pool_count() == 1
 
     @pytest.mark.asyncio
     async def test_get_pool_reuses_existing(self):
         """Test that get_pool reuses existing pool for same loop."""
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
         create_count = 0
 
         async def create_pool(cfg):
             nonlocal create_count
             create_count += 1
-            return MockPool()
+            return CountingPool()
 
         # Get pool twice
         pool1 = await manager.get_pool(config, create_pool)
@@ -287,14 +293,14 @@ class TestConnectionPoolManager:
     @pytest.mark.asyncio
     async def test_get_pool_with_validation(self):
         """Test that get_pool validates existing pools."""
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
-        mock_pool = MockPool()
+        counting_pool = CountingPool()
         validation_count = 0
 
         async def create_pool(cfg):
-            return mock_pool
+            return counting_pool
 
         async def validate_pool(pool):
             nonlocal validation_count
@@ -311,12 +317,11 @@ class TestConnectionPoolManager:
     @pytest.mark.asyncio
     async def test_get_pool_recreates_invalid(self):
         """Test that get_pool recreates pool when validation fails."""
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
-        pool1 = MockPool()
-        pool1.close = AsyncMock()
-        pool2 = MockPool()
+        pool1 = CountingPool()
+        pool2 = CountingPool()
 
         create_count = 0
 
@@ -340,19 +345,18 @@ class TestConnectionPoolManager:
         assert first_pool is pool1
         assert second_pool is pool2
         assert create_count == 2
-        pool1.close.assert_called_once()
+        assert pool1.closes == 1
 
     @pytest.mark.asyncio
     async def test_remove_pool(self):
         """Test removing a pool."""
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
-        mock_pool = MockPool()
-        mock_pool.close = AsyncMock()
+        counting_pool = CountingPool()
 
         async def create_pool(cfg):
-            return mock_pool
+            return counting_pool
 
         # Create pool
         await manager.get_pool(config, create_pool)
@@ -362,7 +366,7 @@ class TestConnectionPoolManager:
         removed = await manager.remove_pool(config)
         assert removed is True
         assert manager.get_pool_count() == 0
-        mock_pool.close.assert_called_once()
+        assert counting_pool.closes == 1
 
         # Try to remove again
         removed = await manager.remove_pool(config)
@@ -371,14 +375,12 @@ class TestConnectionPoolManager:
     @pytest.mark.asyncio
     async def test_close_all(self):
         """Test closing all pools."""
-        manager = ConnectionPoolManager[MockPool]()
-        config1 = MockPoolConfig(host="localhost", port=5432)
-        config2 = MockPoolConfig(host="localhost", port=5433)
+        manager = ConnectionPoolManager[CountingPool]()
+        config1 = KeyedPoolConfig(host="localhost", port=5432)
+        config2 = KeyedPoolConfig(host="localhost", port=5433)
 
-        pool1 = MockPool()
-        pool1.close = AsyncMock()
-        pool2 = MockPool()
-        pool2.close = AsyncMock()
+        pool1 = CountingPool()
+        pool2 = CountingPool()
 
         async def create_pool1(cfg):
             return pool1
@@ -395,17 +397,17 @@ class TestConnectionPoolManager:
         await manager.close_all()
 
         assert manager.get_pool_count() == 0
-        pool1.close.assert_called_once()
-        pool2.close.assert_called_once()
+        assert pool1.closes == 1
+        assert pool2.closes == 1
 
     def test_get_pool_info(self):
         """Test getting pool information."""
-        manager = ConnectionPoolManager[MockPool]()
+        manager = ConnectionPoolManager[CountingPool]()
 
-        # Mock some pools
+        # Place two pools directly
         manager._pools = {
-            (12345, 67890): _PoolEntry(MockPool()),
-            (54321, 67890): _PoolEntry(MockPool()),
+            (12345, 67890): _PoolEntry(CountingPool()),
+            (54321, 67890): _PoolEntry(CountingPool()),
         }
 
         info = manager.get_pool_info()
@@ -435,11 +437,10 @@ class TestPoolRefcount:
     @pytest.mark.asyncio
     async def test_release_pool_refcount_across_holders(self):
         """Three holders share one pool; only the last release closes it."""
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
-        pool = MockPool()
-        pool.close = AsyncMock()
+        pool = CountingPool()
         create_count = 0
 
         async def create_pool(cfg):
@@ -458,12 +459,12 @@ class TestPoolRefcount:
         # First two releases: pool survives, still counted.
         await manager.release_pool(config)
         await manager.release_pool(config)
-        pool.close.assert_not_called()
+        assert pool.closes == 0
         assert manager.get_pool_count() == 1
 
         # Last release: pool closed exactly once and evicted.
         await manager.release_pool(config)
-        pool.close.assert_called_once()
+        assert pool.closes == 1
         assert manager.get_pool_count() == 0
 
     @pytest.mark.asyncio
@@ -475,11 +476,10 @@ class TestPoolRefcount:
         never dropped the manager entry, so ``get_pool_count()`` never
         fell back to zero.
         """
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
-        pool = MockPool()
-        pool.close = AsyncMock()
+        pool = CountingPool()
 
         async def create_pool(cfg):
             return pool
@@ -488,7 +488,7 @@ class TestPoolRefcount:
         assert manager.get_pool_count() == 1
 
         await manager.release_pool(config)
-        pool.close.assert_called_once()
+        assert pool.closes == 1
         assert manager.get_pool_count() == 0
 
     @pytest.mark.asyncio
@@ -499,8 +499,8 @@ class TestPoolRefcount:
         call (after ``self._pool = None``) reaches a config the manager no
         longer tracks, and must not raise or underflow.
         """
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=9999)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=9999)
 
         # Must not raise; nothing tracked, count stays zero.
         await manager.release_pool(config)
@@ -509,13 +509,11 @@ class TestPoolRefcount:
     @pytest.mark.asyncio
     async def test_validate_rebuild_preserves_refcount(self):
         """A validate-triggered rebuild carries existing holders forward."""
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
-        pool1 = MockPool()
-        pool1.close = AsyncMock()
-        pool2 = MockPool()
-        pool2.close = AsyncMock()
+        pool1 = CountingPool()
+        pool2 = CountingPool()
         create_count = 0
 
         async def create_pool(cfg):
@@ -542,26 +540,26 @@ class TestPoolRefcount:
         third = await manager.get_pool(config, create_pool, validate_pool)
         assert third is pool2
         assert create_count == 2
-        pool1.close.assert_called_once()
+        assert pool1.closes == 1
         assert manager.get_pool_count() == 1
         assert manager._pools[pool_key].refcount == 3
 
         # Three releases drive it to zero with no premature/underflow close.
         await manager.release_pool(config)
         await manager.release_pool(config)
-        pool2.close.assert_not_called()
+        assert pool2.closes == 0
         await manager.release_pool(config)
-        pool2.close.assert_called_once()
+        assert pool2.closes == 1
         assert manager.get_pool_count() == 0
 
     @pytest.mark.asyncio
     async def test_get_pool_info_tolerates_refcount_entries(self):
         """get_pool_info reports the expected shape with _PoolEntry storage."""
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
         async def create_pool(cfg):
-            return MockPool()
+            return CountingPool()
 
         await manager.get_pool(config, create_pool)
         info = manager.get_pool_info()
@@ -583,13 +581,12 @@ class TestPoolRefcount:
         scheduled into the create region before either returns; with the
         lock only one creates, the loser joins the winner's entry.
         """
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
         create_count = 0
         gate = asyncio.Event()
-        pool = MockPool()
-        pool.close = AsyncMock()
+        pool = CountingPool()
 
         async def create_pool(cfg):
             nonlocal create_count
@@ -616,9 +613,9 @@ class TestPoolRefcount:
 
         # Two releases drive the shared entry to zero with one close.
         await manager.release_pool(config)
-        pool.close.assert_not_called()
+        assert pool.closes == 0
         await manager.release_pool(config)
-        pool.close.assert_called_once()
+        assert pool.closes == 1
         assert manager.get_pool_count() == 0
 
     @pytest.mark.asyncio
@@ -632,13 +629,11 @@ class TestPoolRefcount:
         validated is gone, so B must rebuild a fresh pool, NOT re-insert and
         return the now-closed one.
         """
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
-        pool1 = MockPool()
-        pool1.close = AsyncMock()
-        pool2 = MockPool()
-        pool2.close = AsyncMock()
+        pool1 = CountingPool()
+        pool2 = CountingPool()
         create_count = 0
 
         async def create_pool(cfg):
@@ -667,7 +662,7 @@ class TestPoolRefcount:
 
         # While B is parked, A releases — last holder -> close + evict.
         await manager.release_pool(config)
-        pool1.close.assert_called_once()
+        assert pool1.closes == 1
         assert manager.get_pool_count() == 0
 
         # Let B's validate finish. B must rebuild rather than resurrect pool1.
@@ -691,12 +686,11 @@ class TestPoolRefcount:
         awaited, so a concurrent warm get_pool misses it and rebuilds a
         fresh pool instead of grabbing the one being torn down.
         """
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
 
-        pool1 = MockPool()
-        pool2 = MockPool()
-        pool2.close = AsyncMock()
+        pool1 = CountingPool()
+        pool2 = CountingPool()
         create_count = 0
 
         async def create_pool(cfg):
@@ -746,10 +740,9 @@ class TestPoolRefcount:
         release surfaces the underflow loudly rather than silently closing
         one hand-out early.
         """
-        manager = ConnectionPoolManager[MockPool]()
-        config = MockPoolConfig(host="localhost", port=5432)
-        pool = MockPool()
-        pool.close = AsyncMock()
+        manager = ConnectionPoolManager[CountingPool]()
+        config = KeyedPoolConfig(host="localhost", port=5432)
+        pool = CountingPool()
 
         key = self._pool_key(manager, config)
         manager._pools[key] = _PoolEntry(pool, None, refcount=0)
@@ -760,7 +753,7 @@ class TestPoolRefcount:
         assert any("negative" in r.message.lower() for r in caplog.records), (
             "underflow was not logged"
         )
-        pool.close.assert_called_once()
+        assert pool.closes == 1
         assert manager.get_pool_count() == 0
 
 
@@ -769,7 +762,7 @@ class TestCleanupOnExit:
 
     def test_cleanup_no_pools(self):
         """No-op when pool dict is empty."""
-        manager = ConnectionPoolManager[MockPool]()
+        manager = ConnectionPoolManager[CountingPool]()
         assert manager.get_pool_count() == 0
         # Should return immediately without error
         manager._cleanup_on_exit()
@@ -778,11 +771,11 @@ class TestCleanupOnExit:
         """When a running loop exists, clears pool references and warns."""
 
         async def _run():
-            manager = ConnectionPoolManager[MockPool]()
-            config = MockPoolConfig(host="localhost", port=5432)
+            manager = ConnectionPoolManager[CountingPool]()
+            config = KeyedPoolConfig(host="localhost", port=5432)
 
             async def create_pool(cfg):
-                return MockPool()
+                return CountingPool()
 
             await manager.get_pool(config, create_pool)
             assert manager.get_pool_count() == 1
@@ -795,13 +788,12 @@ class TestCleanupOnExit:
 
     def test_cleanup_without_loop(self):
         """When no running loop exists, creates temp loop and closes pools."""
-        manager = ConnectionPoolManager[MockPool]()
+        manager = ConnectionPoolManager[CountingPool]()
 
-        pool = MockPool()
-        pool.close = AsyncMock()
+        pool = CountingPool()
 
         # Manually inject a pool entry so we don't need an async context
-        config = MockPoolConfig(host="localhost", port=5432)
+        config = KeyedPoolConfig(host="localhost", port=5432)
         loop_id = id(asyncio.new_event_loop())
         config_hash = hash(config.to_hash_key())
         manager._pools[(config_hash, loop_id)] = _PoolEntry(pool)
@@ -811,69 +803,61 @@ class TestCleanupOnExit:
         # No running loop — should create temp loop and call close_all
         manager._cleanup_on_exit()
         assert manager.get_pool_count() == 0
-        pool.close.assert_called_once()
+        assert pool.closes == 1
 
 
+@pytest.fixture
+def postgres_config(make_postgres_test_db):
+    yield from make_postgres_test_db("test_pool_manager_")
+
+
+@requires_postgres
 class TestAsyncpgHelpers:
-    """Test asyncpg helper functions."""
+    """The asyncpg helpers, against a real PostgreSQL server."""
 
     @pytest.mark.asyncio
-    async def test_create_asyncpg_pool(self):
-        """Test creating an asyncpg pool."""
+    async def test_create_asyncpg_pool(self, postgres_config):
+        """The pool is built with the config's address and sizes, and connects."""
         config = PostgresPoolConfig(
-            host="localhost",
-            port=5432,
-            database="test",
-            user="testuser",
-            password="testpass",
-            min_size=5,
-            max_size=15,
+            host=postgres_config["host"],
+            port=int(postgres_config["port"]),
+            database=postgres_config["database"],
+            user=postgres_config["user"],
+            password=postgres_config["password"],
+            min_size=2,
+            max_size=3,
         )
 
-        with patch("asyncpg.create_pool", new_callable=AsyncMock) as mock_create:
-            mock_pool = MagicMock()
-            mock_create.return_value = mock_pool
-
-            pool = await create_asyncpg_pool(config)
-
-            assert pool == mock_pool
-            mock_create.assert_called_once_with(
-                "postgresql://testuser:testpass@localhost:5432/test",
-                min_size=5,
-                max_size=15,
-                command_timeout=None,
-                ssl=None,
-            )
+        pool = await create_asyncpg_pool(config)
+        try:
+            assert (pool.get_min_size(), pool.get_max_size()) == (2, 3)
+            async with pool.acquire() as conn:
+                assert await conn.fetchval("SELECT current_database()") == config.database
+        finally:
+            await pool.close()
 
     @pytest.mark.asyncio
-    async def test_validate_asyncpg_pool_success(self):
-        """Test validating a working asyncpg pool."""
-        mock_pool = MagicMock()
-        mock_conn = AsyncMock()
-        mock_conn.fetchval = AsyncMock(return_value=1)
+    async def test_create_asyncpg_pool_applies_the_command_timeout(self, postgres_config):
+        """A query outlasting the config's command_timeout is cut off by the pool."""
+        config = PostgresPoolConfig.from_dict({**postgres_config, "command_timeout": 0.2})
 
-        # Setup async context manager
-        mock_pool.acquire = MagicMock()
-        mock_pool.acquire.return_value.__aenter__ = AsyncMock(return_value=mock_conn)
-        mock_pool.acquire.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        # Should not raise
-        await validate_asyncpg_pool(mock_pool)
-
-        mock_conn.fetchval.assert_called_once_with("SELECT 1")
+        pool = await create_asyncpg_pool(config)
+        try:
+            async with pool.acquire() as conn:
+                with pytest.raises(TimeoutError):
+                    await conn.fetchval("SELECT pg_sleep(5)")
+        finally:
+            await pool.close()
 
     @pytest.mark.asyncio
-    async def test_validate_asyncpg_pool_failure(self):
-        """Test validating a broken asyncpg pool."""
-        mock_pool = MagicMock()
-        mock_conn = AsyncMock()
-        mock_conn.fetchval = AsyncMock(side_effect=Exception("Connection failed"))
+    async def test_validate_asyncpg_pool(self, postgres_config):
+        """A working pool validates; a closed one is refused."""
+        import asyncpg
 
-        # Setup async context manager
-        mock_pool.acquire = MagicMock()
-        mock_pool.acquire.return_value.__aenter__ = AsyncMock(return_value=mock_conn)
-        mock_pool.acquire.return_value.__aexit__ = AsyncMock(return_value=None)
+        pool = await create_asyncpg_pool(PostgresPoolConfig.from_dict(postgres_config))
 
-        # Should raise
-        with pytest.raises(Exception, match="Connection failed"):
-            await validate_asyncpg_pool(mock_pool)
+        await validate_asyncpg_pool(pool)
+
+        await pool.close()
+        with pytest.raises(asyncpg.InterfaceError, match="closed"):
+            await validate_asyncpg_pool(pool)

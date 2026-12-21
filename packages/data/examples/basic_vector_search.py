@@ -41,10 +41,20 @@ from dataknobs_data import AsyncDatabaseFactory, Record, VectorField, Query
 class VectorSearchExample:
     """Encapsulates vector search functionality for testing."""
 
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2", verbose: bool = True):
-        """Initialize with optional model and verbosity settings."""
+    def __init__(
+        self, model_name: str = "all-MiniLM-L6-v2", verbose: bool = True, model: Any = None
+    ):
+        """Initialize with optional model and verbosity settings.
+
+        Args:
+            model_name: The SentenceTransformer model loaded when no ``model``
+                is given.
+            verbose: Print progress.
+            model: An embedding model to use instead of loading one: any object
+                whose ``encode(text)`` returns a numpy array.
+        """
         self.verbose = verbose
-        self.model = None
+        self.model = model
         self.model_name = model_name
         self.db = None
 
@@ -211,10 +221,10 @@ class VectorSearchExample:
             self.log("\n✓ Database connection closed")
 
 
-async def main():
+async def main(model: Any = None):
     """Run the basic vector search example."""
     # Create example instance
-    example = VectorSearchExample(verbose=True)
+    example = VectorSearchExample(verbose=True, model=model)
 
     try:
         # Setup database

@@ -1,7 +1,6 @@
 """Performance tests for vector store operations."""
 
 import asyncio
-from unittest.mock import Mock
 
 import pytest
 
@@ -257,7 +256,7 @@ class TestConnectionPool:
         """Test connection pool limits."""
 
         async def factory():
-            return Mock()
+            return object()
 
         config = ConnectionPoolConfig(max_connections=2)
         pool = ConnectionPool(factory, config)
@@ -284,12 +283,12 @@ class TestConnectionPool:
         """Test closing the connection pool."""
         closed_connections = []
 
-        class MockConnection:
+        class Connection:
             async def close(self):
                 closed_connections.append(self)
 
         async def factory():
-            return MockConnection()
+            return Connection()
 
         pool = ConnectionPool(factory)
 

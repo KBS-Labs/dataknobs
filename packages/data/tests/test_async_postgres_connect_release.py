@@ -1,58 +1,45 @@
-"""Unit test for AsyncPostgresDatabase connect() holder-release on failure.
+"""AsyncPostgresDatabase connect() releases what it took when it fails.
 
-Does NOT require a running PostgreSQL instance: the asyncpg pool creation
-is stubbed (the external dependency we cannot run without a server) so the
-real ``_pool_manager`` refcount path runs, and table setup is forced to
-fail to exercise the partial-connect cleanup.
+The first test runs against a real PostgreSQL server, and makes table setup
+fail for real: a table that must already exist (``auto_create_table=False``)
+and does not.
 """
 
-from unittest.mock import AsyncMock, patch
+from collections.abc import Iterator
+from typing import Any
 
 import pytest
+from dataknobs_common.testing import requires_postgres
 
 from dataknobs_data.backends.postgres import AsyncPostgresDatabase, _pool_manager
 from dataknobs_data.query import Filter, Operator, Query
 
 
+@pytest.fixture
+def postgres_config(make_postgres_test_db: Any) -> Iterator[dict[str, Any]]:
+    yield from make_postgres_test_db("test_connect_release_")
+
+
+@requires_postgres
 @pytest.mark.asyncio
-async def test_connect_releases_holder_when_table_setup_fails():
+async def test_connect_releases_holder_when_table_setup_fails(postgres_config):
     """A connect() that fails after acquiring the shared pool must release it.
 
-    Reproduce-first for the partial-connect refcount leak (same defect
-    class as the Elasticsearch path): connect() increments the manager
-    holder count via get_pool, then runs _ensure_table(). If table setup
-    raises, _connected is never set; connect() must release the holder
-    before propagating so the manager's count returns to baseline rather
-    than pinning the shared pool for the life of the process.
+    connect() increments the manager's holder count via get_pool, then runs
+    table setup. If table setup raises, _connected is never set; connect()
+    must release the holder before propagating so the manager's count returns
+    to baseline rather than pinning the shared pool for the life of the
+    process.
     """
     await _pool_manager.close_all()
     baseline = _pool_manager.get_pool_count()
 
     db = AsyncPostgresDatabase(
-        {
-            "host": "localhost",
-            "port": 5432,
-            "database": "test_db",
-            "user": "test_user",
-            "password": "test_pass",
-            "table": "test_table",
-        }
+        {**postgres_config, "table": "never_created", "auto_create_table": False}
     )
 
-    fake_pool = AsyncMock()  # stands in for the asyncpg pool (no server)
-
-    async def fake_create_pool(cfg):
-        return fake_pool
-
-    with (
-        patch(
-            "dataknobs_data.backends.postgres.create_asyncpg_pool",
-            new=fake_create_pool,
-        ),
-        patch.object(db, "_ensure_table", side_effect=RuntimeError("table setup failed")),
-    ):
-        with pytest.raises(RuntimeError, match="table setup failed"):
-            await db.connect()
+    with pytest.raises(RuntimeError, match="never_created"):
+        await db.connect()
 
     # The failed connect must not leak a holder slot.
     assert db._connected is False

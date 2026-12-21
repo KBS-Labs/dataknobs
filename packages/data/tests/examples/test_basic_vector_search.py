@@ -4,7 +4,6 @@ import pytest
 import sys
 import zlib
 from pathlib import Path
-from unittest.mock import patch
 
 from dataknobs_common.testing import requires_package
 from dataknobs_data import VectorField
@@ -16,8 +15,8 @@ sys.path.insert(0, str(examples_path))
 from basic_vector_search import VectorSearchExample  # noqa: E402 - must follow the sys.path.insert above
 
 
-class MockEmbeddingModel:
-    """Mock embedding model for testing."""
+class ChecksumEncoder:
+    """An embedding model with no model behind it, given to the example to use."""
 
     def encode(self, text: str):
         """Generate deterministic fake embeddings based on text hash."""
@@ -33,20 +32,16 @@ class MockEmbeddingModel:
 
 
 @pytest.fixture
-def mock_embedding_model():
-    """Provide a mock embedding model."""
-    return MockEmbeddingModel()
+def encoder():
+    """An embedding model that loads nothing."""
+    return ChecksumEncoder()
 
 
 @pytest.fixture
-async def vector_example(mock_embedding_model):
-    """Create a VectorSearchExample instance with mocked model."""
-    example = VectorSearchExample(verbose=False)
-
-    # Mock the SentenceTransformer
-    with patch("basic_vector_search.SentenceTransformer") as mock_st:
-        mock_st.return_value = mock_embedding_model
-        example.load_model()
+async def vector_example(encoder):
+    """A VectorSearchExample given the encoder rather than loading a model."""
+    example = VectorSearchExample(verbose=False, model=encoder)
+    assert example.load_model() is encoder
 
     yield example
 
@@ -80,18 +75,16 @@ class TestVectorSearchExample:
         captured = capsys.readouterr()
         assert captured.out == ""
 
-    def test_generate_embedding(self, mock_embedding_model):
+    def test_generate_embedding(self, encoder):
         """Test embedding generation."""
-        example = VectorSearchExample(verbose=False)
+        example = VectorSearchExample(verbose=False, model=encoder)
 
-        with patch("basic_vector_search.SentenceTransformer") as mock_st:
-            mock_st.return_value = mock_embedding_model
+        embedding = example.generate_embedding("test text")
 
-            embedding = example.generate_embedding("test text")
-
-            assert isinstance(embedding, list)
-            assert len(embedding) == 384
-            assert all(isinstance(x, float) for x in embedding)
+        assert isinstance(embedding, list)
+        assert len(embedding) == 384
+        assert all(isinstance(x, float) for x in embedding)
+        assert embedding == encoder.encode("test text").tolist()
 
     def test_get_sample_documents(self):
         """Test sample documents generation."""
@@ -288,16 +281,15 @@ async def test_example_main_function(capsys):
     for a wrapper that ``.data`` has already unwrapped. Both passed here
     for as long as they existed, because a mock answers to any name.
 
-    Only the embedding model is substituted, and only because downloading
-    one is not something a test may do -- ``MockEmbeddingModel`` above is a
-    real class with a real ``encode``, not a stand-in that agrees with
-    whatever it is asked. Everything else is the shipped code path over a
+    Only the embedding model is given in, and only because downloading one
+    is not something a test may do -- ``ChecksumEncoder`` above is a real
+    class with a real ``encode``, not a stand-in that agrees with whatever
+    it is asked. Everything else is the shipped code path over a
     real in-memory SQLite database, which runs in about a second.
     """
     from basic_vector_search import main
 
-    with patch("basic_vector_search.SentenceTransformer", lambda _name: MockEmbeddingModel()):
-        await main()
+    await main(model=ChecksumEncoder())
 
     out = capsys.readouterr().out
     assert "Example completed successfully" in out

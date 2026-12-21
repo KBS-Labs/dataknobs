@@ -1,7 +1,5 @@
 """Extended tests for SQLite backend to improve coverage."""
 
-from unittest.mock import Mock, patch
-
 import pytest
 
 from dataknobs_data.backends.sql_base import SQLQueryBuilder, SQLTableManager
@@ -96,10 +94,7 @@ class TestSQLBase:
         assert params == []
 
         # Test unsupported operator - use a non-existent operator value
-        filter_spec = Mock()
-        filter_spec.field = "field"
-        filter_spec.operator = "UNSUPPORTED"
-        filter_spec.value = "value"
+        filter_spec = Filter("field", "UNSUPPORTED", "value")
         with pytest.raises(ValueError, match="Unsupported operator"):
             builder._build_filter_clause(filter_spec, 1)
 
@@ -292,23 +287,11 @@ class TestSyncSQLiteCoverage:
         db.connect()
 
         try:
-            # Create first record
-            record1 = Record(data={"name": "first"})
-            # Use the actual ID mechanism - provide record with same ID
-            with patch(
-                "dataknobs_data.backends.sql_base.uuid.uuid4",
-                return_value=Mock(__str__=Mock(return_value="fixed-id")),
-            ):
-                db.create(record1)
+            db.create(Record(data={"name": "first"}, storage_id="fixed-id"))
 
-            # Try to create second record with same ID
-            record2 = Record(data={"name": "second"})
-            with patch(
-                "dataknobs_data.backends.sql_base.uuid.uuid4",
-                return_value=Mock(__str__=Mock(return_value="fixed-id")),
-            ):
-                with pytest.raises(ValueError, match="already exists"):
-                    db.create(record2)
+            # A second record with the same id is refused
+            with pytest.raises(ValueError, match="already exists"):
+                db.create(Record(data={"name": "second"}, storage_id="fixed-id"))
         finally:
             db.close()
 
@@ -525,22 +508,11 @@ class TestAsyncSQLiteCoverage:
         await db.connect()
 
         try:
-            # Create first record
-            record1 = Record(data={"name": "first"})
-            with patch(
-                "dataknobs_data.backends.sql_base.uuid.uuid4",
-                return_value=Mock(__str__=Mock(return_value="fixed-id")),
-            ):
-                await db.create(record1)
+            await db.create(Record(data={"name": "first"}, storage_id="fixed-id"))
 
-            # Try to create second record with same ID
-            record2 = Record(data={"name": "second"})
-            with patch(
-                "dataknobs_data.backends.sql_base.uuid.uuid4",
-                return_value=Mock(__str__=Mock(return_value="fixed-id")),
-            ):
-                with pytest.raises(ValueError, match="already exists"):
-                    await db.create(record2)
+            # A second record with the same id is refused
+            with pytest.raises(ValueError, match="already exists"):
+                await db.create(Record(data={"name": "second"}, storage_id="fixed-id"))
         finally:
             await db.close()
 
@@ -682,24 +654,17 @@ class TestAsyncSQLiteCoverage:
         await db.connect()
 
         try:
-            # Mock an error during batch creation
-            original_execute = db.db.execute
+            # The fifth row repeats the third's id, so its INSERT fails after
+            # three rows went in; the transaction must take all of them back.
+            records = [
+                Record(data={"name": f"User{i}"}, storage_id="dup" if i in (2, 4) else f"r{i}")
+                for i in range(5)
+            ]
 
-            async def mock_execute(query, params=None):
-                # Fail during the actual INSERT statement (not BEGIN TRANSACTION)
-                if query and "INSERT INTO" in query and params and len(params) > 0:
-                    raise Exception("Simulated error during batch insert")
-                return await original_execute(query, params)
-
-            db.db.execute = mock_execute
-
-            records = [Record(data={"name": f"User{i}"}) for i in range(5)]
-
-            with pytest.raises(Exception, match="Simulated error during batch insert"):
+            with pytest.raises(ValueError, match="'dup' already exists"):
                 await db.create_batch(records)
 
             # Verify rollback happened - no records should exist
-            db.db.execute = original_execute
             count = await db.count()
             assert count == 0
         finally:
