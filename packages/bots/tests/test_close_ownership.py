@@ -738,47 +738,51 @@ class TestArtifactBankClose:
 class TestArtifactBankCatalogClose:
     """``ArtifactBankCatalog`` closes its db only when it owns it."""
 
-    def test_from_config_owns_and_closes_db(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The §2.2 leak: a from_config-built catalog owns its db (built +
-        connected by the factory) and closes it.
-        """
+    @staticmethod
+    def _count_created(monkeypatch: pytest.MonkeyPatch) -> list[CountingAsyncDB]:
         import dataknobs_data
-        from dataknobs_bots.memory.catalog import ArtifactBankCatalog
 
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
 
-        def fake_create(**kwargs: Any) -> CountingSyncDB:
-            db = CountingSyncDB()
+        def fake_create(**kwargs: Any) -> CountingAsyncDB:
+            db = CountingAsyncDB()
             created.append(db)
             return db
 
-        monkeypatch.setattr(dataknobs_data.database_factory, "create", fake_create)
+        monkeypatch.setattr(dataknobs_data.async_database_factory, "create", fake_create)
+        return created
 
-        catalog = ArtifactBankCatalog.from_config({"backend": "memory"})
+    async def test_from_config_owns_and_closes_db(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The §2.2 leak: a from_config-built catalog owns its db (built +
+        connected by the factory) and closes it.
+        """
+        from dataknobs_bots.memory.catalog import ArtifactBankCatalog
+
+        created = self._count_created(monkeypatch)
+        catalog = await ArtifactBankCatalog.from_config({"backend": "memory"})
 
         assert catalog._owns_db is True
-        assert len(created) == 1
-        assert created[0].close_count == 0
+        assert [(db.connect_count, db.close_count) for db in created] == [(1, 0)]
 
-        catalog.close()
+        await catalog.close()
 
         assert created[0].close_count == 1, "owned catalog db must be closed"
 
-    def test_injected_db_not_closed(self) -> None:
+    async def test_injected_db_not_closed(self) -> None:
         """A caller-supplied catalog db survives close() (default owns_db)."""
         from dataknobs_bots.memory.catalog import ArtifactBankCatalog
 
-        shared = CountingSyncDB()
+        shared = CountingAsyncDB()
         catalog = ArtifactBankCatalog(shared)
 
         assert catalog._owns_db is False
-        catalog.close()
+        await catalog.close()
 
         assert shared.close_count == 0, "injected catalog db must not be closed"
         # Still usable by its owner after the catalog's close().
-        assert catalog.count() == 0
+        assert await catalog.count() == 0
 
-    def test_close_twice_is_safe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_close_twice_is_safe(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Closing an owned catalog twice does not raise.
 
         There is no ``_closed`` guard and ``_owns_db`` is not flipped after
@@ -786,24 +790,40 @@ class TestArtifactBankCatalogClose:
         the memory backend tolerates repetition, so the second call is
         harmless. Mirrors ``ArtifactBank.test_close_twice_is_safe``.
         """
+        from dataknobs_bots.memory.catalog import ArtifactBankCatalog
+
+        created = self._count_created(monkeypatch)
+        catalog = await ArtifactBankCatalog.from_config({"backend": "memory"})
+
+        await catalog.close()
+        await catalog.close()  # must not raise
+
+        assert created[0].close_count == 2
+
+    async def test_a_database_that_cannot_connect_is_closed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``from_config`` closes the database it built when connecting fails."""
         import dataknobs_data
         from dataknobs_bots.memory.catalog import ArtifactBankCatalog
 
-        created: list[CountingSyncDB] = []
+        created: list[CountingAsyncDB] = []
 
-        def fake_create(**kwargs: Any) -> CountingSyncDB:
-            db = CountingSyncDB()
+        class Unreachable(CountingAsyncDB):
+            async def connect(self) -> None:
+                await super().connect()
+                raise ConnectionError("unreachable")
+
+        def fake_create(**kwargs: Any) -> CountingAsyncDB:
+            db = Unreachable()
             created.append(db)
             return db
 
-        monkeypatch.setattr(dataknobs_data.database_factory, "create", fake_create)
+        monkeypatch.setattr(dataknobs_data.async_database_factory, "create", fake_create)
+        with pytest.raises(ConnectionError, match="unreachable"):
+            await ArtifactBankCatalog.from_config({"backend": "memory"})
 
-        catalog = ArtifactBankCatalog.from_config({"backend": "memory"})
-
-        catalog.close()
-        catalog.close()  # must not raise
-
-        assert created[0].close_count == 2
+        assert [(db.connect_count, db.close_count) for db in created] == [(1, 1)]
 
 
 async def _real_conversation_manager() -> Any:
@@ -852,13 +872,14 @@ def _patch_counting_factory(
 ) -> None:
     """Have ``async_database_factory.create`` append a ``CountingAsyncDB``.
 
-    Every bank on a persistent backend gets its database from there.
+    Every bank on a persistent backend, and the artifact catalog, gets its
+    database from there.
     ``failing`` is the table whose database fails to close.
     """
     import dataknobs_data
 
     def fake_create(**kwargs: Any) -> CountingAsyncDB:
-        db = _RaisingAsyncDB() if kwargs["table"] == failing else CountingAsyncDB()
+        db = _RaisingAsyncDB() if kwargs.get("table") == failing else CountingAsyncDB()
         created.append(db)
         return db
 
@@ -875,36 +896,31 @@ def _connected(created: list[CountingAsyncDB]) -> list[CountingAsyncDB]:
 # WizardReasoning — artifact-catalog close cascade
 # =====================================================================
 
+# A persistent catalog; the table tells its database from a section's.
+CATALOG = {"backend": "sqlite", "backend_config": {"table": "the_catalog"}}
+
 
 class TestWizardCatalogCascade:
-    """``WizardReasoning.close()`` closes the catalog it creates, and the
-    banks loop still closes the section dbs.
+    """``WizardReasoning.close()`` closes the catalog's database it opened, and
+    the section dbs.
 
     Constructs ``WizardReasoning`` directly (a legitimate internal-lifecycle
     unit test per the DynaBot testing mandate's exception) and drives the
-    real construction and first turn, monkeypatching the database factories so
-    both the section db and the catalog db are observable ``CountingSyncDB``
-    instances.
+    real construction and first turn, monkeypatching the database factory so
+    both the section db and the catalog db are observable ``CountingAsyncDB``
+    instances. The catalog's backend is a persistent one, whose database the
+    wizard shares between conversations and closes.
     """
 
     @pytest.mark.asyncio
     async def test_wizard_close_closes_catalog_and_sections(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import dataknobs_data
         from dataknobs_bots.reasoning.wizard import WizardReasoning
         from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 
-        catalogs: list[CountingSyncDB] = []
-
-        def create_catalog(**kwargs: Any) -> CountingSyncDB:
-            db = CountingSyncDB()
-            catalogs.append(db)
-            return db
-
-        monkeypatch.setattr(dataknobs_data.database_factory, "create", create_catalog)
-        sections: list[CountingAsyncDB] = []
-        _patch_counting_factory(monkeypatch, sections)
+        created: list[CountingAsyncDB] = []
+        _patch_counting_factory(monkeypatch, created)
 
         loader = WizardConfigLoader()
         fsm = loader.load_from_dict(
@@ -916,7 +932,7 @@ class TestWizardCatalogCascade:
                         "name": "recipe",
                         "fields": {"recipe_name": {"required": True}},
                         "sections": {"ingredients": {"backend": "sqlite", "schema": {}}},
-                        "catalog": {"backend": "memory"},
+                        "catalog": CATALOG,
                     }
                 },
                 "stages": [
@@ -933,15 +949,13 @@ class TestWizardCatalogCascade:
 
         # A bank's database is connected by the first turn, not by building it
         await strategy._get_wizard_state(await _real_conversation_manager())
-        (section,) = _connected(sections)
-        assert section.close_count == 0
+        section, catalog = _connected(created)
+        assert (section.close_count, catalog.close_count) == (0, 0)
 
         await strategy.close()
 
-        assert section.close_count == 1
-        assert catalogs
-        assert [db.close_count for db in catalogs] == [1] * len(catalogs), (
-            "wizard close() must reach every owned db (section + catalog)"
+        assert (section.close_count, catalog.close_count) == (1, 1), (
+            "wizard close() must reach every db it opened (section + catalog)"
         )
 
     @pytest.mark.asyncio
@@ -954,20 +968,11 @@ class TestWizardCatalogCascade:
         close would leave what the cascade closes after it open: the catalog,
         and the databases of the other sections. The failing one is logged.
         """
-        import dataknobs_data
         from dataknobs_bots.reasoning.wizard import WizardReasoning
         from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 
-        catalog_dbs: list[CountingSyncDB] = []
-
-        def create_catalog(**kwargs: Any) -> CountingSyncDB:
-            db = CountingSyncDB()
-            catalog_dbs.append(db)
-            return db
-
-        monkeypatch.setattr(dataknobs_data.database_factory, "create", create_catalog)
-        sections: list[CountingAsyncDB] = []
-        _patch_counting_factory(monkeypatch, sections, failing="ingredients")
+        created: list[CountingAsyncDB] = []
+        _patch_counting_factory(monkeypatch, created, failing="ingredients")
 
         loader = WizardConfigLoader()
         fsm = loader.load_from_dict(
@@ -982,7 +987,7 @@ class TestWizardCatalogCascade:
                             "ingredients": {"backend": "sqlite", "schema": {}},
                             "steps": {"backend": "sqlite", "schema": {}},
                         },
-                        "catalog": {"backend": "memory"},
+                        "catalog": CATALOG,
                     }
                 },
                 "stages": [
@@ -999,14 +1004,13 @@ class TestWizardCatalogCascade:
 
         # A bank's database is connected by the first turn, not by building it
         await strategy._get_wizard_state(await _real_conversation_manager())
-        failing, other = _connected(sections)
+        failing, other, catalog = _connected(created)
 
         # Must not raise despite the section database's close() failing.
         await strategy.close()
 
         assert (failing.close_count, other.close_count) == (1, 1)
-        assert catalog_dbs
-        assert [db.close_count for db in catalog_dbs] == [1] * len(catalog_dbs), (
+        assert catalog.close_count == 1, (
             "catalog db must still be closed after a section close() raises"
         )
 
@@ -1035,7 +1039,7 @@ class TestWizardCatalogCascade:
                         "name": "recipe",
                         "fields": {"recipe_name": {"required": True}},
                         "sections": {"ingredients": {"backend": "sqlite", "schema": {}}},
-                        "catalog": {"backend": "memory"},
+                        "catalog": CATALOG,
                     }
                 },
                 "stages": [
@@ -1055,7 +1059,7 @@ class TestWizardCatalogCascade:
         await strategy.close()
         await strategy.close()  # must not raise
 
-        assert [db.close_count for db in _connected(created)] == [1], (
+        assert [db.close_count for db in _connected(created)] == [1, 1], (
             "close() forgets what it closed, so a second close is a no-op"
         )
 

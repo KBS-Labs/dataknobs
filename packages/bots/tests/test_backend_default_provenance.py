@@ -184,24 +184,28 @@ class TestABankConfigThatNamesNoBackend:
 
 
 class TestArtifactBankCatalog:
-    def test_an_empty_config_reports_the_fallback(self, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_an_empty_config_reports_the_fallback(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from dataknobs_bots.memory.catalog import ArtifactBankCatalog
 
         with caplog.at_level(logging.DEBUG, logger=SELECTION_LOGGER):
-            ArtifactBankCatalog.from_config({})
+            catalog = await ArtifactBankCatalog.from_config({})
+        await catalog.close()
 
         assert len(_warnings(caplog)) == 1
         assert "falling back to 'memory'" in _warnings(caplog)[0]
 
-    def test_an_explicit_backend_does_not(self, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_an_explicit_backend_does_not(self, caplog: pytest.LogCaptureFixture) -> None:
         from dataknobs_bots.memory.catalog import ArtifactBankCatalog
 
         with caplog.at_level(logging.DEBUG, logger=SELECTION_LOGGER):
-            ArtifactBankCatalog.from_config({"backend": "memory"})
+            catalog = await ArtifactBankCatalog.from_config({"backend": "memory"})
+        await catalog.close()
 
         assert _warnings(caplog) == []
 
-    def test_a_backend_named_inside_backend_config_is_not_overwritten(
+    async def test_a_backend_named_inside_backend_config_is_not_overwritten(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """The outer default used to clobber an inner explicit choice.
@@ -214,7 +218,10 @@ class TestArtifactBankCatalog:
         from dataknobs_bots.memory.catalog import ArtifactBankCatalog
 
         with caplog.at_level(logging.DEBUG, logger=SELECTION_LOGGER):
-            ArtifactBankCatalog.from_config({"backend_config": {"backend": "memory"}})
+            catalog = await ArtifactBankCatalog.from_config(
+                {"backend_config": {"backend": "memory"}}
+            )
+        await catalog.close()
 
         assert _warnings(caplog) == []
 

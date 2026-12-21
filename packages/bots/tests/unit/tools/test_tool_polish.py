@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from dataknobs_data.backends.memory import SyncMemoryDatabase
+from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
 from dataknobs_llm.tools.context import ToolExecutionContext
 
 from dataknobs_bots.memory.artifact_bank import ArtifactBank
@@ -230,12 +230,12 @@ class TestResponseFormatConsistency:
     @pytest.mark.asyncio
     async def test_list_catalog_has_success_key(self) -> None:
         """ListCatalogTool returns 'success': True alongside entries."""
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         artifact = _make_artifact(
             recipe_name="Cookies",
             ingredients=[{"name": "flour"}],
         )
-        catalog.save(artifact)
+        await catalog.save(artifact)
 
         context = _make_context(catalog=catalog)
         tool = ListCatalogTool()
@@ -248,7 +248,7 @@ class TestResponseFormatConsistency:
     @pytest.mark.asyncio
     async def test_list_catalog_empty_has_success_key(self) -> None:
         """Empty catalog still returns success format."""
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         context = _make_context(catalog=catalog)
         tool = ListCatalogTool()
 

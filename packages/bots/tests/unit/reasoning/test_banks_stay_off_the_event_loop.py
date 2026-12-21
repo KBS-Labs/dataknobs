@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from dataknobs_common.testing import assert_no_blocking, requires_real_postgres
 from dataknobs_data import Record
-from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
+from dataknobs_data.backends.memory import AsyncMemoryDatabase
 from dataknobs_data.backends.sqlite import SyncSQLiteDatabase
 from dataknobs_data.backends.sqlite_async import AsyncSQLiteDatabase
 from dataknobs_llm.testing import text_response, tool_call_response
@@ -297,9 +297,9 @@ async def test_what_a_catalog_loads_is_stored() -> None:
     notes = MemoryBank("notes", {}, BufferedDatabase(db), storage_mode="external")
     await notes.refresh()
     artifact = ArtifactBank("list", {}, {"notes": notes})
-    catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+    catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
     notes.add({"name": "Ann"})
-    catalog.save(artifact)
+    await catalog.save(artifact)
     notes.clear()
     await notes.flush()
 

@@ -215,9 +215,13 @@ class BankConnections:
     loop shuts down (see :func:`~dataknobs_common.loop_shutdown.at_loop_shutdown`).
     Those of a loop closed without shutting down cannot be closed, and are
     dropped.
+
+    Args:
+        holder: What holds these databases, as log messages name it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, holder: str = "memory bank") -> None:
+        self._holder = holder
         self._by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopDatabases] = (
             weakref.WeakKeyDictionary()
         )
@@ -257,8 +261,9 @@ class BankConnections:
                 dropped.shutdown.cancel()
             if dropped.open:
                 logger.warning(
-                    "The databases of memory banks %s were not closed: their event "
+                    "The databases of %ss %s were not closed: their event "
                     "loop was closed without shutting down its asynchronous generators",
+                    self._holder,
                     sorted(dropped.open),
                 )
         return self._by_loop.setdefault(asyncio.get_running_loop(), _LoopDatabases())
@@ -282,4 +287,4 @@ class BankConnections:
             try:
                 await db.close()
             except Exception:
-                logger.exception("Error closing the database of memory bank '%s'", name)
+                logger.exception("Error closing the database of %s '%s'", self._holder, name)

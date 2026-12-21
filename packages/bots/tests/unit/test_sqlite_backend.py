@@ -296,9 +296,9 @@ class TestSQLitePersistence:
 class TestCatalogSQLiteBackend:
     """Tests for ArtifactBankCatalog with SQLite backend."""
 
-    def test_catalog_from_config_sqlite(self, tmp_path: Path) -> None:
+    async def test_catalog_from_config_sqlite(self, tmp_path: Path) -> None:
         db_path = str(tmp_path / "catalog.db")
-        catalog = ArtifactBankCatalog.from_config(
+        catalog = await ArtifactBankCatalog.from_config(
             {
                 "backend": "sqlite",
                 "backend_config": {"path": db_path},
@@ -307,55 +307,58 @@ class TestCatalogSQLiteBackend:
 
         # Create and save an artifact
         artifact = _make_artifact_with_data()
-        catalog.save(artifact)
-        assert catalog.count() == 1
+        await catalog.save(artifact)
+        assert await catalog.count() == 1
 
-        entries = catalog.list()
+        entries = await catalog.list()
         assert len(entries) == 1
         assert entries[0]["name"] == "recipe"
 
-        result = catalog.get("recipe")
+        result = await catalog.get("recipe")
+        await catalog.close()
         assert result is not None
         assert result["recipe_name"] == "Chocolate Chip Cookies"
 
-    def test_catalog_persistence(self, tmp_path: Path) -> None:
+    async def test_catalog_persistence(self, tmp_path: Path) -> None:
         db_path = str(tmp_path / "catalog.db")
 
         # Session 1: create catalog, save artifact
-        catalog1 = ArtifactBankCatalog.from_config(
+        catalog1 = await ArtifactBankCatalog.from_config(
             {
                 "backend": "sqlite",
                 "backend_config": {"path": db_path},
             }
         )
         artifact = _make_artifact_with_data()
-        catalog1.save(artifact)
-        assert catalog1.count() == 1
+        await catalog1.save(artifact)
+        assert await catalog1.count() == 1
+        await catalog1.close()
 
         # Session 2: reopen catalog, artifact is still there
-        catalog2 = ArtifactBankCatalog.from_config(
+        catalog2 = await ArtifactBankCatalog.from_config(
             {
                 "backend": "sqlite",
                 "backend_config": {"path": db_path},
             }
         )
-        assert catalog2.count() == 1
-        result = catalog2.get("recipe")
+        assert await catalog2.count() == 1
+        result = await catalog2.get("recipe")
+        await catalog2.close()
         assert result is not None
         assert result["recipe_name"] == "Chocolate Chip Cookies"
 
-    def test_catalog_load_into_artifact(self, tmp_path: Path) -> None:
+    async def test_catalog_load_into_artifact(self, tmp_path: Path) -> None:
         db_path = str(tmp_path / "catalog.db")
 
         # Create catalog with saved artifact
-        catalog = ArtifactBankCatalog.from_config(
+        catalog = await ArtifactBankCatalog.from_config(
             {
                 "backend": "sqlite",
                 "backend_config": {"path": db_path},
             }
         )
         artifact = _make_artifact_with_data()
-        catalog.save(artifact)
+        await catalog.save(artifact)
 
         # Load into a fresh artifact
         fresh = ArtifactBank.from_config(
@@ -369,7 +372,8 @@ class TestCatalogSQLiteBackend:
         )
         assert fresh.section("ingredients").count() == 0
 
-        loaded = catalog.load_into("recipe", fresh)
+        loaded = await catalog.load_into("recipe", fresh)
+        await catalog.close()
         assert loaded is True
         assert fresh.field("recipe_name") == "Chocolate Chip Cookies"
         assert fresh.section("ingredients").count() == 2

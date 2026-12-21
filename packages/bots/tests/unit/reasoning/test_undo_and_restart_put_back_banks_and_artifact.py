@@ -390,14 +390,14 @@ async def test_a_seed_added_again_is_not_saved_to_the_catalog(tmp_path: Path) ->
     ) as harness:
         await harness.bot.chat("Add Ann", CONTEXT)
         catalog = _wizard(harness)._conv_state["a"].catalog
-        (entry,) = catalog.list()
-        saved = catalog.get(entry["name"])
+        (entry,) = await catalog.list()
+        saved = await catalog.get(entry["name"])
         assert [note["name"] for note in saved["notes"]] == ["Seeded", "Ann"]
         await harness.bot.undo_last_turn(CONTEXT)
 
         assert _names(harness) == ["Seeded"]
-        assert [each["name"] for each in catalog.list()] == [entry["name"]]
-        assert catalog.get(entry["name"]) == saved
+        assert [each["name"] for each in await catalog.list()] == [entry["name"]]
+        assert await catalog.get(entry["name"]) == saved
 
 
 # -- The bank's own undo ----------------------------------------------------
