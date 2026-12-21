@@ -974,11 +974,14 @@ class FSM:
                 "duration": None,
             }
 
+        # Both read from the stats the context keeps; they used to be read off
+        # the context as attributes it has never had, so every result said 0.
+        stats = context.get_execution_stats()
         return {
             "status": "completed" if success else "failed",
             "data": result,
-            "execution_id": getattr(context, "execution_id", None),
-            "transitions": getattr(context, "transition_count", 0),
+            "execution_id": stats["execution_id"],
+            "transitions": stats["transition_count"],
             "duration": duration,
         }
 
