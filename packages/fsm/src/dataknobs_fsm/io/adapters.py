@@ -10,12 +10,17 @@ import asyncio
 import csv
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Union, AsyncIterator, Iterator
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Dict, List, Union, AsyncIterator, Iterator
 import aiofiles
 from dataknobs_common.async_iter import aclosing_iter
 from dataknobs_data import AsyncDatabase, Record, Query
 
 from .base import IOConfig, IOMode, IOFormat, IOProvider, AsyncIOProvider, SyncIOProvider, IOAdapter
+
+if TYPE_CHECKING:
+    import aiohttp
+    import requests
 
 
 class FileIOAdapter(IOAdapter):
@@ -508,11 +513,93 @@ class HTTPIOAdapter(IOAdapter):
             return json.loads(data.decode("utf-8"))
         return data
 
+    @staticmethod
+    def request_body(
+        data: Any,
+        headers: Mapping[str, str] | None = None,
+        configured: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """The ``data=`` and ``headers=`` that send ``data`` as a request body.
+
+        Text and bytes go as given. Anything else is serialised here, with
+        ``json.dumps``, and labelled ``application/json`` unless the request's
+        ``headers`` or the provider's ``configured`` headers already name a
+        content type. Posting the JSON text with no label at all is what this
+        replaced: ``requests`` then sent no content type and ``aiohttp``
+        ``text/plain``.
+
+        Serialised here rather than handed to each library's ``json=``,
+        because the two disagree: ``requests`` refuses ``NaN``, ``aiohttp``
+        sends it, and both read ``json=None`` as "no body" rather than
+        ``null``. One serialiser keeps both providers sending the same bytes.
+
+        Args:
+            data: What to send.
+            headers: The request's own headers; copied, never written.
+            configured: The provider's configured headers, which its session
+                sends with every request.
+
+        Raises:
+            TypeError: If ``data`` is not text, bytes or JSON-serialisable.
+        """
+        sent = dict(headers or {})
+        if isinstance(data, (str, bytes)):
+            return {"data": data, "headers": sent}
+        if not _names_header("content-type", sent, configured):
+            sent["Content-Type"] = "application/json"
+        return {"data": json.dumps(data), "headers": sent}
+
+    @staticmethod
+    def page_params(params: Mapping[str, Any] | None, page: int, limit: int) -> dict[str, Any]:
+        """The query parameters for one page of a paginated read.
+
+        A new dict each time: the caller's ``params`` is read, never written,
+        so a dict reused across reads does not carry one read's page into the
+        next.
+        """
+        return {**(params or {}), "page": page, "limit": limit}
+
+    @staticmethod
+    def stream_records(lines: Iterable[bytes | str]) -> Iterator[Any]:
+        """Read a line-delimited stream (NDJSON, server-sent lines).
+
+        A line that holds only whitespace is skipped, as a keep-alive is. A
+        line of JSON is yielded decoded, and any other line as its text. The
+        line ending is removed, whether the transport kept it (``aiohttp``)
+        or not (``requests``), so the two providers read one stream alike.
+        """
+        for line in lines:
+            text = line.decode("utf-8") if isinstance(line, bytes) else line
+            text = text.rstrip("\r\n")
+            if not text.strip():
+                continue
+            try:
+                yield json.loads(text)
+            except json.JSONDecodeError:
+                yield text
+
     def create_provider(self, config: IOConfig, is_async: bool = True) -> IOProvider:
         """Create HTTP I/O provider."""
         if is_async:
             return AsyncHTTPProvider(config)
         return SyncHTTPProvider(config)
+
+
+def _names_header(name: str, *headers: Mapping[str, str] | None) -> bool:
+    """Whether any of ``headers`` names ``name``, ignoring case."""
+    return any(key.lower() == name for mapping in headers if mapping for key in mapping)
+
+
+def _http_url(config: IOConfig) -> str:
+    """The URL an HTTP provider talks to, refused unless it is one.
+
+    ``IOConfig.source`` also carries a database's connection dict, which an
+    HTTP provider can do nothing with; it is refused at construction rather
+    than at the first request.
+    """
+    if not isinstance(config.source, str):
+        raise ValueError(f"an HTTP provider needs a URL as its source, not {config.source!r}")
+    return config.source
 
 
 # Seconds to sleep after aiohttp ClientSession.close() so that SSL transport
@@ -525,64 +612,77 @@ class AsyncHTTPProvider(AsyncIOProvider):
 
     def __init__(self, config: IOConfig):
         super().__init__(config)
-        self.session = None
+        _http_url(config)
+        self.session: aiohttp.ClientSession | None = None
         self.adapter = HTTPIOAdapter()
 
+    @property
+    def url(self) -> str:
+        """The endpoint, read from the configuration each time it is used."""
+        return _http_url(self.config)
+
     async def open(self) -> None:
-        """Open HTTP session."""
+        """Open HTTP session. Opening an open provider keeps its session."""
+        await self._open_session()
+
+    async def _open_session(self) -> "aiohttp.ClientSession":
+        """The session, opened first if it is not open."""
         import aiohttp
 
-        self.session = aiohttp.ClientSession(
-            headers=self.config.headers, timeout=aiohttp.ClientTimeout(total=self.config.timeout)
-        )
+        if self.session is None:
+            self.session = aiohttp.ClientSession(
+                headers=self.config.headers,
+                timeout=aiohttp.ClientTimeout(total=self.config.timeout),
+            )
         self._is_open = True
+        return self.session
 
     async def close(self) -> None:
         """Close HTTP session."""
         if self.session:
-            await self.session.close()  # type: ignore[unreachable]
+            await self.session.close()
             await asyncio.sleep(_AIOHTTP_DRAIN_SECS)
+        # A closed session cannot be reused, so drop it: the next request
+        # opens a new one, as the synchronous provider's does.
+        self.session = None
         self._is_open = False
 
     async def validate(self) -> bool:
         """Validate HTTP endpoint."""
         try:
             if self.session:
-                async with self.session.head(self.config.source) as response:  # type: ignore[unreachable]
+                async with self.session.head(self.url) as response:
                     return response.status < 400
         except Exception:
             return False
         return False
 
-    async def read(self, **kwargs) -> Any:
+    async def read(self, **kwargs: Any) -> Any:
         """Read data from HTTP endpoint."""
-        if not self.session:
-            await self.open()
-        async with self.session.get(self.config.source, **kwargs) as response:
+        session = await self._open_session()
+        async with session.get(self.url, **kwargs) as response:
             response.raise_for_status()
             if "json" in response.content_type:
                 return await response.json()
             return await response.text()
 
-    async def write(self, data: Any, **kwargs) -> None:
+    async def write(self, data: Any, **kwargs: Any) -> None:
         """Write data to HTTP endpoint."""
-        if not self.session:
-            await self.open()
-        json_data = self.adapter.adapt_data(data, IOMode.WRITE)
-        async with self.session.post(self.config.source, data=json_data, **kwargs) as response:
+        session = await self._open_session()
+        body = self.adapter.request_body(data, kwargs.pop("headers", None), self.config.headers)
+        async with session.post(self.url, **body, **kwargs) as response:
             response.raise_for_status()
 
-    async def stream_read(self, **kwargs) -> AsyncIterator[Any]:
+    async def stream_read(self, **kwargs: Any) -> AsyncIterator[Any]:
         """Stream read from HTTP endpoint (e.g., SSE)."""
-        if not self.session:
-            await self.open()
-        async with self.session.get(self.config.source, **kwargs) as response:
+        session = await self._open_session()
+        async with session.get(self.url, **kwargs) as response:
             response.raise_for_status()
             async for line in response.content:
-                if line:
-                    yield json.loads(line.decode("utf-8"))
+                for record in self.adapter.stream_records((line,)):
+                    yield record
 
-    async def stream_write(self, data_stream: AsyncIterator[Any], **kwargs) -> None:
+    async def stream_write(self, data_stream: AsyncIterator[Any], **kwargs: Any) -> None:
         """Stream write to HTTP endpoint using chunked transfer encoding.
 
         This method supports both chunked upload for large files and
@@ -591,9 +691,13 @@ class AsyncHTTPProvider(AsyncIOProvider):
         Args:
             data_stream: Async iterator of data chunks or records
             **kwargs: Additional arguments including:
-                - content_type: Content type for the upload (default: application/octet-stream)
-                - chunk_size: Size of chunks for file uploads (default: 8192)
-                - upload_mode: 'chunked' for file uploads, 'stream' for record streaming
+                - upload_mode: 'chunked' sends the stream as one request body
+                  of bytes (``str`` chunks are UTF-8 encoded); 'stream'
+                  (the default) writes each item as its own request
+                - content_type: For 'chunked', the body's content type
+                  (default: application/octet-stream)
+                - url: For 'chunked', where to send it (default: the source)
+                - headers: For 'chunked', added to the configured headers
         """
         upload_mode = kwargs.pop("upload_mode", "stream")
 
@@ -602,22 +706,34 @@ class AsyncHTTPProvider(AsyncIOProvider):
         else:
             await self._stream_records(data_stream, **kwargs)
 
-    async def _chunked_file_upload(self, data_stream: AsyncIterator[Any], **kwargs) -> None:
+    async def _chunked_file_upload(self, data_stream: AsyncIterator[Any], **kwargs: Any) -> None:
         """Upload a file using chunked transfer encoding.
 
         Args:
             data_stream: Async iterator yielding file chunks (bytes)
             **kwargs: Additional arguments
         """
-        import aiohttp
+        session = await self._open_session()
 
-        url = kwargs.get("url", self.config.source)
-        headers = kwargs.get("headers", self.config.headers or {})
-        headers["Transfer-Encoding"] = "chunked"
-        content_type = kwargs.get("content_type", "application/octet-stream")
-        headers["Content-Type"] = content_type
+        url = kwargs.get("url", self.url)
+        # A copy: the caller's dict is not the provider's to write into. The
+        # configured headers come from the session, as for every request.
+        # aiohttp chunks a body it is given as an async iterator itself, and
+        # refuses one whose headers also set Transfer-Encoding, so a caller's
+        # is dropped. The content type is `content_type` if given, else the
+        # caller's or the configured one, else application/octet-stream.
+        headers = {
+            k: v
+            for k, v in (kwargs.get("headers") or {}).items()
+            if k.lower() != "transfer-encoding"
+        }
+        if "content_type" in kwargs:
+            headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+            headers["Content-Type"] = kwargs["content_type"]
+        elif not _names_header("content-type", headers, self.config.headers):
+            headers["Content-Type"] = "application/octet-stream"
 
-        async def chunk_generator():
+        async def chunk_generator() -> AsyncIterator[bytes]:
             """Generate chunks for upload."""
             async for chunk in data_stream:
                 if isinstance(chunk, str):
@@ -626,28 +742,19 @@ class AsyncHTTPProvider(AsyncIOProvider):
                 else:
                     yield chunk
 
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                url,
-                data=chunk_generator(),
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=self.config.timeout),
-            ) as response:
-                response.raise_for_status()
-                # Read, then discarded. `stream_write` is `-> None` on the
-                # abstract base and in all seven adapters, so a response body
-                # returned from here has nowhere to go -- `stream_write` drops
-                # it, and `chunked_upload_from_file` then documents a "Response
-                # from the server" it structurally cannot deliver. Kept as a
-                # read because draining the body is what releases the
-                # connection; only the `return` is gone.
-                _ = (
-                    await response.json()
-                    if response.content_type == "application/json"
-                    else await response.text()
-                )
+        async with session.post(url, data=chunk_generator(), headers=headers) as response:
+            response.raise_for_status()
+            # Read, then discarded. `stream_write` is `-> None` on the
+            # abstract base and in all seven adapters, so a response body
+            # has nowhere to go. Kept as a read because draining the body is
+            # what releases the connection.
+            _ = (
+                await response.json()
+                if response.content_type == "application/json"
+                else await response.text()
+            )
 
-    async def _stream_records(self, data_stream: AsyncIterator[Any], **kwargs) -> None:
+    async def _stream_records(self, data_stream: AsyncIterator[Any], **kwargs: Any) -> None:
         """Stream individual records to an API endpoint.
 
         Args:
@@ -659,21 +766,21 @@ class AsyncHTTPProvider(AsyncIOProvider):
             await self.write(data, **kwargs)
 
     async def chunked_upload_from_file(
-        self, file_path: str, chunk_size: int = 8192, **kwargs
-    ) -> Any:
-        """Upload a file in chunks.
+        self, file_path: str, chunk_size: int = 8192, **kwargs: Any
+    ) -> None:
+        """Upload a file as one request whose body is sent in chunks.
 
         Args:
             file_path: Path to the file to upload
-            chunk_size: Size of each chunk in bytes
-            **kwargs: Additional arguments for the upload
+            chunk_size: Bytes read from the file per chunk
+            **kwargs: As :meth:`stream_write` takes for ``upload_mode='chunked'``
 
-        Returns:
-            Response from the server
+        Raises:
+            aiohttp.ClientResponseError: If the server answers with an error.
         """
         import aiofiles
 
-        async def read_chunks():
+        async def read_chunks() -> AsyncIterator[bytes]:
             """Read file in chunks."""
             async with aiofiles.open(file_path, "rb") as f:
                 while True:
@@ -683,26 +790,24 @@ class AsyncHTTPProvider(AsyncIOProvider):
                     yield chunk
 
         kwargs["upload_mode"] = "chunked"
-        kwargs["chunk_size"] = chunk_size
-        return await self.stream_write(read_chunks(), **kwargs)
+        await self.stream_write(read_chunks(), **kwargs)
 
-    async def batch_read(self, batch_size: int | None = None, **kwargs) -> AsyncIterator[List[Any]]:
+    async def batch_read(
+        self, batch_size: int | None = None, **kwargs: Any
+    ) -> AsyncIterator[List[Any]]:
         """Read from HTTP endpoint in batches (pagination)."""
         batch_size = batch_size or self.config.batch_size
         page = 0
         while True:
-            params = kwargs.get("params", {})
-            params.update({"page": page, "limit": batch_size})
-            kwargs["params"] = params
-
-            data = await self.read(**kwargs)
+            params = self.adapter.page_params(kwargs.get("params"), page, batch_size)
+            data = await self.read(**{**kwargs, "params": params})
             if not data:
                 break
 
             yield data if isinstance(data, list) else [data]
             page += 1
 
-    async def batch_write(self, batches: AsyncIterator[List[Any]], **kwargs) -> None:
+    async def batch_write(self, batches: AsyncIterator[List[Any]], **kwargs: Any) -> None:
         """Write to HTTP endpoint in batches."""
         async for batch in batches:
             # Send batch as single request
@@ -714,96 +819,92 @@ class SyncHTTPProvider(SyncIOProvider):
 
     def __init__(self, config: IOConfig):
         super().__init__(config)
-        self.session = None
+        _http_url(config)
+        self.session: requests.Session | None = None
         self.adapter = HTTPIOAdapter()
 
+    @property
+    def url(self) -> str:
+        """The endpoint, read from the configuration each time it is used."""
+        return _http_url(self.config)
+
     def open(self) -> None:
-        """Open HTTP session."""
+        """Open HTTP session. Opening an open provider keeps its session."""
+        self._open_session()
+
+    def _open_session(self) -> "requests.Session":
+        """The session, opened first if it is not open."""
         import requests
 
-        self.session = requests.Session()
-        if self.config.headers:
-            self.session.headers.update(self.config.headers)
+        if self.session is None:
+            self.session = requests.Session()
+            if self.config.headers:
+                self.session.headers.update(self.config.headers)
         self._is_open = True
+        return self.session
 
     def close(self) -> None:
         """Close HTTP session."""
         if self.session:
-            self.session.close()  # type: ignore[unreachable]
+            self.session.close()
+        self.session = None
         self._is_open = False
 
     def validate(self) -> bool:
         """Validate HTTP endpoint."""
         try:
             if self.session:
-                response = self.session.head(  # type: ignore[unreachable]
-                    self.config.source, timeout=self.config.timeout or 30
-                )
+                response = self.session.head(self.url, timeout=self.config.timeout or 30)
                 return response.status_code < 400
         except Exception:
             return False
         return False
 
-    def read(self, **kwargs) -> Any:
+    def read(self, **kwargs: Any) -> Any:
         """Read data from HTTP endpoint."""
-        if not self.session:
-            self.open()
-        response = self.session.get(self.config.source, timeout=self.config.timeout or 30, **kwargs)
+        session = self._open_session()
+        response = session.get(self.url, timeout=self.config.timeout or 30, **kwargs)
         response.raise_for_status()
 
         if "json" in response.headers.get("content-type", "").lower():
             return response.json()
         return response.text
 
-    def write(self, data: Any, **kwargs) -> None:
+    def write(self, data: Any, **kwargs: Any) -> None:
         """Write data to HTTP endpoint."""
-        if not self.session:
-            self.open()
-        json_data = self.adapter.adapt_data(data, IOMode.WRITE)
-        response = self.session.post(
-            self.config.source, data=json_data, timeout=self.config.timeout or 30, **kwargs
-        )
+        session = self._open_session()
+        body = self.adapter.request_body(data, kwargs.pop("headers", None), self.config.headers)
+        response = session.post(self.url, **body, timeout=self.config.timeout or 30, **kwargs)
         response.raise_for_status()
 
-    def stream_read(self, **kwargs) -> Iterator[Any]:
+    def stream_read(self, **kwargs: Any) -> Iterator[Any]:
         """Stream read from HTTP endpoint."""
-        if not self.session:
-            self.open()
-        response = self.session.get(
-            self.config.source, stream=True, timeout=self.config.timeout or 30, **kwargs
-        )
+        session = self._open_session()
+        response = session.get(self.url, stream=True, timeout=self.config.timeout or 30, **kwargs)
         response.raise_for_status()
 
-        for line in response.iter_lines():
-            if line:
-                try:
-                    yield json.loads(line.decode("utf-8"))
-                except json.JSONDecodeError:
-                    yield line.decode("utf-8")
+        yield from self.adapter.stream_records(response.iter_lines())
 
-    def stream_write(self, data_stream: Iterator[Any], **kwargs) -> None:
+    def stream_write(self, data_stream: Iterator[Any], **kwargs: Any) -> None:
         """Stream write to HTTP endpoint."""
         # For sync HTTP, write each item individually
         for data in data_stream:
             self.write(data, **kwargs)
 
-    def batch_read(self, batch_size: int | None = None, **kwargs) -> Iterator[List[Any]]:
+    def batch_read(self, batch_size: int | None = None, **kwargs: Any) -> Iterator[List[Any]]:
         """Read from HTTP endpoint in batches (pagination)."""
         batch_size = batch_size or self.config.batch_size
         page = 0
         while True:
-            params = kwargs.get("params", {})
-            params.update({"page": page, "limit": batch_size})
-            kwargs["params"] = params
-
-            data = self.read(**kwargs)
+            params = self.adapter.page_params(kwargs.get("params"), page, batch_size)
+            data = self.read(**{**kwargs, "params": params})
             if not data:
                 break
 
             yield data if isinstance(data, list) else [data]
             page += 1
 
-    def batch_write(self, batches: Iterator[List[Any]], **kwargs) -> None:
+    def batch_write(self, batches: Iterator[List[Any]], **kwargs: Any) -> None:
         """Write to HTTP endpoint in batches."""
         for batch in batches:
             # Send batch as single request
