@@ -37,7 +37,7 @@ from dataknobs_data.ontology import EntityProjection, OntologyRegistry, RecordEn
 from dataknobs_data.ontology.sources import READ_BATCH_SIZE
 from dataknobs_data.query import Filter, Operator, Query
 from dataknobs_data.streaming import StreamConfig
-from dataknobs_data.testing import DeterministicEmbedder
+from dataknobs_data.testing import DeterministicEmbedder, ScriptedAsyncMemoryDatabase
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -502,7 +502,7 @@ async def test_the_bulk_member_is_one_read_rather_than_one_per_ref() -> None:
     these rows and is exactly the thing this member exists to avoid. Only the
     read count tells the two apart.
     """
-    database = _ReadDoorProbe()
+    database = ScriptedAsyncMemoryDatabase()
     for row in (
         {"sku": "sku-1", "title": "A"},
         {"sku": "sku-2", "title": "B"},
@@ -520,11 +520,11 @@ async def test_the_bulk_member_is_one_read_rather_than_one_per_ref() -> None:
             assert entity is not None and entity.source is not None
             refs.append(entity.source)
 
-        database.doors.clear()
+        database.calls.clear()
         origins = await ontology.entities.fetch_origins(refs)
 
         assert [o.get_value("title") for o in origins if o is not None] == ["A", "B", "C"]
-        assert database.doors.count("search") == 1
+        assert _doors(database).count("search") == 1
     finally:
         await registry.close()
 
@@ -553,16 +553,16 @@ async def test_the_capability_it_declares_is_the_one_a_caller_can_spend() -> Non
 
 async def test_no_refs_is_no_slots_and_no_read() -> None:
     """The empty case answers ``[]`` without reaching the store."""
-    database = _ReadDoorProbe()
+    database = ScriptedAsyncMemoryDatabase()
     await database.create(Record({"sku": "sku-1", "title": "Beagle"}))
     registry = OntologyRegistry.from_components(
         config=OntologyConfig(**_document()), database=database
     )
     await registry.load()
     try:
-        database.doors.clear()
+        database.calls.clear()
         assert await registry.get("catalog").entities.fetch_origins([]) == []
-        assert database.doors == []
+        assert _doors(database) == []
     finally:
         await registry.close()
 
@@ -983,31 +983,13 @@ async def test_a_binding_without_a_lookup_declares_less_than_its_kind_can() -> N
 # --------------------------------------------------------------------------
 
 
-class _ReadDoorProbe(AsyncMemoryDatabase):
-    """A real store that records which read door each call arrived through.
+#: The doors a read can arrive through.
+_READ_DOORS = ("all", "search", "stream_read")
 
-    A subclass rather than a mock, so every call still runs the memory
-    backend's own code and the rows come back for real -- the recording is
-    the only thing added.
-    """
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.doors: list[str] = []
-
-    async def all(self) -> list[Record]:
-        self.doors.append("all")
-        return await super().all()
-
-    async def search(self, query: Any) -> list[Record]:
-        self.doors.append("search")
-        return await super().search(query)
-
-    def stream_read(
-        self, query: Query | None = None, config: StreamConfig | None = None
-    ) -> AsyncIterator[Record]:
-        self.doors.append("stream_read")
-        return super().stream_read(query, config)
+def _doors(database: ScriptedAsyncMemoryDatabase) -> list[str]:
+    """Which read door each call arrived through, in order."""
+    return [call.operation for call in database.calls if call.operation in _READ_DOORS]
 
 
 @pytest.mark.parametrize(
@@ -1061,18 +1043,19 @@ async def test_the_type_scan_streams_whichever_branch_it_takes(
     ``test_the_narrowed_type_scan_is_not_truncated_by_a_capping_backend`` is
     that half, over a store that caps for real.
     """
-    database = _ReadDoorProbe()
+    database = ScriptedAsyncMemoryDatabase()
     for row in rows:
         await database.create(Record(dict(row)))
     registry, ontology = await _bound(database, projection=projection)
     try:
-        database.doors.clear()
+        database.calls.clear()
         assert await ontology.entities.by_type("Product") == expected
     finally:
         await registry.close()
 
-    assert database.doors[0] == "stream_read", f"the scan took {database.doors[0]!r}"
-    assert "all" not in database.doors, "the scan read the table rather than a query"
+    doors = _doors(database)
+    assert doors[0] == "stream_read", f"the scan took {doors[0]!r}"
+    assert "all" not in doors, "the scan read the table rather than a query"
 
 
 @requires_package("aiosqlite")
@@ -1279,7 +1262,7 @@ async def test_a_declared_bound_makes_the_scan_linear_in_the_query() -> None:
     binding each probe is a database round trip -- 1,275 of them for a
     fifty-token utterance. Bounded at *L*, it spends at most *n x L*.
     """
-    database = _CountingSearchProbe()
+    database = ScriptedAsyncMemoryDatabase()
     await database.create(Record({"sku": "sku-1", "title": "Beagle"}))
     await database.create(Record({"folded_form": "beagle", "sku": "sku-1"}))
     projection = EntityProjection.from_mapping(
@@ -1290,11 +1273,12 @@ async def test_a_declared_bound_makes_the_scan_linear_in_the_query() -> None:
     rung = AsyncScanningSignal(source)
 
     query = " ".join(f"word{index}" for index in range(50))
-    database.searches = 0
+    database.calls.clear()
     await rung.candidates(query, 10)
 
-    assert database.searches <= 50 * 3, f"{database.searches} probes is not linear"
-    assert database.searches == sum(50 - length + 1 for length in range(1, 4))
+    searches = len(database.calls_to("search"))
+    assert searches <= 50 * 3, f"{searches} probes is not linear"
+    assert searches == sum(50 - length + 1 for length in range(1, 4))
 
 
 async def test_a_declared_form_edge_is_what_the_source_describes() -> None:
@@ -1343,7 +1327,7 @@ async def test_a_scan_over_a_live_table_reaches_a_punctuated_form() -> None:
     query = "a (beagle), here"
     spent: dict[object, int] = {}
     for declared in (1, None):
-        database = _CountingSearchProbe()
+        database = ScriptedAsyncMemoryDatabase()
         await database.create(Record({"sku": "sku-1", "title": "(Beagle)"}))
         await database.create(Record({"folded_form": "(beagle)", "sku": "sku-1"}))
         lookup: dict[str, Any] = dict(FOLDED_LOOKUP, longest_form_tokens=1)
@@ -1354,26 +1338,14 @@ async def test_a_scan_over_a_live_table_reaches_a_punctuated_form() -> None:
         )
         source = RecordEntitySource(database, projection, source_id="products")
 
-        database.searches = 0
+        database.calls.clear()
         found = await AsyncScanningSignal(source).candidates(query, 10)
-        spent[declared] = database.searches
+        spent[declared] = len(database.calls_to("search"))
 
         assert [c.entity_id for c in found] == ["sku-1"]
         assert [e.span for c in found for e in c.evidence] == [(2, 10)]
 
     assert spent[1] < spent[None]
-
-
-class _CountingSearchProbe(AsyncMemoryDatabase):
-    """A real store that counts the reads a rung drives through it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.searches = 0
-
-    async def search(self, query: Any) -> list[Record]:
-        self.searches += 1
-        return await super().search(query)
 
 
 async def test_a_separate_forms_store_scopes_integer_keys_by_their_values() -> None:

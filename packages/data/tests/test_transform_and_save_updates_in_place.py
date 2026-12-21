@@ -22,6 +22,7 @@ import pytest
 from dataknobs_data import Filter, Operator, Query, Record, database_factory
 from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
 from dataknobs_data.pandas import BatchConfig, BatchOperations
+from dataknobs_data.testing import ScriptedSyncMemoryDatabase
 
 UUID = "0b4f5a0e-3c1c-4c55-9b0a-5c6f1a2b3c4d"
 META = {"owner": "o"}
@@ -120,18 +121,17 @@ def test_only_changed_cells_are_written(store: Store) -> None:
 
 
 def test_a_record_that_does_not_change_is_not_written(memory: Store) -> None:
-    written: list[str] = []
-
-    class Witness(SyncMemoryDatabase):
-        def update_batch(self, updates: list[tuple[str, Record]]) -> list[bool]:
-            written.extend(record_id for record_id, _ in updates)
-            return super().update_batch(updates)
-
-    store = Store(Witness())
+    database = ScriptedSyncMemoryDatabase()
+    store = Store(database)
     store.seed({"r1": {"a": 5}, "r2": {"a": 1}})
 
     stats = store.ops.transform_and_save(Query(), set_a)
 
+    written = [
+        record_id
+        for call in database.calls_to("update_batch")
+        for record_id, _ in call.arguments["updates"]
+    ]
     assert written == ["r2"]
     assert (stats["total_rows"], stats["updated"], stats["unchanged"]) == (2, 1, 1)
 

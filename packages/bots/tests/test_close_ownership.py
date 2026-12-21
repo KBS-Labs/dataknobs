@@ -8,9 +8,10 @@ shared collaborator is still usable — the reproduce-first guard for the
 "close() tears down an injected collaborator" bug class.
 
 Real constructs only (no mocks): ``EchoProvider`` (built-in
-``close_count``), a thin close-counting ``SyncMemoryDatabase`` /
-``AsyncMemoryDatabase`` subclass that still exercises the real backend,
-and ``MemoryVectorStore``.
+``close_count``), ``ScriptedSyncMemoryDatabase`` /
+``ScriptedAsyncMemoryDatabase``, which record each ``connect()`` and
+``close()`` while running the real memory backend, and
+``MemoryVectorStore``.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from dataknobs_data.backends.memory import (
     SyncMemoryDatabase,
 )
 from dataknobs_data.sources.base import GroundedSource
+from dataknobs_data.testing import ScriptedAsyncMemoryDatabase, ScriptedSyncMemoryDatabase
 from dataknobs_llm.conversations import DataknobsConversationStorage
 
 
@@ -57,38 +59,14 @@ class CountingKnowledgeBase(KnowledgeBase):
         self.closed = True
 
 
-class CountingSyncDB(SyncMemoryDatabase):
-    """Real ``SyncMemoryDatabase`` that records ``close()`` invocations.
-
-    Exercises the real in-memory backend; the only addition is a counter
-    so a test can assert whether a holder closed this db. Not a mock — every
-    method runs the genuine code path.
-    """
-
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        super().__init__(*args, **kwargs)
-        self.close_count = 0
-
-    def close(self) -> None:
-        self.close_count += 1
-        super().close()
+def closes(db: ScriptedSyncMemoryDatabase | ScriptedAsyncMemoryDatabase) -> int:
+    """How many times ``db`` was closed."""
+    return len(db.calls_to("close"))
 
 
-class CountingAsyncDB(AsyncMemoryDatabase):
-    """Async sibling of :class:`CountingSyncDB`, which counts ``connect()`` too."""
-
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        super().__init__(*args, **kwargs)
-        self.connect_count = 0
-        self.close_count = 0
-
-    async def connect(self) -> None:
-        self.connect_count += 1
-        await super().connect()
-
-    async def close(self) -> None:
-        self.close_count += 1
-        await super().close()
+def connects(db: ScriptedAsyncMemoryDatabase) -> int:
+    """How many times ``db`` was connected."""
+    return len(db.calls_to("connect"))
 
 
 # =====================================================================
@@ -103,12 +81,12 @@ class TestMemoryBankDbOwnership:
         """A caller-supplied db survives the bank's close()."""
         from dataknobs_bots.memory.bank import MemoryBank
 
-        shared = CountingSyncDB()
+        shared = ScriptedSyncMemoryDatabase()
         bank = MemoryBank(name="b", schema={}, db=shared)
 
         bank.close()
 
-        assert shared.close_count == 0, "injected db must not be closed"
+        assert closes(shared) == 0, "injected db must not be closed"
         # The shared db is still usable by another holder.
         other = MemoryBank(name="b2", schema={}, db=shared)
         other.add({"x": 1})
@@ -118,14 +96,14 @@ class TestMemoryBankDbOwnership:
         """Closing one bank does not tear down a db shared with another."""
         from dataknobs_bots.memory.bank import MemoryBank
 
-        shared = CountingSyncDB()
+        shared = ScriptedSyncMemoryDatabase()
         bank_a = MemoryBank(name="a", schema={}, db=shared)
         bank_b = MemoryBank(name="b", schema={}, db=shared)
         bank_a.add({"v": 1})
 
         bank_a.close()
 
-        assert shared.close_count == 0
+        assert closes(shared) == 0
         bank_b.add({"v": 2})  # still works
         assert bank_b.count() >= 1
 
@@ -133,12 +111,12 @@ class TestMemoryBankDbOwnership:
         """An owned db is closed by the bank's close()."""
         from dataknobs_bots.memory.bank import MemoryBank
 
-        owned = CountingSyncDB()
+        owned = ScriptedSyncMemoryDatabase()
         bank = MemoryBank(name="b", schema={}, db=owned, owns_db=True)
 
         bank.close()
 
-        assert owned.close_count == 1, "owned db must be closed"
+        assert closes(owned) == 1, "owned db must be closed"
 
     def test_from_dict_builds_owned_db(self) -> None:
         """from_dict with db=None builds a fresh db the bank owns."""
@@ -152,13 +130,13 @@ class TestMemoryBankDbOwnership:
         """from_dict with an explicit db treats it as caller-owned."""
         from dataknobs_bots.memory.bank import MemoryBank
 
-        shared = CountingSyncDB()
+        shared = ScriptedSyncMemoryDatabase()
         bank = MemoryBank.from_dict({"name": "b", "schema": {}}, db=shared)
 
         bank.close()
 
         assert bank._owns_db is False
-        assert shared.close_count == 0
+        assert closes(shared) == 0
 
     def test_from_dict_built_db_owned_despite_explicit_owns_false(self) -> None:
         """An internally-built db is owned even if owns_db=False is passed.
@@ -195,7 +173,7 @@ class TestAsyncMemoryBankDbOwnership:
 
     Teardown-reaching tests are parametrized over ``close`` and ``aclose``
     so both public teardown methods are proven to reach the owned db.
-    Uses the real ``CountingAsyncDB`` (an ``AsyncMemoryDatabase`` subclass),
+    Uses the real ``ScriptedAsyncMemoryDatabase`` (an ``AsyncMemoryDatabase``),
     not a mock.
     """
 
@@ -204,12 +182,12 @@ class TestAsyncMemoryBankDbOwnership:
         """A caller-supplied db survives the bank's close() (default owns_db=False)."""
         from dataknobs_bots.memory.bank import AsyncMemoryBank
 
-        shared = CountingAsyncDB()
+        shared = ScriptedAsyncMemoryDatabase()
         bank = AsyncMemoryBank(name="b", schema={}, db=shared)
 
         await bank.close()
 
-        assert shared.close_count == 0, "injected db must not be closed"
+        assert closes(shared) == 0, "injected db must not be closed"
         # The shared db is still usable by another holder.
         other = AsyncMemoryBank(name="b2", schema={}, db=shared)
         await other.add({"x": 1})
@@ -221,12 +199,12 @@ class TestAsyncMemoryBankDbOwnership:
         """An owned db is closed by the bank's close()/aclose()."""
         from dataknobs_bots.memory.bank import AsyncMemoryBank
 
-        owned = CountingAsyncDB()
+        owned = ScriptedAsyncMemoryDatabase()
         bank = AsyncMemoryBank(name="b", schema={}, db=owned, owns_db=True)
 
         await getattr(bank, method)()
 
-        assert owned.close_count == 1, f"owned db must be closed via {method}()"
+        assert closes(owned) == 1, f"owned db must be closed via {method}()"
 
     @pytest.mark.asyncio
     async def test_from_dict_builds_owned_db(self) -> None:
@@ -248,25 +226,25 @@ class TestAsyncMemoryBankDbOwnership:
         """
         from dataknobs_bots.memory.bank import AsyncMemoryBank
 
-        owned = CountingAsyncDB()
+        owned = ScriptedAsyncMemoryDatabase()
         bank = await AsyncMemoryBank.from_dict({"name": "b", "schema": {}}, db=owned, owns_db=True)
 
         await getattr(bank, method)()
 
-        assert owned.close_count == 1, "from_dict-owned db must be closed"
+        assert closes(owned) == 1, "from_dict-owned db must be closed"
 
     @pytest.mark.asyncio
     async def test_from_dict_injected_db_not_owned(self) -> None:
         """from_dict with an explicit db treats it as caller-owned."""
         from dataknobs_bots.memory.bank import AsyncMemoryBank
 
-        shared = CountingAsyncDB()
+        shared = ScriptedAsyncMemoryDatabase()
         bank = await AsyncMemoryBank.from_dict({"name": "b", "schema": {}}, db=shared)
 
         await bank.close()
 
         assert bank._owns_db is False
-        assert shared.close_count == 0
+        assert closes(shared) == 0
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("method", ["close", "aclose"])
@@ -301,7 +279,7 @@ class TestAsyncMemoryBankDbOwnership:
             AsyncMemoryBank,
         )
 
-        bank = AsyncMemoryBank(name="b", schema={}, db=CountingAsyncDB())
+        bank = AsyncMemoryBank(name="b", schema={}, db=ScriptedAsyncMemoryDatabase())
 
         assert isinstance(bank, AsyncBankProtocol)
         assert hasattr(bank, "close") and hasattr(bank, "aclose")
@@ -623,31 +601,30 @@ class TestDynaBotCascadeOwnership:
 # =====================================================================
 
 
-class RaisingSyncDB(SyncMemoryDatabase):
-    """Real ``SyncMemoryDatabase`` whose ``close()`` raises.
+def raising_sync_db() -> ScriptedSyncMemoryDatabase:
+    """A real ``SyncMemoryDatabase`` whose ``close()`` raises.
 
     Used to prove ``ArtifactBank.close()`` isolates one failing section's
-    teardown from its siblings. Not a mock — the backend is genuine; only
-    ``close()`` is overridden to fail.
+    teardown from its siblings.
     """
-
-    def close(self) -> None:
-        raise RuntimeError("section close failure")
+    db = ScriptedSyncMemoryDatabase()
+    db.fail_on("close", RuntimeError("section close failure"))
+    return db
 
 
 def _artifact_from_config_with_counting_dbs(
     section_names: list[str],
-) -> tuple[Any, dict[str, CountingSyncDB]]:
+) -> tuple[Any, dict[str, ScriptedSyncMemoryDatabase]]:
     """Build an ``ArtifactBank`` via ``from_config`` handing each section a
-    ``CountingSyncDB`` (owned), so teardown of the owned section dbs is
+    ``ScriptedSyncMemoryDatabase`` (owned), so teardown of the owned section dbs is
     observable. Returns ``(artifact, {section_name: db})``.
     """
     from dataknobs_bots.memory.artifact_bank import ArtifactBank
 
-    dbs: dict[str, CountingSyncDB] = {}
+    dbs: dict[str, ScriptedSyncMemoryDatabase] = {}
 
     def factory(name: str, cfg: dict[str, Any]) -> tuple[Any, str]:
-        db = CountingSyncDB()
+        db = ScriptedSyncMemoryDatabase()
         dbs[name] = db
         return db, "external"
 
@@ -674,9 +651,7 @@ class TestArtifactBankClose:
         artifact.close()
 
         assert len(dbs) == 2
-        assert all(db.close_count == 1 for db in dbs.values()), (
-            "every owned section db must be closed"
-        )
+        assert all(closes(db) == 1 for db in dbs.values()), "every owned section db must be closed"
 
     def test_close_leaves_injected_section_db_open(self) -> None:
         """A section handed a caller-owned db must leave it open — the
@@ -685,13 +660,13 @@ class TestArtifactBankClose:
         from dataknobs_bots.memory.artifact_bank import ArtifactBank
         from dataknobs_bots.memory.bank import MemoryBank
 
-        shared = CountingSyncDB()
+        shared = ScriptedSyncMemoryDatabase()
         section = MemoryBank(name="s", schema={}, db=shared)  # owns_db=False
         artifact = ArtifactBank(name="a", field_defs={}, sections={"s": section})
 
         artifact.close()
 
-        assert shared.close_count == 0, "injected section db must not be closed"
+        assert closes(shared) == 0, "injected section db must not be closed"
         section.add({"x": 1})  # still usable
         assert section.count() == 1
 
@@ -707,7 +682,7 @@ class TestArtifactBankClose:
         artifact.close()
         artifact.close()  # must not raise
 
-        assert dbs["s"].close_count == 2
+        assert closes(dbs["s"]) == 2
 
     def test_close_isolates_section_failure(self) -> None:
         """One section whose close() raises does not prevent the sibling
@@ -716,8 +691,8 @@ class TestArtifactBankClose:
         from dataknobs_bots.memory.artifact_bank import ArtifactBank
         from dataknobs_bots.memory.bank import MemoryBank
 
-        good = CountingSyncDB()
-        bad_section = MemoryBank(name="bad", schema={}, db=RaisingSyncDB(), owns_db=True)
+        good = ScriptedSyncMemoryDatabase()
+        bad_section = MemoryBank(name="bad", schema={}, db=raising_sync_db(), owns_db=True)
         good_section = MemoryBank(name="good", schema={}, db=good, owns_db=True)
         artifact = ArtifactBank(
             name="a",
@@ -727,7 +702,7 @@ class TestArtifactBankClose:
 
         artifact.close()  # must not raise despite the failing section
 
-        assert good.close_count == 1, "sibling section must still be closed"
+        assert closes(good) == 1, "sibling section must still be closed"
 
 
 # =====================================================================
@@ -739,13 +714,13 @@ class TestArtifactBankCatalogClose:
     """``ArtifactBankCatalog`` closes its db only when it owns it."""
 
     @staticmethod
-    def _count_created(monkeypatch: pytest.MonkeyPatch) -> list[CountingAsyncDB]:
+    def _count_created(monkeypatch: pytest.MonkeyPatch) -> list[ScriptedAsyncMemoryDatabase]:
         import dataknobs_data
 
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
 
-        def fake_create(**kwargs: Any) -> CountingAsyncDB:
-            db = CountingAsyncDB()
+        def fake_create(**kwargs: Any) -> ScriptedAsyncMemoryDatabase:
+            db = ScriptedAsyncMemoryDatabase()
             created.append(db)
             return db
 
@@ -762,23 +737,23 @@ class TestArtifactBankCatalogClose:
         catalog = await ArtifactBankCatalog.from_config({"backend": "memory"})
 
         assert catalog._owns_db is True
-        assert [(db.connect_count, db.close_count) for db in created] == [(1, 0)]
+        assert [(connects(db), closes(db)) for db in created] == [(1, 0)]
 
         await catalog.close()
 
-        assert created[0].close_count == 1, "owned catalog db must be closed"
+        assert closes(created[0]) == 1, "owned catalog db must be closed"
 
     async def test_injected_db_not_closed(self) -> None:
         """A caller-supplied catalog db survives close() (default owns_db)."""
         from dataknobs_bots.memory.catalog import ArtifactBankCatalog
 
-        shared = CountingAsyncDB()
+        shared = ScriptedAsyncMemoryDatabase()
         catalog = ArtifactBankCatalog(shared)
 
         assert catalog._owns_db is False
         await catalog.close()
 
-        assert shared.close_count == 0, "injected catalog db must not be closed"
+        assert closes(shared) == 0, "injected catalog db must not be closed"
         # Still usable by its owner after the catalog's close().
         assert await catalog.count() == 0
 
@@ -798,7 +773,7 @@ class TestArtifactBankCatalogClose:
         await catalog.close()
         await catalog.close()  # must not raise
 
-        assert created[0].close_count == 2
+        assert closes(created[0]) == 2
 
     async def test_a_database_that_cannot_connect_is_closed(
         self, monkeypatch: pytest.MonkeyPatch
@@ -807,15 +782,11 @@ class TestArtifactBankCatalogClose:
         import dataknobs_data
         from dataknobs_bots.memory.catalog import ArtifactBankCatalog
 
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
 
-        class Unreachable(CountingAsyncDB):
-            async def connect(self) -> None:
-                await super().connect()
-                raise ConnectionError("unreachable")
-
-        def fake_create(**kwargs: Any) -> CountingAsyncDB:
-            db = Unreachable()
+        def fake_create(**kwargs: Any) -> ScriptedAsyncMemoryDatabase:
+            db = ScriptedAsyncMemoryDatabase()
+            db.fail_on("connect", ConnectionError("unreachable"))
             created.append(db)
             return db
 
@@ -823,7 +794,7 @@ class TestArtifactBankCatalogClose:
         with pytest.raises(ConnectionError, match="unreachable"):
             await ArtifactBankCatalog.from_config({"backend": "memory"})
 
-        assert [(db.connect_count, db.close_count) for db in created] == [(1, 1)]
+        assert [(connects(db), closes(db)) for db in created] == [(1, 1)]
 
 
 async def _real_conversation_manager() -> Any:
@@ -856,21 +827,20 @@ async def _real_conversation_manager() -> Any:
     )
 
 
-class _RaisingAsyncDB(CountingAsyncDB):
-    """A database that fails to close, and counts the attempt."""
-
-    async def close(self) -> None:
-        self.close_count += 1
-        raise RuntimeError("close failed")
+def _raising_async_db() -> ScriptedAsyncMemoryDatabase:
+    """A database that fails to close; the attempt is still recorded."""
+    db = ScriptedAsyncMemoryDatabase()
+    db.fail_on("close", RuntimeError("close failed"))
+    return db
 
 
 def _patch_counting_factory(
     monkeypatch: pytest.MonkeyPatch,
-    created: list[CountingAsyncDB],
+    created: list[ScriptedAsyncMemoryDatabase],
     *,
     failing: str | None = None,
 ) -> None:
-    """Have ``async_database_factory.create`` append a ``CountingAsyncDB``.
+    """Have ``async_database_factory.create`` append a ``ScriptedAsyncMemoryDatabase``.
 
     Every bank on a persistent backend, and the artifact catalog, gets its
     database from there.
@@ -878,18 +848,20 @@ def _patch_counting_factory(
     """
     import dataknobs_data
 
-    def fake_create(**kwargs: Any) -> CountingAsyncDB:
-        db = _RaisingAsyncDB() if kwargs.get("table") == failing else CountingAsyncDB()
+    def fake_create(**kwargs: Any) -> ScriptedAsyncMemoryDatabase:
+        db = (
+            _raising_async_db() if kwargs.get("table") == failing else ScriptedAsyncMemoryDatabase()
+        )
         created.append(db)
         return db
 
     monkeypatch.setattr(dataknobs_data.async_database_factory, "create", fake_create)
 
 
-def _connected(created: list[CountingAsyncDB]) -> list[CountingAsyncDB]:
+def _connected(created: list[ScriptedAsyncMemoryDatabase]) -> list[ScriptedAsyncMemoryDatabase]:
     """Those a wizard connected to; it also makes one to check a bank's config."""
-    assert all(db.connect_count <= 1 for db in created)
-    return [db for db in created if db.connect_count]
+    assert all(connects(db) <= 1 for db in created)
+    return [db for db in created if connects(db)]
 
 
 # =====================================================================
@@ -907,7 +879,7 @@ class TestWizardCatalogCascade:
     Constructs ``WizardReasoning`` directly (a legitimate internal-lifecycle
     unit test per the DynaBot testing mandate's exception) and drives the
     real construction and first turn, monkeypatching the database factory so
-    both the section db and the catalog db are observable ``CountingAsyncDB``
+    both the section db and the catalog db are observable ``ScriptedAsyncMemoryDatabase``
     instances. The catalog's backend is a persistent one, whose database the
     wizard shares between conversations and closes.
     """
@@ -919,7 +891,7 @@ class TestWizardCatalogCascade:
         from dataknobs_bots.reasoning.wizard import WizardReasoning
         from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
 
         loader = WizardConfigLoader()
@@ -950,11 +922,11 @@ class TestWizardCatalogCascade:
         # A bank's database is connected by the first turn, not by building it
         await strategy._get_wizard_state(await _real_conversation_manager())
         section, catalog = _connected(created)
-        assert (section.close_count, catalog.close_count) == (0, 0)
+        assert (closes(section), closes(catalog)) == (0, 0)
 
         await strategy.close()
 
-        assert (section.close_count, catalog.close_count) == (1, 1), (
+        assert (closes(section), closes(catalog)) == (1, 1), (
             "wizard close() must reach every db it opened (section + catalog)"
         )
 
@@ -971,7 +943,7 @@ class TestWizardCatalogCascade:
         from dataknobs_bots.reasoning.wizard import WizardReasoning
         from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created, failing="ingredients")
 
         loader = WizardConfigLoader()
@@ -1009,8 +981,8 @@ class TestWizardCatalogCascade:
         # Must not raise despite the section database's close() failing.
         await strategy.close()
 
-        assert (failing.close_count, other.close_count) == (1, 1)
-        assert catalog.close_count == 1, (
+        assert (closes(failing), closes(other)) == (1, 1)
+        assert closes(catalog) == 1, (
             "catalog db must still be closed after a section close() raises"
         )
 
@@ -1021,12 +993,12 @@ class TestWizardCatalogCascade:
         ``close()`` clears the per-conversation bank-state map after tearing
         down every resident conversation, so a second ``close()`` finds no
         slots and is a clean idempotent no-op — each owned db is closed exactly
-        once (``close_count == 1``), not re-delegated.
+        once (``closes(db) == 1``), not re-delegated.
         """
         from dataknobs_bots.reasoning.wizard import WizardReasoning
         from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
 
         loader = WizardConfigLoader()
@@ -1059,7 +1031,7 @@ class TestWizardCatalogCascade:
         await strategy.close()
         await strategy.close()  # must not raise
 
-        assert [db.close_count for db in _connected(created)] == [1, 1], (
+        assert [closes(db) for db in _connected(created)] == [1, 1], (
             "close() forgets what it closed, so a second close is a no-op"
         )
 
@@ -1087,7 +1059,7 @@ class TestWizardRestoreKeepsTheConnection:
         from dataknobs_bots.reasoning.wizard import WizardReasoning
         from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
 
         loader = WizardConfigLoader()
@@ -1128,10 +1100,10 @@ class TestWizardRestoreKeepsTheConnection:
         assert section is not first
         assert section.count() == 1
         (db,) = _connected(created)
-        assert db.close_count == 0
+        assert closes(db) == 0
 
         await strategy.close()
-        assert db.close_count == 1
+        assert closes(db) == 1
 
     @pytest.mark.asyncio
     async def test_restore_rebuilds_a_config_added_bank(
@@ -1145,7 +1117,7 @@ class TestWizardRestoreKeepsTheConnection:
         from dataknobs_bots.reasoning.wizard import WizardReasoning
         from dataknobs_bots.reasoning.wizard_loader import WizardConfigLoader
 
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
 
         loader = WizardConfigLoader()
@@ -1199,7 +1171,7 @@ def _sqlite_bank_wizard(*, ephemeral_keys: list[str] | None = None) -> Any:
     """Build a ``WizardReasoning`` with one persistent (sqlite) memory bank.
 
     Its database comes from ``async_database_factory.create``, which each test
-    patches to make it an observable ``CountingAsyncDB``. Constructs the strategy directly — a
+    patches to make it an observable ``ScriptedAsyncMemoryDatabase``. Constructs the strategy directly — a
     legitimate internal-lifecycle unit test per the DynaBot testing mandate's
     exception.
     """
@@ -1246,7 +1218,7 @@ class TestWizardPerConversationScoping:
         """Restoring conversation A must not close the connection that
         conversation B's bank is using, which is A's own too.
         """
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
@@ -1266,9 +1238,7 @@ class TestWizardPerConversationScoping:
         await strategy._get_wizard_state(mgr_a)
 
         (db,) = _connected(created)
-        assert db.close_count == 0, (
-            "restoring conversation A must not close the connection B is using"
-        )
+        assert closes(db) == 0, "restoring conversation A must not close the connection B is using"
         # B's bank is still open and usable.
         b_bank.add({"v": 1})
         await b_bank.flush()
@@ -1281,7 +1251,7 @@ class TestWizardPerConversationScoping:
         """After A's restore, resolving B's banks (under B's key) still yields
         B's own bank objects — not A's rebuilt ones.
         """
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
@@ -1308,7 +1278,7 @@ class TestWizardPerConversationScoping:
         """A fresh conversation builds its own banks rather than inheriting
         the previous conversation's shared-slot banks.
         """
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
@@ -1332,7 +1302,7 @@ class TestWizardPerConversationScoping:
         """``on_conversation_evicted`` drops the evicted conversation's banks
         and leaves open the connection a concurrent conversation is using.
         """
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
@@ -1347,7 +1317,7 @@ class TestWizardPerConversationScoping:
 
         assert list(strategy._conv_state) == [mgr_b.conversation_id]
         (db,) = _connected(created)
-        assert db.close_count == 0, "the other conversation is using it"
+        assert closes(db) == 0, "the other conversation is using it"
         b_bank.add({"v": 1})
         await b_bank.flush()
         assert await db.count() == 1
@@ -1362,7 +1332,7 @@ class TestWizardPerConversationScoping:
         have not yet — not merely the most recently accessed one's — then
         closes the connection, once, and clears the slot map.
         """
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
@@ -1377,7 +1347,7 @@ class TestWizardPerConversationScoping:
         await strategy.close()
 
         (db,) = _connected(created)
-        assert db.close_count == 1
+        assert closes(db) == 1
         assert await db.count() == 2, "both conversations' records must be stored"
         assert strategy._conv_state == {}, "slot map must be cleared on close"
 
@@ -1388,7 +1358,7 @@ class TestWizardPerConversationScoping:
         """``close()`` cancels pending ephemeral asyncio tasks for EVERY
         resident conversation, not just the last-accessed one.
         """
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard(ephemeral_keys=["_bg_task"])
         assert "_bg_task" in strategy._ephemeral_keys
@@ -1414,7 +1384,7 @@ class TestWizardPerConversationScoping:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A save moves an ephemeral task into ``transient``; close() still finds it."""
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard(ephemeral_keys=["_bg_task"])
 
@@ -1436,14 +1406,14 @@ class TestWizardPerConversationScoping:
         """A single conversation takes the construction slot's place, and has
         the only connection.
         """
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
         assert _connected(created) == []
 
         mgr = await _real_conversation_manager()
         state = await strategy._get_wizard_state(mgr)
-        assert [db.close_count for db in _connected(created)] == [0]
+        assert [closes(db) for db in _connected(created)] == [0]
         assert len(strategy._conv_state) == 1, "exactly one conversation slot"
 
         await strategy._save_wizard_state(mgr, state)
@@ -1457,7 +1427,7 @@ class TestWizardPerConversationScoping:
         copied per task, so one task's active conversation cannot leak into
         the other across the await).
         """
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
 
@@ -1502,7 +1472,7 @@ class TestWizardPerConversationScoping:
         reused stale turn-1 records after an undo. GREEN: keying the revert off
         ``manager`` reverts this conversation's slot regardless of entry key.
         """
-        created: list[CountingAsyncDB] = []
+        created: list[ScriptedAsyncMemoryDatabase] = []
         _patch_counting_factory(monkeypatch, created)
         strategy = _sqlite_bank_wizard()
         mgr = await _real_conversation_manager()

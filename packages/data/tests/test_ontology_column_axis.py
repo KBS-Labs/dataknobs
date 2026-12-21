@@ -32,6 +32,7 @@ from dataknobs_data.backends.memory import AsyncMemoryDatabase
 from dataknobs_data.ontology import OntologyRegistry
 from dataknobs_data.ontology.hierarchy import ColumnAxisBinding, ColumnHierarchy
 from dataknobs_data.query import Filter, Operator, Query
+from dataknobs_data.testing import ScriptedAsyncMemoryDatabase
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -445,22 +446,6 @@ def test_an_axis_row_refuses_a_key_no_reader_of_it_reads() -> None:
 # --------------------------------------------------------------------------
 
 
-class _CountingStore(AsyncMemoryDatabase):
-    """An `AsyncMemoryDatabase` that says how many reads went through it.
-
-    A real backend with a counter on its streaming door, rather than a fake:
-    what is being measured is how many times the axis asks, and the answers it
-    gets have to be the real ones or the walk under measurement is not the
-    walk that ships.
-    """
-
-    reads: int = 0
-
-    def stream_read(self, query: Query | None = None, config: Any = None) -> AsyncIterator[Record]:
-        type(self).reads += 1
-        return super().stream_read(query, config)
-
-
 async def test_a_frontier_costs_one_query_per_level_rather_than_one_per_node() -> None:
     """The bulk members, measured -- correctness is not what they buy.
 
@@ -472,25 +457,25 @@ async def test_a_frontier_costs_one_query_per_level_rather_than_one_per_node() -
     """
     wide = [("root", "Root", None), *((f"n{i}", f"N{i}", "root") for i in range(8))]
     deep = [*wide, *((f"d{i}", f"D{i}", f"n{i}") for i in range(8))]
-    store = _CountingStore()
+    store = ScriptedAsyncMemoryDatabase()
     for record in _rows(deep):
         await store.create(record)
     axis = ColumnHierarchy(store, "products", "sku", "parent_sku")
 
     frontier = tuple(f"n{i}" for i in range(8))
-    _CountingStore.reads = 0
+    store.calls.clear()
     assert [list(answer) for answer in await axis.parents_many(frontier)] == [["root"]] * 8
-    assert _CountingStore.reads == 1
+    assert len(store.calls_to("stream_read")) == 1
 
-    _CountingStore.reads = 0
+    store.calls.clear()
     children = await axis.children_many(frontier)
     assert [list(answer) for answer in children] == [[f"d{i}"] for i in range(8)]
-    assert _CountingStore.reads == 1
+    assert len(store.calls_to("stream_read")) == 1
 
     # ...and the whole axis in one read, which is the member a snapshot takes.
-    _CountingStore.reads = 0
+    store.calls.clear()
     assert len(await axis.parent_edges()) == 17
-    assert _CountingStore.reads == 1
+    assert len(store.calls_to("stream_read")) == 1
 
 
 class _SingularOnly:
@@ -531,18 +516,18 @@ async def test_a_descent_picks_the_bulk_members_up_and_costs_a_query_a_level() -
     """
     wide = [("root", "Root", None), *((f"n{i}", f"N{i}", "root") for i in range(8))]
     deep = [*wide, *((f"d{i}", f"D{i}", f"n{i}") for i in range(8))]
-    store = _CountingStore()
+    store = ScriptedAsyncMemoryDatabase()
     for record in _rows(deep):
         await store.create(record)
     axis = ColumnHierarchy(store, "products", "sku", "parent_sku")
 
-    _CountingStore.reads = 0
+    store.calls.clear()
     through_bulk = await AsyncHierarchyView(axis, "root").descendants()
-    bulk_reads = _CountingStore.reads
+    bulk_reads = len(store.calls_to("stream_read"))
 
-    _CountingStore.reads = 0
+    store.calls.clear()
     through_singular = await AsyncHierarchyView(_SingularOnly(axis), "root").descendants()
-    singular_reads = _CountingStore.reads
+    singular_reads = len(store.calls_to("stream_read"))
 
     # Same walk, same answer -- which is exactly why the count is the only
     # thing that can report the difference.
@@ -893,7 +878,7 @@ async def test_a_form_row_carrying_a_parent_column_is_not_an_edge_of_this_axis()
 class _RowCountingStore(AsyncMemoryDatabase):
     """An `AsyncMemoryDatabase` that says how many rows it streamed.
 
-    `_CountingStore` counts *reads*, which is the right instrument for the
+    Counting `stream_read` calls counts *reads*, which is the right instrument for the
     bulk members and the wrong one here: what is at issue is not how many
     times the axis asks but how much the answer costs to carry, and a single
     unbounded read over a wide node is one read and a whole fan-out of rows.

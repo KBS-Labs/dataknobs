@@ -19,24 +19,25 @@ from dataknobs_data import Record
 from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
 from dataknobs_data.pandas import BatchConfig, BatchOperations
 from dataknobs_data.pandas.converter import ConversionOptions
+from dataknobs_data.testing import ScriptedSyncMemoryDatabase
 
 STORED = {"a": 1, "b": {"x": [1]}}
 
 
-class RefusingBatch(SyncMemoryDatabase):
+def refusing_batch() -> ScriptedSyncMemoryDatabase:
     """Refuses a batch, so every row takes the per-record path."""
+    db = ScriptedSyncMemoryDatabase()
+    db.fail_on("update_batch", ValueError("batch refused"))
+    return db
 
-    def update_batch(self, updates: list[tuple[str, Record]]) -> list[bool]:
-        raise ValueError("batch refused")
 
-
-class RefusingOneRecord(RefusingBatch):
+def refusing_one_record() -> ScriptedSyncMemoryDatabase:
     """Refuses one record's write as well."""
-
-    def update(self, id: str, record: Record, *, expected_version: str | None = None) -> bool:
-        if id == "bad":
-            raise ValueError("record refused")
-        return super().update(id, record, expected_version=expected_version)
+    db = refusing_batch()
+    db.fail_on(
+        "update", ValueError("record refused"), when=lambda call: call.arguments["id"] == "bad"
+    )
+    return db
 
 
 class AsyncAdapter:
@@ -64,7 +65,7 @@ def contents(store: Any, record_id: str) -> tuple[dict[str, Any], dict[str, Any]
     return {name: field.value for name, field in record.fields.items()}, record.metadata
 
 
-KINDS = [SyncMemoryDatabase, AsyncAdapter, RefusingBatch]
+KINDS = [SyncMemoryDatabase, AsyncAdapter, refusing_batch]
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -124,7 +125,7 @@ def test_the_last_row_for_a_repeated_id_wins() -> None:
 
 
 def test_a_refused_row_leaves_the_others_updated() -> None:
-    store, ops = seeded(RefusingOneRecord)
+    store, ops = seeded(refusing_one_record)
 
     stats = ops.update_from_dataframe(
         pd.DataFrame({"a": [9, 8]}, index=["bad", "r2"]), None, BatchConfig(error_handling="log")
@@ -137,7 +138,7 @@ def test_a_refused_row_leaves_the_others_updated() -> None:
 
 
 def test_a_refused_batch_raises_when_asked_to() -> None:
-    _, ops = seeded(RefusingBatch)
+    _, ops = seeded(refusing_batch)
 
     with pytest.raises(ValueError, match="batch refused"):
         ops.update_from_dataframe(

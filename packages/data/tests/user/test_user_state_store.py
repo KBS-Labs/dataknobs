@@ -28,6 +28,7 @@ from dataknobs_common.testing import (
     assert_structured_config_roundtrip,
 )
 from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
+from dataknobs_data.testing import ScriptedAsyncMemoryDatabase
 
 # Neutral, domain-free sections used across the suite.
 _SECTIONS = [
@@ -246,43 +247,26 @@ async def test_snapshot_parity(is_async: bool) -> None:
 # --------------------------------------------------------------------- #
 
 
-class _ClosableMemoryDB(AsyncMemoryDatabase):
-    """A real async memory database that records whether it was closed.
-
-    Not a mock — it exercises every real code path of ``AsyncMemoryDatabase``
-    and only adds a ``closed`` observation so the ownership teardown contract
-    can be verified behaviorally (the base ``close()`` is a no-op).
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.closed = False
-
-    async def close(self) -> None:
-        self.closed = True
-        await super().close()
-
-
 async def test_injected_db_left_open() -> None:
-    db = _ClosableMemoryDB()
+    db = ScriptedAsyncMemoryDatabase()
     cfg = UserStateStoreConfig.from_dict(_config())
     store = AsyncUserStateStore.from_components(cfg, db=db)
     assert store._owns_db is False
     await store.close()
-    assert db.closed is False  # caller owns the injected db
+    assert db.calls_to("close") == []  # caller owns the injected db
 
 
 async def test_owned_db_is_closed() -> None:
     from dataknobs_data.backends import async_backends
 
-    async_backends.register("closable_memory_test", _ClosableMemoryDB)
+    async_backends.register("closable_memory_test", ScriptedAsyncMemoryDatabase)
     try:
         store = await AsyncUserStateStore.from_config(_config(backend="closable_memory_test"))
         assert store._owns_db is True
         db = store._db
-        assert isinstance(db, _ClosableMemoryDB)
+        assert isinstance(db, ScriptedAsyncMemoryDatabase)
         await store.close()
-        assert db.closed is True  # coordinator owns and closes its own db
+        assert len(db.calls_to("close")) == 1  # coordinator owns and closes its own db
     finally:
         async_backends.unregister("closable_memory_test")
 

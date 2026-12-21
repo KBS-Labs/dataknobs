@@ -1,12 +1,11 @@
 """Tests for streaming mixin default implementations."""
 
-from typing import List
-
 import pytest
 
 from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
 from dataknobs_data.query import Query
 from dataknobs_data.records import Record
+from dataknobs_data.testing import ScriptedAsyncMemoryDatabase, ScriptedSyncMemoryDatabase
 from dataknobs_data.streaming import (
     StreamConfig,
     StreamResult,
@@ -81,21 +80,9 @@ class TestStreamingMixinDefaults:
 
     def test_default_stream_write_with_batch_failure(self):
         """Test stream_write with batch failure and individual retry."""
-
-        # We'll need to create a custom database that can fail on specific batches
-        class TestableMemoryDB(SyncMemoryDatabase):
-            def __init__(self):
-                super().__init__()
-                self.batch_attempt = 0
-
-            def create_batch(self, records: List[Record]) -> List[str]:
-                self.batch_attempt += 1
-                # Fail on first batch attempt to trigger fallback
-                if self.batch_attempt == 1:
-                    raise ValueError("Batch creation failed")
-                return super().create_batch(records)
-
-        db = TestableMemoryDB()
+        db = ScriptedSyncMemoryDatabase()
+        # Fail the first batch attempt to trigger the fallback
+        db.fail_on("create_batch", ValueError("Batch creation failed"), calls=1)
 
         # Create records
         def record_generator():
@@ -112,19 +99,14 @@ class TestStreamingMixinDefaults:
 
     def test_default_stream_write_with_individual_failures(self):
         """Test stream_write with some individual record failures."""
-
-        class TestableMemoryDB(SyncMemoryDatabase):
-            def create(self, record: Record) -> str:
-                # Fail on specific records
-                if record.get_value("fail"):
-                    raise ValueError(f"Record {record.get_value('index')} failed")
-                return super().create(record)
-
-            def create_batch(self, records: List[Record]) -> List[str]:
-                # Always fail batch to force individual processing
-                raise ValueError("Batch failed")
-
-        db = TestableMemoryDB()
+        db = ScriptedSyncMemoryDatabase()
+        db.fail_on(
+            "create",
+            lambda call: ValueError(f"Record {call.arguments['record'].get_value('index')} failed"),
+            where=lambda record: record.get_value("fail"),
+        )
+        # Always fail the batch to force individual processing
+        db.fail_on("create_batch", ValueError("Batch failed"))
 
         # Create mixed records
         def record_generator():
@@ -148,18 +130,12 @@ class TestStreamingMixinDefaults:
 
     def test_default_stream_write_stop_on_error(self):
         """Test stream_write stops on error when no error handler."""
-
-        class TestableMemoryDB(SyncMemoryDatabase):
-            def create(self, record: Record) -> str:
-                if record.get_value("index") == 1:
-                    raise ValueError("Stop here")
-                return super().create(record)
-
-            def create_batch(self, records: List[Record]) -> List[str]:
-                # Force individual processing
-                raise ValueError("Batch failed")
-
-        db = TestableMemoryDB()
+        db = ScriptedSyncMemoryDatabase()
+        db.fail_on(
+            "create", ValueError("Stop here"), where=lambda record: record.get_value("index") == 1
+        )
+        # Force individual processing
+        db.fail_on("create_batch", ValueError("Batch failed"))
 
         def record_generator():
             for i in range(5):
@@ -223,19 +199,8 @@ class TestAsyncStreamingMixinDefaults:
     @pytest.mark.asyncio
     async def test_async_stream_write_with_batch_failure(self):
         """Test async stream_write with batch failure."""
-
-        class TestableAsyncMemoryDB(AsyncMemoryDatabase):
-            def __init__(self):
-                super().__init__()
-                self.batch_attempt = 0
-
-            async def create_batch(self, records: List[Record]) -> List[str]:
-                self.batch_attempt += 1
-                if self.batch_attempt == 1:
-                    raise ValueError("Batch failed")
-                return await super().create_batch(records)
-
-        db = TestableAsyncMemoryDB()
+        db = ScriptedAsyncMemoryDatabase()
+        db.fail_on("create_batch", ValueError("Batch failed"), calls=1)
 
         async def record_generator():
             for i in range(3):
@@ -252,18 +217,12 @@ class TestAsyncStreamingMixinDefaults:
     @pytest.mark.asyncio
     async def test_async_stream_write_with_individual_failures(self):
         """Test async stream_write with individual failures."""
-
-        class TestableAsyncMemoryDB(AsyncMemoryDatabase):
-            async def create(self, record: Record) -> str:
-                if record.get_value("fail"):
-                    raise ValueError("Record failed")
-                return await super().create(record)
-
-            async def create_batch(self, records: List[Record]) -> List[str]:
-                # Force individual processing
-                raise ValueError("Batch failed")
-
-        db = TestableAsyncMemoryDB()
+        db = ScriptedAsyncMemoryDatabase()
+        db.fail_on(
+            "create", ValueError("Record failed"), where=lambda record: record.get_value("fail")
+        )
+        # Force individual processing
+        db.fail_on("create_batch", ValueError("Batch failed"))
 
         async def record_generator():
             yield Record(data={"index": 0, "fail": False})

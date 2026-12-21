@@ -104,6 +104,7 @@ These exist for use by dataknobs tests AND all consuming projects:
 | RAG adapter | `InMemoryAdapter`, `InMemoryAsyncAdapter` | `dataknobs-llm` |
 | Sync database | `SyncMemoryDatabase` | `dataknobs-data` |
 | Async database | `AsyncMemoryDatabase` | `dataknobs-data` |
+| A database that fails on cue, or records what it was asked | `ScriptedSyncMemoryDatabase` / `ScriptedAsyncMemoryDatabase` - `fail_on(op, error, calls=, where=, when=)`, call log via `calls` / `calls_to(op)`; use instead of subclassing a memory database to raise or count | `dataknobs-data` |
 | Vector store | `MemoryVectorStore` | `dataknobs-data` |
 | Event bus | `InMemoryEventBus` | `dataknobs-common` |
 | HTTP service (any client, sync or async) | `ScriptedHTTPServer` / `scripted_http_server` fixture - scripted answers per method and path, recorded requests | `dataknobs-common` |

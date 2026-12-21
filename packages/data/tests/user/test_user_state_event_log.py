@@ -31,7 +31,7 @@ from dataknobs_data.backends.memory import (
     AsyncMemoryDatabase,
     SyncMemoryDatabase,
 )
-from dataknobs_data.records import Record
+from dataknobs_data.testing import ScriptedAsyncMemoryDatabase, ScriptedSyncMemoryDatabase
 from dataknobs_data.user import (
     SECTION_DELETED_TOPIC,
     AsyncUserStateStore,
@@ -553,31 +553,30 @@ def test_both_variants_have_event_log_surface() -> None:
 # 12. Best-effort append: a failed audit write never fails the primary op.
 # --------------------------------------------------------------------- #
 #
-# Real backend subclasses (not mocks) whose ``create`` fails only for the
+# Real memory backends (not mocks) whose ``create`` fails only for the
 # reserved ``events`` section — the audit append. Every other write (the
 # primary content record) goes through untouched, so the primary op persists
 # and only the secondary audit append hits the injected fault.
 
 
-class _EventsAppendFailsAsyncDB(AsyncMemoryDatabase):
-    async def create(self, record: Record) -> str:
-        if record.get_value("section") == RESERVED_EVENTS_SECTION:
-            raise RuntimeError("simulated audit-append backend failure")
-        return await super().create(record)
-
-
-class _EventsAppendFailsSyncDB(SyncMemoryDatabase):
-    def create(self, record: Record) -> str:
-        if record.get_value("section") == RESERVED_EVENTS_SECTION:
-            raise RuntimeError("simulated audit-append backend failure")
-        return super().create(record)
+def _events_append_fails[DB: (ScriptedAsyncMemoryDatabase, ScriptedSyncMemoryDatabase)](
+    db: DB,
+) -> DB:
+    db.fail_on(
+        "create",
+        RuntimeError("simulated audit-append backend failure"),
+        where=lambda record: record.get_value("section") == RESERVED_EVENTS_SECTION,
+    )
+    return db
 
 
 async def test_append_failure_does_not_fail_primary_write_async(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     cfg = UserStateStoreConfig.from_dict(_config())
-    store = AsyncUserStateStore.from_components(cfg, db=_EventsAppendFailsAsyncDB())
+    store = AsyncUserStateStore.from_components(
+        cfg, db=_events_append_fails(ScriptedAsyncMemoryDatabase())
+    )
     try:
         with caplog.at_level(logging.WARNING, logger="dataknobs_data.user.store"):
             # The audit append raises inside _append_event; the primary
@@ -603,7 +602,9 @@ def test_append_failure_does_not_fail_primary_write_sync(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     cfg = UserStateStoreConfig.from_dict(_config())
-    store = UserStateStore.from_components(cfg, db=_EventsAppendFailsSyncDB())
+    store = UserStateStore.from_components(
+        cfg, db=_events_append_fails(ScriptedSyncMemoryDatabase())
+    )
     try:
         with caplog.at_level(logging.WARNING, logger="dataknobs_data.user.store"):
             rid = store.add_record("u1", "alerts", {"text": "a"})

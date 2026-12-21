@@ -1266,6 +1266,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`ScriptedSyncMemoryDatabase` and `ScriptedAsyncMemoryDatabase`** in
+  `dataknobs_data.testing`: a memory database that records every call it
+  receives, as `DatabaseCall(operation, arguments)`, and fails where a test tells
+  it to. `fail_on(operation, error, *, calls=None, where=None, when=None)` makes
+  an operation raise before it runs, on chosen calls, for chosen records, or for
+  calls a predicate picks, and returns an `InjectedFault` that `clear()` lifts.
+  `calls_to(operation)` reads the log. For a test of what a caller does when its
+  database fails, or of what it asked the database to do, in place of a subclass
+  that overrides one method to raise or to count.
 - **`seed_elasticsearch_records(records, **config)`** in `dataknobs_data.testing`
   builds a seed for `make_elasticsearch_corpus` (from `dataknobs-common`'s pytest
   plugin): it writes the records with one `create_batch` through

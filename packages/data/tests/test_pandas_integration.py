@@ -569,21 +569,15 @@ class TestBatchOperations:
 
     def test_bulk_insert_with_error(self):
         """Test bulk insert with error handling."""
-        # Create a custom database that fails on certain records
-        from dataknobs_data.backends.memory import SyncMemoryDatabase
+        # A database that fails on certain records
+        from dataknobs_data.testing import ScriptedSyncMemoryDatabase
 
-        class TestDB(SyncMemoryDatabase):
-            def create(self, record):
-                # Fail on specific values
-                if record.get_value("value") == 150:
-                    raise ValueError("Test error")
-                return super().create(record)
-
-            def create_batch(self, records):
-                # Force individual processing by always failing batch
-                raise ValueError("Batch creation disabled for testing")
-
-        test_db = TestDB()
+        test_db = ScriptedSyncMemoryDatabase()
+        test_db.fail_on(
+            "create", ValueError("Test error"), where=lambda r: r.get_value("value") == 150
+        )
+        # Force individual processing by always failing the batch
+        test_db.fail_on("create_batch", ValueError("Batch creation disabled for testing"))
         batch_ops = BatchOperations(test_db)
 
         # Small DataFrame that includes problematic value
