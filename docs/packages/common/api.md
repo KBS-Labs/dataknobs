@@ -1923,11 +1923,15 @@ asyncio has no callback for a loop's end, but `asyncio.run()`,
 `asyncio.Runner` and pytest-asyncio all call `loop.shutdown_asyncgens()` before
 closing their loop, and that closes every asynchronous generator still open on
 it. `at_loop_shutdown` registers one, whose cleanup awaits the callback. An
-exception the callback raises is logged.
+exception the callback raises is logged. The loop closes all its asynchronous
+generators together, so the callback runs alongside the cleanup of any other
+generator still open on it, in no set order.
 
 The handle need not be kept: the callback runs either way.
 `LoopShutdownHook.cancel()` stops it from running, from any thread; use it when
-the resource was closed some other way first.
+the resource was closed some other way first. Until the callback runs or is
+cancelled, the hook keeps its loop and its callback alive, and with them
+whatever the callback refers to.
 
 ```python
 from dataknobs_common import at_loop_shutdown

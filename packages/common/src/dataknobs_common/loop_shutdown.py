@@ -46,6 +46,11 @@ class LoopShutdownHook:
 
     Made by :func:`at_loop_shutdown`. Nothing has to keep it: the callback
     runs whether or not the handle is kept, unless it is cancelled.
+
+    Until then it keeps its loop and its callback alive, and with them
+    whatever the callback refers to. A hook on a loop closed without shutting
+    down is let go by :meth:`cancel`, or by the next :func:`at_loop_shutdown`
+    call on any loop.
     """
 
     def __init__(
@@ -104,7 +109,9 @@ async def at_loop_shutdown(callback: Callable[[], Awaitable[object]]) -> LoopShu
 
     The callback is awaited while the loop is still running, during
     ``loop.shutdown_asyncgens()``, after the loop's remaining tasks have been
-    cancelled. An exception it raises is logged.
+    cancelled. An exception it raises is logged. The loop closes all its
+    asynchronous generators together, so the callback runs alongside the
+    cleanup of any other generator still open on it, in no set order.
 
     Args:
         callback: Called with no arguments; what it returns is awaited.

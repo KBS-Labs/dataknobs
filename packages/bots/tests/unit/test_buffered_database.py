@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from dataknobs_common import loop_shutdown
 from dataknobs_data import AsyncDatabase, Record
 from dataknobs_data.backends.memory import AsyncMemoryDatabase
 from dataknobs_data.backends.sqlite_async import AsyncSQLiteDatabase
@@ -250,3 +251,18 @@ def test_connections_of_a_loop_closed_without_shutting_down_are_reported(
         asyncio.run(connections.get("other", AsyncMemoryDatabase))
 
     assert "['notes'] were not closed" in caplog.text
+
+
+def test_a_loop_closed_without_shutting_down_is_not_kept_waiting() -> None:
+    connections = BankConnections()
+    with asyncio.Runner() as runner:
+        runner.run(connections.get("notes", AsyncMemoryDatabase))
+        closed = asyncio.new_event_loop()
+        try:
+            closed.run_until_complete(connections.get("notes", AsyncMemoryDatabase))
+        finally:
+            closed.close()
+        # Already open on this loop, so nothing new waits on it.
+        runner.run(connections.get("notes", AsyncMemoryDatabase))
+
+        assert closed not in loop_shutdown._waiting

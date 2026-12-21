@@ -253,6 +253,8 @@ class BankConnections:
     def _of_running_loop(self) -> _LoopDatabases:
         for loop in [loop for loop in self._by_loop if loop.is_closed()]:
             dropped = self._by_loop.pop(loop)
+            if dropped.shutdown is not None:
+                dropped.shutdown.cancel()
             if dropped.open:
                 logger.warning(
                     "The databases of memory banks %s were not closed: their event "
