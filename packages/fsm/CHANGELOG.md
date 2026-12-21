@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`HTTPIOAdapter.request_body()`, `page_params()` and `stream_records()`**: how
+  an HTTP provider builds a request body and its content type, one page's query
+  parameters, and the records of a line-delimited stream. `SyncHTTPProvider` and `AsyncHTTPProvider`
+  both call them, so the two send and read alike.
+
 - **`AsyncExecutionEngine(offload_functions=False)`** calls synchronous functions
   on the event loop, one at a time, rather than on worker threads. The default is
   unchanged.
@@ -104,6 +109,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the operation's own, and an unbounded wait.
 
 ### Changed
+
+- **An HTTP provider refuses a source that is not a URL.** `SyncHTTPProvider` and
+  `AsyncHTTPProvider` raise `ValueError` at construction when `IOConfig.source`
+  is not a string, rather than failing at the first request.
+- **`SyncHTTPProvider.stream_read()` skips a line of only whitespace** as it
+  skips an empty one, rather than yielding it as text.
+- **Closing an HTTP provider drops its session.** The next request opens a new
+  one, and `validate()` on a closed provider answers `False`, as it does on one
+  never opened; `SyncHTTPProvider` used to keep validating through its closed
+  session.
 
 - **BREAKING: `execution_strategy` chooses the arc.** The key was accepted and
   never read: every FSM ran `depth_first`. The builder now passes it to
@@ -364,6 +379,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `current_network` metadata key.
 
 ### Fixed
+
+- **An HTTP provider posts a record as JSON.** `write`, `batch_write` and record
+  streaming sent a JSON body labelled with no content type (`requests`) or
+  `text/plain` (`aiohttp`). A body that is not already text or bytes is now sent
+  as `application/json`; a content type the caller or the configured headers
+  name still wins. Both providers serialise it the same way, so `None` is sent
+  as `null` and `NaN` as `NaN` by each.
+- **`batch_read` leaves the caller's `params` alone.** Both HTTP providers wrote
+  `page` and `limit` into the dict passed as `params` and left them there, so a
+  later request made with the same dict carried them too.
+- **`AsyncHTTPProvider.stream_read()` reads a stream with blank or non-JSON
+  lines.** It decoded every line as JSON, so a keep-alive blank line raised
+  `JSONDecodeError`. It now reads a stream as the sync provider does: blank lines
+  skipped, JSON lines decoded, other lines yielded as text.
+- **`AsyncHTTPProvider` chunked uploads send.**
+  `stream_write(upload_mode="chunked")` and `chunked_upload_from_file()` raised
+  before sending, because they set `Transfer-Encoding` themselves alongside a
+  body aiohttp chunks. They now go through the provider's session, so the
+  configured headers and timeout apply, a configured content type is kept
+  unless `content_type` is given, and they no longer write into the caller's or
+  the configured headers dict. `chunked_upload_from_file()` returns
+  `None`, as it always did; its docstring had promised the server's response.
+- **`AsyncHTTPProvider` reads again after `close()`.** It kept the closed
+  session, so the next request raised `RuntimeError: Session is closed`, where
+  the sync provider reopened.
+- **Opening an open HTTP provider keeps its session.** A second `open()`
+  replaced the session and left the first one open.
 
 - **A step through `AdvancedFSM` supplies the resources a state or arc
   declares.** `context.resources` was empty in every function a step ran, so one
