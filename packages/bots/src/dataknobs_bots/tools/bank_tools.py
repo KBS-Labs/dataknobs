@@ -41,13 +41,12 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
 from typing import Any
 
 from dataknobs_llm.tools.context import ToolExecutionContext
 from dataknobs_llm.tools.context_aware import ContextAwareTool
 
-from dataknobs_bots.memory.bank import BankRecord, flush_banks, refresh_if_shared
+from dataknobs_bots.memory.bank import flush_banks, refresh_if_shared
 from dataknobs_bots.tools.response import error_response, success_response
 
 logger = logging.getLogger(__name__)
@@ -136,48 +135,17 @@ def _validate_record_id(record_id: str) -> dict[str, Any] | None:
     return None
 
 
-def create_auto_save_hook(catalog: Any, artifact: Any) -> Callable[[BankRecord], None]:
-    """Create a lifecycle hook that auto-saves artifact to catalog.
-
-    The hook validates the artifact and, on success, saves it to the
-    catalog.  Observable: logs at INFO on save, WARNING on failure
-    (not silent).
-
-    Args:
-        catalog: ``ArtifactBankCatalog`` instance.
-        artifact: ``ArtifactBank`` instance.
-
-    Returns:
-        A sync hook suitable for ``MemoryBank.on_add/on_update/on_remove``.
-    """
-
-    def hook(record: BankRecord) -> None:
-        errors = artifact.validate()
-        if errors:
-            logger.debug("Auto-save skipped (validation): %s", errors)
-            return
-        try:
-            entry_name = catalog.save(artifact)
-            logger.info("Auto-saved artifact to catalog as '%s'", entry_name)
-        except Exception:
-            logger.warning("Auto-save to catalog failed", exc_info=True)
-
-    return hook
-
-
-def _register_auto_save(
-    bank: Any,
+async def _auto_save(
     context: ToolExecutionContext,
     catalog_override: Any | None = None,
     artifact_override: Any | None = None,
 ) -> None:
-    """Register auto-save hook on bank if catalog+artifact available.
+    """Save the artifact to the catalog, if both are available.
 
-    Idempotent — uses ``key="auto_save"`` to prevent double-registration
-    across multiple tool calls on the same bank instance.
+    Called once a tool's change is stored, so it is saved once per call
+    and never holds a change its bank's database refused.
 
     Args:
-        bank: ``MemoryBank`` instance.
         context: Execution context (fallback source for catalog/artifact).
         catalog_override: Explicit catalog (from constructor injection).
         artifact_override: Explicit artifact (from constructor injection).
@@ -186,10 +154,13 @@ def _register_auto_save(
     artifact = artifact_override or context.extra.get("artifact")
     if catalog is None or artifact is None:
         return
-    hook = create_auto_save_hook(catalog, artifact)
-    bank.on_add(hook, key="auto_save")
-    bank.on_update(hook, key="auto_save")
-    bank.on_remove(hook, key="auto_save")
+    entry_name = await catalog.auto_save(artifact)
+    if entry_name is not None:
+        logger.info(
+            "Auto-saved artifact to catalog as '%s'",
+            entry_name,
+            extra={"conversation_id": context.conversation_id},
+        )
 
 
 class ListBankRecordsTool(ContextAwareTool):
@@ -384,12 +355,6 @@ class AddBankRecordTool(ContextAwareTool):
             return error_response("Missing required parameter: data (must be a dict)")
 
         bank = _get_bank_from_context(context, bank_name, banks_override=self._banks)
-        _register_auto_save(
-            bank,
-            context,
-            catalog_override=self._catalog,
-            artifact_override=self._artifact,
-        )
         await refresh_if_shared(bank)
 
         # Pre-check for duplicates using the bank's lookup field
@@ -426,6 +391,11 @@ class AddBankRecordTool(ContextAwareTool):
 
         record_id = bank.add(data, source_stage=source_stage)
         await flush_banks([bank])
+        await _auto_save(
+            context,
+            catalog_override=self._catalog,
+            artifact_override=self._artifact,
+        )
 
         logger.debug(
             "Added record %s to bank '%s' (source_stage='%s')",
@@ -542,12 +512,6 @@ class UpdateBankRecordTool(ContextAwareTool):
             return error_response("Missing required parameter: data (must be a dict)")
 
         bank = _get_bank_from_context(context, bank_name, banks_override=self._banks)
-        _register_auto_save(
-            bank,
-            context,
-            catalog_override=self._catalog,
-            artifact_override=self._artifact,
-        )
         await refresh_if_shared(bank)
 
         record = bank.get(record_id)
@@ -567,6 +531,11 @@ class UpdateBankRecordTool(ContextAwareTool):
 
         bank.update(record_id, updated_data, modified_in_stage=modified_in_stage)
         await flush_banks([bank])
+        await _auto_save(
+            context,
+            catalog_override=self._catalog,
+            artifact_override=self._artifact,
+        )
 
         logger.debug(
             "Updated record %s in bank '%s' (modified_in_stage='%s')",
@@ -672,12 +641,6 @@ class RemoveBankRecordTool(ContextAwareTool):
             return id_error
 
         bank = _get_bank_from_context(context, bank_name, banks_override=self._banks)
-        _register_auto_save(
-            bank,
-            context,
-            catalog_override=self._catalog,
-            artifact_override=self._artifact,
-        )
         await refresh_if_shared(bank)
 
         record = bank.get(record_id)
@@ -690,6 +653,11 @@ class RemoveBankRecordTool(ContextAwareTool):
 
         bank.remove(record_id)
         await flush_banks([bank])
+        await _auto_save(
+            context,
+            catalog_override=self._catalog,
+            artifact_override=self._artifact,
+        )
 
         logger.debug(
             "Removed record %s from bank '%s'",

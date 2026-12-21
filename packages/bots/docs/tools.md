@@ -1010,7 +1010,7 @@ from dataknobs_bots.tools import AddBankRecordTool
 
 tool = AddBankRecordTool(
     banks=my_banks,       # dict[str, MemoryBank]
-    catalog=my_catalog,   # ArtifactBankCatalog
+    catalog=my_catalog,   # ArtifactBankCatalog (async)
     artifact=my_artifact, # ArtifactBank
 )
 ```
@@ -1044,6 +1044,11 @@ values. Call this before `update_bank_record` or `remove_bank_record` to get rec
 
 **`add_bank_record`** — Add a new record. Checks for duplicates using the bank's
 `match_fields` configuration. Auto-saves the artifact to the catalog on success.
+
+Each of the three tools that change a record stores the change first, then
+auto-saves the artifact to the catalog, once per call, when a catalog and an
+artifact are available and the artifact validates. A change the bank's
+database refuses fails the call and is not saved to the catalog.
 
 **`update_bank_record`** — Update an existing record by `record_id` (from
 `list_bank_records`). Pass only the fields to change. Auto-saves to catalog.
@@ -1087,9 +1092,9 @@ banks, resets the artifact, and returns to the first stage.
 **`list_catalog`** — List all saved artifacts in the catalog. Returns each entry's
 name, artifact type, field values, and section record counts.
 
-**`save_to_catalog`** — Save the current artifact to the catalog. Note: artifacts
-are auto-saved via lifecycle hooks after mutating tool calls, so explicit saves are
-usually not needed.
+**`save_to_catalog`** — Save the current artifact to the catalog. Note: the
+artifact is auto-saved after each call to a tool that changes a record, when a
+stage is left, and before a restart, so explicit saves are usually not needed.
 
 **`load_from_catalog`** — Load a previously saved artifact by name. Replaces the
 current artifact's fields and section data with the loaded entry.

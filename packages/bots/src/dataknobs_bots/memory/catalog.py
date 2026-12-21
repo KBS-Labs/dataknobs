@@ -3,28 +3,31 @@
 
 """ArtifactBankCatalog — data-store-backed collection of artifacts.
 
-Manages multiple compiled artifacts (e.g. recipes) in a ``SyncDatabase``,
+Manages multiple compiled artifacts (e.g. recipes) in an ``AsyncDatabase``,
 keyed by artifact name.  Tools interact with the catalog via list/get/save
 operations; file import/export is a separate concern handled by
 ``artifact_io``.
 
 Example::
 
-    >>> from dataknobs_data.backends.memory import SyncMemoryDatabase
+    >>> from dataknobs_data.backends.memory import AsyncMemoryDatabase
     >>> from dataknobs_bots.memory.catalog import ArtifactBankCatalog
-    >>> catalog = ArtifactBankCatalog(SyncMemoryDatabase())
-    >>> catalog.save(artifact)
-    >>> catalog.list()  # doctest: +SKIP
+    >>> catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
+    >>> await catalog.save(artifact)  # doctest: +SKIP
+    >>> await catalog.list()  # doctest: +SKIP
     [{'name': 'recipe', 'artifact_type': 'recipe', 'fields': {...}, 'sections': {...}}]
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
+from collections.abc import Mapping
 from typing import Any
 
-from dataknobs_common.lifecycle import close_if_owned_sync
-from dataknobs_data import Record, SyncDatabase
+from dataknobs_common.lifecycle import close_if_owned
+from dataknobs_data import AsyncDatabase, Record
 
 from .artifact_bank import ArtifactBank
 
@@ -32,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 
 class ArtifactBankCatalog:
-    """Collection of compiled artifacts backed by a ``SyncDatabase``.
+    """Collection of compiled artifacts backed by an ``AsyncDatabase``.
 
     Each artifact is stored as a ``Record`` keyed by either a
     configurable field value (``entry_name_field``) or the artifact's
@@ -40,7 +43,7 @@ class ArtifactBankCatalog:
     optional ``"previous"`` field for single-level undo.
 
     Args:
-        db: Sync database backend for storage.
+        db: Async database backend for storage, connected.
         artifact_config: Optional artifact configuration dict passed to
             ``ArtifactBank.from_config`` when loading entries back into
             an ``ArtifactBank``.
@@ -53,7 +56,7 @@ class ArtifactBankCatalog:
 
     def __init__(
         self,
-        db: SyncDatabase,
+        db: AsyncDatabase,
         artifact_config: dict[str, Any] | None = None,
         entry_name_field: str | None = None,
         *,
@@ -95,7 +98,7 @@ class ArtifactBankCatalog:
     # Read operations
     # -----------------------------------------------------------------
 
-    def list(self) -> list[dict[str, Any]]:
+    async def list(self) -> list[dict[str, Any]]:
         """List summary info for all catalog entries.
 
         Returns:
@@ -109,7 +112,7 @@ class ArtifactBankCatalog:
             - ``fields``: Dict of scalar field names to their values.
             - ``sections``: Dict of section names to record counts.
         """
-        records = self._db.all()
+        records = await self._db.all()
         entries: list[dict[str, Any]] = []
         for record in records:
             data = record.data
@@ -135,7 +138,7 @@ class ArtifactBankCatalog:
             )
         return entries
 
-    def get(self, name: str) -> dict[str, Any] | None:
+    async def get(self, name: str) -> dict[str, Any] | None:
         """Get a compiled artifact dict by name.
 
         Args:
@@ -144,20 +147,20 @@ class ArtifactBankCatalog:
         Returns:
             The compiled dict, or ``None`` if not found.
         """
-        record = self._db.read(name)
+        record = await self._db.read(name)
         if record is None:
             return None
         return record.data.get("compiled")
 
-    def count(self) -> int:
+    async def count(self) -> int:
         """Return the number of entries in the catalog."""
-        return len(self._db.all())
+        return await self._db.count()
 
     # -----------------------------------------------------------------
     # Write operations
     # -----------------------------------------------------------------
 
-    def save(self, artifact: ArtifactBank) -> str:
+    async def save(self, artifact: ArtifactBank) -> str:
         """Validate, compile, and upsert an artifact into the catalog.
 
         The artifact is stored under a key resolved by
@@ -184,14 +187,14 @@ class ArtifactBankCatalog:
         compiled = artifact.compile()
 
         # Preserve previous version for single-level undo.
-        existing = self._db.read(key)
+        existing = await self._db.read(key)
         previous = existing.data.get("compiled") if existing else None
 
         record = Record(
             {"compiled": compiled, "previous": previous},
             storage_id=key,
         )
-        self._db.upsert(key, record)
+        await self._db.upsert(key, record)
         logger.info(
             "Saved artifact '%s' to catalog as '%s' (%d sections)",
             artifact.name,
@@ -200,7 +203,32 @@ class ArtifactBankCatalog:
         )
         return key
 
-    def delete(self, name: str) -> bool:
+    async def auto_save(self, artifact: ArtifactBank) -> str | None:
+        """Store the artifact's sections, then save it if it is valid.
+
+        For saving as a side effect of something else: an artifact that
+        does not validate is skipped, and a save that fails is logged, not
+        raised. The sections are stored first, so the catalog never holds
+        a record its section's database refused; that refusal is raised.
+
+        Args:
+            artifact: The artifact to save.
+
+        Returns:
+            The catalog entry key, or ``None`` if nothing was saved.
+        """
+        await artifact.flush()
+        errors = artifact.validate()
+        if errors:
+            logger.debug("Auto-save of artifact '%s' skipped: %s", artifact.name, errors)
+            return None
+        try:
+            return await self.save(artifact)
+        except Exception:
+            logger.warning("Auto-save of artifact '%s' failed", artifact.name, exc_info=True)
+            return None
+
+    async def delete(self, name: str) -> bool:
         """Remove an entry by name.
 
         Args:
@@ -209,13 +237,13 @@ class ArtifactBankCatalog:
         Returns:
             ``True`` if the entry was found and deleted.
         """
-        if not self._db.exists(name):
+        if not await self._db.exists(name):
             return False
-        self._db.delete(name)
+        await self._db.delete(name)
         logger.info("Deleted artifact '%s' from catalog", name)
         return True
 
-    def revert(self, name: str) -> bool:
+    async def revert(self, name: str) -> bool:
         """Restore the previous version of a catalog entry.
 
         Reads the ``"previous"`` field from the DB record and overwrites
@@ -229,7 +257,7 @@ class ArtifactBankCatalog:
             ``True`` if the entry was reverted, ``False`` if no entry or
             no previous version exists.
         """
-        record = self._db.read(name)
+        record = await self._db.read(name)
         if record is None:
             return False
         previous = record.data.get("previous")
@@ -239,7 +267,7 @@ class ArtifactBankCatalog:
             {"compiled": previous, "previous": None},
             storage_id=name,
         )
-        self._db.upsert(name, reverted)
+        await self._db.upsert(name, reverted)
         logger.info("Reverted catalog entry '%s' to previous version", name)
         return True
 
@@ -247,11 +275,12 @@ class ArtifactBankCatalog:
     # Load into an existing ArtifactBank
     # -----------------------------------------------------------------
 
-    def load_into(self, name: str, target: ArtifactBank) -> bool:
+    async def load_into(self, name: str, target: ArtifactBank) -> bool:
         """Load a catalog entry into an existing ``ArtifactBank``.
 
         Replaces the target's fields and section records with the
-        catalog entry via ``replace_from_compiled``.
+        catalog entry via ``replace_from_compiled``. The sections are
+        changed in memory: ``await target.flush()`` stores them.
 
         Args:
             name: Artifact name to load.
@@ -260,7 +289,7 @@ class ArtifactBankCatalog:
         Returns:
             ``True`` if the entry was found and loaded.
         """
-        compiled = self.get(name)
+        compiled = await self.get(name)
         if compiled is None:
             return False
         target.replace_from_compiled(compiled, source_stage="catalog")
@@ -274,24 +303,19 @@ class ArtifactBankCatalog:
     # Factory
     # -----------------------------------------------------------------
 
-    @classmethod
-    def from_config(cls, config: dict[str, Any]) -> ArtifactBankCatalog:
-        """Create a catalog from a configuration dict.
+    @staticmethod
+    def backend_settings(config: Mapping[str, Any]) -> dict[str, Any]:
+        """The settings the database factory is given for a catalog config.
 
-        Config keys:
-            backend: Database backend type (default ``"memory"``).
-            backend_config: Dict passed to the database factory.
-            artifact_config: Optional artifact configuration for loads.
+        ``backend_config``, with ``backend`` added when the config names one.
 
         Args:
-            config: Configuration dict.
+            config: Catalog configuration dict.
 
         Returns:
-            Configured ``ArtifactBankCatalog`` instance.
+            A new dict, safe to change.
         """
-        from dataknobs_data import database_factory
-
-        backend_config = dict(config.get("backend_config", {}))
+        settings = dict(config.get("backend_config", {}))
         # Forwarded only when this config actually names one. Supplying a
         # default here consumed the distinction between "no backend was
         # chosen" and "memory was chosen" before the factory -- the only
@@ -299,15 +323,52 @@ class ArtifactBankCatalog:
         # overwrote a backend named inside ``backend_config``, since the
         # outer default was written unconditionally.
         if "backend" in config:
-            backend_config["backend"] = config["backend"]
-        db = database_factory.create(**backend_config)
-        db.connect()
-        artifact_config = config.get("artifact_config")
-        entry_name_field = config.get("entry_name_field")
+            settings["backend"] = config["backend"]
+        return settings
+
+    @classmethod
+    def create_database(cls, config: Mapping[str, Any]) -> AsyncDatabase:
+        """The database a catalog configured so keeps its entries in, not connected.
+
+        Synchronous, since the factory may read a file to build it: call it
+        off the event loop.
+
+        Args:
+            config: Catalog configuration dict.
+        """
+        from dataknobs_data import async_database_factory
+
+        db: AsyncDatabase = async_database_factory.create(**cls.backend_settings(config))
+        return db
+
+    @classmethod
+    async def from_config(cls, config: dict[str, Any]) -> ArtifactBankCatalog:
+        """Create a catalog from a configuration dict, with a database of its own.
+
+        Config keys:
+            backend: Database backend type (default ``"memory"``).
+            backend_config: Dict passed to the database factory.
+            artifact_config: Optional artifact configuration for loads.
+            entry_name_field: Optional artifact field naming each entry.
+
+        Args:
+            config: Configuration dict.
+
+        Returns:
+            Configured ``ArtifactBankCatalog`` instance, which closes its
+            database when it is closed.
+        """
+        db = await asyncio.to_thread(cls.create_database, config)
+        try:
+            await db.connect()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await db.close()
+            raise
         return cls(
             db=db,
-            artifact_config=artifact_config,
-            entry_name_field=entry_name_field,
+            artifact_config=config.get("artifact_config"),
+            entry_name_field=config.get("entry_name_field"),
             # The factory built and connected this db, so the catalog owns it.
             owns_db=True,
         )
@@ -316,11 +377,11 @@ class ArtifactBankCatalog:
     # Lifecycle
     # -----------------------------------------------------------------
 
-    def close(self) -> None:
+    async def close(self) -> None:
         """Close the backing db if this catalog owns it.
 
         A db built by ``from_config`` (which also ``connect()``s it) is
         owned and torn down here; a db injected via the constructor is
         left open for its owner.
         """
-        close_if_owned_sync(self._db, self._owns_db)
+        await close_if_owned(self._db, self._owns_db)

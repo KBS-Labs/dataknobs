@@ -812,6 +812,8 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         from ..memory.buffered import BankConnections
 
         self._bank_connections = BankConnections()
+        # And the database behind a persistent artifact catalog.
+        self._catalog_connections = BankConnections("artifact catalog")
         self._reported_records_without_owner = False
 
         # Conversation-independent templates (same for every conversation).
@@ -1060,18 +1062,15 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             await self._flush_banks()
             slot.initialized = False
             self._close_banks()
-            if slot.catalog is None:
-                self._build_catalog()
             await self._load_banks(stored.get("banks", {}), stored.get("artifact"))
-        elif slot.initialized:
-            return
-        elif self._artifact_config is not None:
+        elif not slot.initialized and self._artifact_config is not None:
             self._close_conversation_slot(key, slot)
             await self._open_new_artifact()
-        else:
+        elif not slot.initialized:
             self._banks = {}
             self._restore_banks({})
             await self._read_records()
+        await self._open_catalog()
         slot.initialized = True
 
     async def _load_banks(
@@ -1184,7 +1183,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                     await self._load_banks(
                         {}, {**state.artifact, "section_configs": self._bank_configs}
                     )
-                    self._build_catalog()
+                await self._open_catalog()
                 try:
                     yield
                 finally:
@@ -1491,7 +1490,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         self._seed_config = artifact_config.get("seed")
 
     def _build_artifact_instance(self) -> None:
-        """Build the active conversation's ArtifactBank, catalog, and banks, all empty.
+        """Build the active conversation's ArtifactBank and banks, all empty.
 
         Writes into the active conversation's slot (via the ``self._artifact``
         / ``self._banks`` / ``self._catalog`` setters). Requires
@@ -1504,7 +1503,6 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             self._artifact_config, db_factory=self._create_bank_db, owner=self._bank_owner()
         )
         self._banks = dict(self._artifact.sections)
-        self._build_catalog()
         self._note_synced_fields()
 
     async def _open_new_artifact(self) -> None:
@@ -1517,7 +1515,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         """Open the artifact in use again, with its sections' records and these fields.
 
         As a turn opens it from what was stored, so what the last one hung on
-        its banks (a tool's auto-save hook) is gone.
+        its banks is gone.
         """
         stored = {**self._artifact.to_dict(), "field_values": field_values, "finalized": finalized}
         self._close_banks()
@@ -1536,17 +1534,30 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         await self._reopen_artifact({}, finalized=False)
         await self._seed_artifact()
 
-    def _build_catalog(self) -> None:
-        """Open the catalog that stores and loads artifacts, if one is configured."""
-        if not self._catalog_config:
+    async def _open_catalog(self) -> None:
+        """Open the catalog that stores and loads artifacts, if one is configured.
+
+        A catalog with a persistent backend has one database, shared by every
+        conversation and closed by :meth:`close`. One kept in memory is the
+        conversation's own, and holds nothing that needs closing.
+        """
+        slot = self._current_slot()
+        if not self._catalog_config or slot.catalog is not None:
             return
         from ..memory.catalog import ArtifactBankCatalog
 
-        self._catalog = ArtifactBankCatalog.from_config(
-            {
-                **self._catalog_config,
-                "artifact_config": self._artifact_config,
-            }
+        config = {**self._catalog_config, "artifact_config": self._artifact_config}
+        create = functools.partial(ArtifactBankCatalog.create_database, config)
+        if self._is_persistent(ArtifactBankCatalog.backend_settings(config)):
+            db = await self._catalog_connections.get("catalog", create)
+        else:
+            db = await asyncio.to_thread(create)
+            await db.connect()
+        # Unless another of the conversation's turns opened it meanwhile
+        slot.catalog = slot.catalog or ArtifactBankCatalog(
+            db,
+            artifact_config=self._artifact_config,
+            entry_name_field=config.get("entry_name_field"),
         )
 
     async def _seed_artifact(self) -> None:
@@ -2097,18 +2108,17 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
         }
 
     def _close_conversation_slot(self, conversation_id: _ConvKey, state: _ConvBankState) -> None:
-        """Close one conversation's memory banks and artifact catalog.
+        """Close one conversation's memory banks, and let go of its artifact catalog.
 
-        Closes ``state`` directly (not via the ``self._banks`` / ``self._catalog``
-        properties) so it works whether or not the slot is still resident in
+        Closes ``state`` directly (not via the ``self._banks``
+        property) so it works whether or not the slot is still resident in
         ``self._conv_state`` — :meth:`on_conversation_evicted` pops the slot
-        first. Each teardown step is error-isolated per the close-ownership
-        convention: a failing section bank must not orphan the catalog db
-        beneath it, and one conversation's failure must not stop the rest.
+        first. Each bank's close is error-isolated per the close-ownership
+        convention, so one conversation's failure must not stop the rest.
 
-        The catalog (when configured) is built by :meth:`_build_catalog` and
-        owns its db. The databases behind persistent banks serve every
-        conversation, and only :meth:`close` closes them.
+        The databases behind persistent banks and a persistent catalog serve
+        every conversation, and only :meth:`close` closes them. A catalog
+        kept in memory has nothing to close.
         """
         self._close_banks(state.banks)
         if state.banks:
@@ -2117,16 +2127,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
                 len(state.banks),
                 conversation_id,
             )
-        catalog = state.catalog
-        if catalog is not None and hasattr(catalog, "close"):
-            try:
-                catalog.close()
-                logger.debug(
-                    "Closed artifact catalog for conversation %s",
-                    conversation_id,
-                )
-            except Exception:
-                logger.exception("Error closing artifact catalog")
+        state.catalog = None
 
     def on_conversation_evicted(self, conversation_id: str) -> None:
         """Release a single conversation's banks + catalog on eviction.
@@ -2241,6 +2242,7 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             self._close_conversation_slot(conv_key, state)
         self._conv_state.clear()
         await self._bank_connections.close()
+        await self._catalog_connections.close()
 
     @property
     def ephemeral_keys(self) -> frozenset[str]:
@@ -4845,21 +4847,16 @@ class WizardReasoning(StructuredConfigConsumer[WizardReasoningConfig], Reasoning
             return []
 
         # 1. Artifact auto-save
-        if self._catalog and self._artifact:
-            try:
-                errors = self._artifact.validate()
-                if not errors:
-                    self._catalog.save(self._artifact)
-                    logger.debug(
-                        "Auto-saved artifact on stage transition %s -> %s",
-                        from_stage,
-                        state.current_stage,
-                    )
-            except Exception:
-                logger.warning(
-                    "Auto-save on stage transition failed",
-                    exc_info=True,
-                )
+        if (
+            self._catalog
+            and self._artifact
+            and await self._catalog.auto_save(self._artifact) is not None
+        ):
+            logger.debug(
+                "Auto-saved artifact on stage transition %s -> %s",
+                from_stage,
+                state.current_stage,
+            )
 
         # 2. Re-extraction
         re_extracted = await self._run_post_transition_re_extraction(

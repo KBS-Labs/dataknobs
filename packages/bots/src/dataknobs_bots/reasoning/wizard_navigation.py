@@ -499,22 +499,8 @@ class WizardNavigator:
         # the strategy) rather than from a construction-time captured ref.
         catalog = self._get_catalog()
         artifact = self._get_artifact()
-        if catalog and artifact:
-            try:
-                errors = artifact.validate()
-                if not errors:
-                    catalog.save(artifact)
-                    logger.info(
-                        "Auto-saved artifact '%s' to catalog before restart",
-                        artifact.name,
-                    )
-                else:
-                    logger.debug(
-                        "Skipping auto-save before restart (validation errors: %s)",
-                        errors,
-                    )
-            except Exception as e:
-                logger.warning("Failed to auto-save artifact before restart: %s", e)
+        if catalog and artifact and await catalog.auto_save(artifact) is not None:
+            logger.info("Auto-saved artifact '%s' to catalog before restart", artifact.name)
 
         from_stage = state.current_stage
         duration_ms = (time.time() - state.stage_entry_time) * 1000

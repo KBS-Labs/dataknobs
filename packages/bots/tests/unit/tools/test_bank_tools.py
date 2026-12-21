@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from dataknobs_data.backends.memory import SyncMemoryDatabase
+from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
 from dataknobs_llm.tools.context import ToolExecutionContext, ToolWizardState
 
 from dataknobs_bots.memory.bank import BankRecord, MemoryBank
@@ -1258,7 +1258,7 @@ def _make_artifact_with_catalog(
         for ing in ingredients:
             bank.add(ing, source_stage="test")
     catalog = ArtifactBankCatalog(
-        SyncMemoryDatabase(),
+        AsyncMemoryDatabase(),
         entry_name_field="recipe_name",
     )
     return artifact, catalog
@@ -1303,8 +1303,8 @@ class TestAutoSaveToCatalog:
         assert result["success"] is True
 
         # Catalog should have the artifact saved under the recipe name
-        assert catalog.count() == 1
-        entry = catalog.get("Cookies")
+        assert await catalog.count() == 1
+        entry = await catalog.get("Cookies")
         assert entry is not None
         assert entry["recipe_name"] == "Cookies"
 
@@ -1323,7 +1323,7 @@ class TestAutoSaveToCatalog:
         )
         assert result["success"] is True
         # Catalog should still be empty — validation failed
-        assert catalog.count() == 0
+        assert await catalog.count() == 0
 
     @pytest.mark.asyncio
     async def test_update_bank_record_auto_saves(self) -> None:
@@ -1347,7 +1347,7 @@ class TestAutoSaveToCatalog:
             data={"name": "whole wheat flour"},
         )
         assert result["success"] is True
-        assert catalog.count() == 1
+        assert await catalog.count() == 1
 
     @pytest.mark.asyncio
     async def test_remove_bank_record_auto_saves(self) -> None:
@@ -1370,7 +1370,7 @@ class TestAutoSaveToCatalog:
             record_id=record_id,
         )
         assert result["success"] is True
-        assert catalog.count() == 1
+        assert await catalog.count() == 1
 
     @pytest.mark.asyncio
     async def test_auto_save_no_catalog_noop(self) -> None:
@@ -1433,7 +1433,7 @@ class TestConstructorInjection:
             sections={"ingredients": bank},
         )
         artifact.set_field("title", "Test Recipe")
-        catalog = ArtifactBankCatalog(db=SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(db=AsyncMemoryDatabase())
 
         # Context has NO catalog/artifact — injection provides them.
         context = ToolExecutionContext(
@@ -1448,5 +1448,5 @@ class TestConstructorInjection:
             data={"name": "flour"},
         )
         assert result["success"] is True
-        # Auto-save hook fired via constructor-injected catalog
-        assert catalog.count() == 1
+        # Auto-saved via the constructor-injected catalog
+        assert await catalog.count() == 1

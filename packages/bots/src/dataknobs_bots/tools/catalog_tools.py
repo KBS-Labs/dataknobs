@@ -160,7 +160,7 @@ class ListCatalogTool(ContextAwareTool):
         except ValueError as exc:
             return error_response(str(exc))
 
-        entries = catalog.list()
+        entries = await catalog.list()
         logger.debug(
             "Listed %d catalog entries",
             len(entries),
@@ -257,6 +257,8 @@ class SaveToCatalogTool(ContextAwareTool):
         except ValueError as exc:
             return error_response(str(exc))
 
+        # What the catalog keeps is what the artifact's sections have stored.
+        await artifact.flush()
         errors = artifact.validate()
         if errors:
             logger.debug(
@@ -269,7 +271,7 @@ class SaveToCatalogTool(ContextAwareTool):
                 errors=errors,
             )
 
-        entry_name = catalog.save(artifact)
+        entry_name = await catalog.save(artifact)
 
         # Auto-finalize after explicit save — triggers the auto-restart
         # guard in wizard.py when the next user message arrives, so the
@@ -293,7 +295,7 @@ class SaveToCatalogTool(ContextAwareTool):
         )
         return success_response(
             name=entry_name,
-            catalog_count=catalog.count(),
+            catalog_count=await catalog.count(),
         )
 
 
@@ -389,9 +391,9 @@ class LoadFromCatalogTool(ContextAwareTool):
 
         for section in artifact.sections.values():
             await refresh_if_shared(section)
-        found = catalog.load_into(entry_name, artifact)
+        found = await catalog.load_into(entry_name, artifact)
         if not found:
-            available = [e["name"] for e in catalog.list()]
+            available = [e["name"] for e in await catalog.list()]
             return error_response(
                 f"No artifact named '{entry_name}' in catalog. Available: {available}",
             )

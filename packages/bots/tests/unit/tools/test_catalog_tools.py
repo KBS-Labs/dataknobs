@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from dataknobs_data.backends.memory import SyncMemoryDatabase
+from dataknobs_data.backends.memory import AsyncMemoryDatabase, SyncMemoryDatabase
 from dataknobs_llm.tools.context import ToolExecutionContext
 
 from dataknobs_bots.memory.artifact_bank import ArtifactBank
@@ -68,7 +68,7 @@ class TestListCatalogTool:
 
     @pytest.mark.asyncio
     async def test_empty_catalog(self) -> None:
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         context = _make_context(catalog=catalog)
         tool = ListCatalogTool()
 
@@ -78,12 +78,12 @@ class TestListCatalogTool:
 
     @pytest.mark.asyncio
     async def test_populated_catalog(self) -> None:
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         artifact = _make_artifact(
             recipe_name="Cookies",
             ingredients=[{"name": "flour"}],
         )
-        catalog.save(artifact)
+        await catalog.save(artifact)
 
         context = _make_context(catalog=catalog)
         tool = ListCatalogTool()
@@ -112,7 +112,7 @@ class TestSaveToCatalogTool:
 
     @pytest.mark.asyncio
     async def test_save_valid(self) -> None:
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         artifact = _make_artifact(
             recipe_name="Cookies",
             ingredients=[{"name": "flour"}],
@@ -127,7 +127,7 @@ class TestSaveToCatalogTool:
 
     @pytest.mark.asyncio
     async def test_save_validation_failure(self) -> None:
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         artifact = _make_artifact()  # No recipe_name, no ingredients
         context = _make_context(artifact=artifact, catalog=catalog)
         tool = SaveToCatalogTool()
@@ -138,7 +138,7 @@ class TestSaveToCatalogTool:
 
     @pytest.mark.asyncio
     async def test_save_no_artifact(self) -> None:
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         context = _make_context(catalog=catalog)
         tool = SaveToCatalogTool()
 
@@ -165,12 +165,12 @@ class TestLoadFromCatalogTool:
 
     @pytest.mark.asyncio
     async def test_load_existing(self) -> None:
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         source = _make_artifact(
             recipe_name="Cookies",
             ingredients=[{"name": "flour"}, {"name": "sugar"}],
         )
-        catalog.save(source)
+        await catalog.save(source)
 
         # Fresh target
         target = _make_artifact()
@@ -189,7 +189,7 @@ class TestLoadFromCatalogTool:
 
     @pytest.mark.asyncio
     async def test_load_not_found(self) -> None:
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         target = _make_artifact()
         context = _make_context(artifact=target, catalog=catalog)
         tool = LoadFromCatalogTool()
@@ -200,7 +200,7 @@ class TestLoadFromCatalogTool:
 
     @pytest.mark.asyncio
     async def test_load_missing_name(self) -> None:
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         target = _make_artifact()
         context = _make_context(artifact=target, catalog=catalog)
         tool = LoadFromCatalogTool()
@@ -221,7 +221,7 @@ class TestLoadFromCatalogTool:
 
     @pytest.mark.asyncio
     async def test_load_no_artifact(self) -> None:
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         context = _make_context(catalog=catalog)
         tool = LoadFromCatalogTool()
 
@@ -236,7 +236,7 @@ class TestSaveToCatalogAutoFinalize:
     @pytest.mark.asyncio
     async def test_save_to_catalog_auto_finalizes(self) -> None:
         """Explicit save_to_catalog auto-finalizes the artifact."""
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         artifact = _make_artifact(
             recipe_name="Cookies",
             ingredients=[{"name": "flour"}],
@@ -253,7 +253,7 @@ class TestSaveToCatalogAutoFinalize:
     @pytest.mark.asyncio
     async def test_save_already_finalized_is_idempotent(self) -> None:
         """If artifact is already finalized, save still succeeds."""
-        catalog = ArtifactBankCatalog(SyncMemoryDatabase())
+        catalog = ArtifactBankCatalog(AsyncMemoryDatabase())
         artifact = _make_artifact(
             recipe_name="Cookies",
             ingredients=[{"name": "flour"}],
@@ -272,7 +272,7 @@ class TestSaveToCatalogAutoFinalize:
     async def test_save_returns_resolved_entry_name(self) -> None:
         """SaveToCatalogTool returns the resolved entry name."""
         catalog = ArtifactBankCatalog(
-            SyncMemoryDatabase(),
+            AsyncMemoryDatabase(),
             entry_name_field="recipe_name",
         )
         artifact = _make_artifact(

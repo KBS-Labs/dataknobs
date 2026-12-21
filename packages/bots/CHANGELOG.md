@@ -574,6 +574,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Code that changes `WizardReasoning.banks` outside a turn calls
     `await bank.flush()` to store it at once, and before the conversation's first
     turn `await bank.refresh()`.
+- **Breaking: `ArtifactBankCatalog` is async, over an `AsyncDatabase`.** Its
+  synchronous database calls stalled the event loop when the wizard saved to
+  the catalog (on leaving a stage and before a restart), in the catalog tools,
+  and after each bank tool call. What changes:
+  - The constructor takes an `AsyncDatabase`, connected. `list()`, `get()`,
+    `count()`, `save()`, `delete()`, `revert()`, `load_into()`, `close()` and the
+    `from_config()` factory are coroutines. A synchronous call returns a
+    coroutine that never runs and raises nothing, so await each one.
+    `load_into()` changes the target's sections in memory, and
+    `await target.flush()` stores them.
+  - `auto_save(artifact)` stores the artifact's sections, then saves the
+    artifact if it validates. A failed save is logged, not raised. The wizard
+    and the bank tools save through it, so the catalog never holds a record
+    that a section's database refused. `save_to_catalog` also stores the
+    sections before it saves.
+  - A bank tool saves the artifact once per call, after its change is stored.
+    It used to register a hook on the bank that saved the whole artifact for
+    each record changed afterwards, by anything. `create_auto_save_hook` is
+    removed.
+  - A catalog with a persistent `backend` has one connection per wizard, shared
+    by every conversation and closed by `close()`. Before, one was opened for
+    each conversation and for each `advance()` call. A catalog kept in memory
+    still belongs to its conversation.
 - **Breaking: `ReasoningStrategy.undo_to_checkpoint()` is `async`.** Make an
   override `async def`, and await a call.
 - **Breaking: a memory bank with a persistent `backend` is private to its

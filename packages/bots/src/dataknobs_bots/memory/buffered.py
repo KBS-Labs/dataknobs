@@ -210,9 +210,13 @@ class BankConnections:
 
     A connection belongs to the event loop it was opened on, so each loop has
     its own. Those of a loop that is gone cannot be closed, and are dropped.
+
+    Args:
+        holder: What holds these databases, as log messages name it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, holder: str = "memory bank") -> None:
+        self._holder = holder
         self._by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopDatabases] = (
             weakref.WeakKeyDictionary()
         )
@@ -257,8 +261,9 @@ class BankConnections:
         for loop, others in self._by_loop.items():
             if others.open and not loop.is_closed():
                 logger.warning(
-                    "The databases of memory banks %s are left open: "
+                    "The databases of %ss %s are left open: "
                     "they were opened on another event loop, which has not been closed",
+                    self._holder,
                     sorted(others.open),
                 )
         self._by_loop.clear()
@@ -266,4 +271,4 @@ class BankConnections:
             try:
                 await db.close()
             except Exception:
-                logger.exception("Error closing the database of memory bank '%s'", name)
+                logger.exception("Error closing the database of %s '%s'", self._holder, name)
