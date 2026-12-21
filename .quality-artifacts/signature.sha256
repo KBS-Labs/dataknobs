@@ -1,5 +1,5 @@
-74b20494491c757305565a7b0d396d4cbfd08c6772c2371e322c897cdaa3403d  ./environment.json
+d0aa1910fb688f88cf07f571dbbce8c6e71a65746c823b12a052c0c28e8ad6ea  ./environment.json
 37396803f20a336044efdd808281a06f39276049cdecfa1135cffd98bcaaceda  ./integration-test-results.xml
-f6f3e238cbe23a53b5395483cd56a058d30f577c5542a18fb5224a236456b91b  ./quality-summary.json
+999a112efda95a2aef218c1951975ee240041c0fe771771d2c905c574c14d7bc  ./quality-summary.json
 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945  ./style-check.json
 37396803f20a336044efdd808281a06f39276049cdecfa1135cffd98bcaaceda  ./unit-test-results.xml
