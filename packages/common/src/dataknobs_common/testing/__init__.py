@@ -144,6 +144,12 @@ from dataknobs_common.testing.postgres_fixtures import (
     postgres_env_params,
     wait_for_postgres,
 )
+from dataknobs_common.testing.scripted_http import (
+    RecordedRequest,
+    ScriptedHTTPServer,
+    ScriptedResponse,
+    scripted_http_server,
+)
 from dataknobs_common.testing.threads import (
     DK_AITER_PUMP_THREAD,
     DK_DAEMON_THREAD_NAMES,
@@ -167,6 +173,9 @@ __all__ = [
     "DataclassSweep",
     "FixedClock",
     "IndexFingerprint",
+    "RecordedRequest",
+    "ScriptedHTTPServer",
+    "ScriptedResponse",
     "Supplied",
     "UnbuildableError",
     "assert_config_attribute_access_matches_dataclass",
@@ -241,6 +250,7 @@ __all__ = [
     "requires_real_s3",
     "requires_redis",
     "safe_sql_ident",
+    "scripted_http_server",
     "sweep_stale_test_indices",
     "wait_for_elasticsearch",
     "wait_for_ollama",

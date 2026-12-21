@@ -24,16 +24,14 @@ The reproduce-first pairs:
 from __future__ import annotations
 
 import contextlib
-import http.server
-import json
 import socket
-import threading
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
 from dataknobs_common.testing import (
+    ScriptedHTTPServer,
     is_ollama_available,
     is_ollama_model_available,
     is_ollama_model_usable,
@@ -60,41 +58,19 @@ def _ollama_stub(
         chat_content: Message content ``/api/chat`` returns; ``""`` simulates
             the empty-output runtime the usability canary exists to catch.
     """
-    tags_body = json.dumps(
-        {"models": [{"name": name, "model": name, "size": 1} for name in (models or [])]}
-    ).encode()
-    chat_body = json.dumps({"message": {"role": "assistant", "content": chat_content}}).encode()
-
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def _send(self, body: bytes) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        # Names mandated by BaseHTTPRequestHandler's do_<METHOD> dispatch.
-        def do_GET(self) -> None:
-            self._send(tags_body if self.path.startswith("/api/tags") else b"{}")
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            self.rfile.read(length)
-            self._send(chat_body if self.path.startswith("/api/chat") else b"{}")
-
-        def log_message(self, *_args: object) -> None:
-            """Silence the handler's per-request stderr noise."""
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
-    # ``shutdown`` waits out one poll, half a second unless told otherwise.
-    thread = threading.Thread(target=lambda: server.serve_forever(0.01), daemon=True)
-    thread.start()
-    try:
-        yield server.server_address[0], server.server_address[1]
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
+    with ScriptedHTTPServer() as server:
+        server.answer("*", "*", json={})
+        server.answer(
+            "GET",
+            "/api/tags",
+            json={"models": [{"name": name, "model": name, "size": 1} for name in models or []]},
+        )
+        server.answer(
+            "POST",
+            "/api/chat",
+            json={"message": {"role": "assistant", "content": chat_content}},
+        )
+        yield server.host, server.port
 
 
 def _closed_port() -> int:

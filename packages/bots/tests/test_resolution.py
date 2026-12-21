@@ -8,8 +8,6 @@ import asyncio
 
 import numpy as np
 import pytest
-from aiohttp import web
-from aiohttp.test_utils import TestServer
 from dataknobs_bots.config import (
     BotResourceResolver,
     create_bot_resolver,
@@ -18,6 +16,7 @@ from dataknobs_bots.config import (
     register_llm_factory,
     register_vector_store_factory,
 )
+from dataknobs_common.testing import ScriptedHTTPServer
 from dataknobs_config import BindingResolverError, ConfigBindingResolver, EnvironmentConfig
 from dataknobs_data import Record
 from dataknobs_data.backends.memory import AsyncMemoryDatabase
@@ -213,34 +212,21 @@ async def test_getting_a_cached_provider_again_keeps_its_open_session() -> None:
     [("llm_providers", "get_llm"), ("embedding_providers", "get_embedding_provider")],
 )
 async def test_concurrent_callers_share_one_started_provider(
-    resource_type: str, method: str
+    resource_type: str, method: str, scripted_http_server: ScriptedHTTPServer
 ) -> None:
     """Each start lists the server's models once, so the requests count the starts.
 
     Ollama, because its ``initialize`` waits on the server between opening a
     session and being initialized, which is where a second caller gets in.
     """
-    starts = 0
-
-    async def tags(_request: web.Request) -> web.Response:
-        nonlocal starts
-        starts += 1
-        await asyncio.sleep(0.01)
-        return web.json_response({"models": [{"name": "m"}]})
-
-    app = web.Application()
-    app.router.add_get("/api/tags", tags)
-    async with TestServer(app) as server:
-        api_base = str(server.make_url("/")).rstrip("/")
-        settings = {"provider": "ollama", "model": "m", "api_base": api_base}
-        env = EnvironmentConfig(name="test", resources={resource_type: {"default": settings}})
-        resolver = BotResourceResolver(env)
-        first, *others = await asyncio.gather(
-            *(getattr(resolver, method)("default") for _ in range(3))
-        )
-        await first.close()
+    scripted_http_server.answer("GET", "/api/tags", json={"models": [{"name": "m"}]}, delay=0.01)
+    settings = {"provider": "ollama", "model": "m", "api_base": scripted_http_server.url}
+    env = EnvironmentConfig(name="test", resources={resource_type: {"default": settings}})
+    resolver = BotResourceResolver(env)
+    first, *others = await asyncio.gather(*(getattr(resolver, method)("default") for _ in range(3)))
+    await first.close()
     assert all(other is first for other in others)
-    assert starts == 1
+    assert len(scripted_http_server.requests_to("/api/tags")) == 1
 
 
 class _SlowStartingStore(MemoryVectorStore):

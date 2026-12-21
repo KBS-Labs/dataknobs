@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
-from unittest.mock import sentinel
 
 import pytest
 
@@ -119,7 +118,7 @@ class TestFsmStepLlmParameter:
         reasoning = _make_reasoning(config, custom_functions=_custom_fns())
         state = _make_state(reasoning, data={"go": "yes"})
 
-        fake_llm = sentinel.my_llm
+        fake_llm = object()
         await reasoning._execute_fsm_step(state, llm=fake_llm)
 
         assert len(_captured_contexts) == 1
@@ -137,7 +136,7 @@ class TestFsmStepLlmParameter:
         await reasoning._execute_fsm_step(
             state,
             user_message="hello world",
-            llm=sentinel.llm,
+            llm=object(),
         )
 
         assert len(_captured_contexts) == 1
@@ -167,7 +166,7 @@ class TestFsmStepLlmParameter:
         reasoning = _make_reasoning(config, custom_functions=_custom_fns())
         state = _make_state(reasoning, data={"go": "yes"})
 
-        await reasoning._execute_fsm_step(state, llm=sentinel.llm)
+        await reasoning._execute_fsm_step(state, llm=object())
 
         factory = reasoning._fsm.get_transform_context_factory()
         assert factory is not None
@@ -187,7 +186,7 @@ class TestAdvanceLlmThreading:
         reasoning = _make_reasoning(config, custom_functions=_custom_fns())
         state = _make_state(reasoning, data={})
 
-        fake_llm = sentinel.advance_llm
+        fake_llm = object()
         await reasoning.advance(
             {"go": "yes"},
             state,
@@ -314,8 +313,8 @@ class TestConcurrentTurnsIsolated:
         state_a = _make_state(reasoning, data={"go": "yes", "_label": "A"})
         state_b = _make_state(reasoning, data={"go": "yes", "_label": "B"})
 
-        llm_a = sentinel.llm_A
-        llm_b = sentinel.llm_B
+        llm_a = object()
+        llm_b = object()
 
         async def run_a() -> None:
             await reasoning._execute_fsm_step(state_a, llm=llm_a)
@@ -388,7 +387,7 @@ class TestAutoAdvanceLlmThreading:
         # Seed data so start→mid transition fires
         state = _make_state(reasoning, data={"go": "yes"})
 
-        fake_llm = sentinel.auto_advance_llm
+        fake_llm = object()
 
         # Execute FSM step (start→mid) then post-transition lifecycle
         # (mid→end via auto-advance).  The auto-advance transform must

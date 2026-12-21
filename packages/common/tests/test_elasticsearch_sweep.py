@@ -19,9 +19,7 @@ unconditionally.
 from __future__ import annotations
 
 import contextlib
-import http.server
 import logging
-import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -29,6 +27,7 @@ from collections.abc import Iterator
 import pytest
 
 from dataknobs_common.testing import (
+    ScriptedHTTPServer,
     requires_elasticsearch,
     sweep_stale_test_indices,
 )
@@ -255,38 +254,13 @@ def test_sweep_unreachable_host_is_non_fatal(caplog):
 def _canned_http_server(status: int, body: bytes) -> Iterator[tuple[str, int]]:
     """A real local HTTP server returning a fixed status + body to any request.
 
-    Not a mock of any dataknobs interface — an actual ``http.server`` on an
-    ephemeral port — so the sweep exercises its genuine request/response and
-    JSON-parsing code path against a controllable, ES-independent endpoint.
-    Yields ``(host, port)``.
+    So the sweep exercises its genuine request/response and JSON-parsing code
+    path against a controllable, ES-independent endpoint. Yields
+    ``(host, port)``.
     """
-
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def _respond(self) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        # Names mandated by BaseHTTPRequestHandler's do_<METHOD> dispatch.
-        do_GET = _respond  # noqa: N815
-        do_DELETE = _respond  # noqa: N815
-
-        def log_message(self, *_args: object) -> None:  # silence stderr noise
-            pass
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
-    # ``shutdown`` waits out one poll, half a second unless told otherwise.
-    thread = threading.Thread(target=lambda: server.serve_forever(0.01), daemon=True)
-    thread.start()
-    try:
-        host, port = server.server_address[0], server.server_address[1]
-        yield host, port
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
+    with ScriptedHTTPServer() as server:
+        server.answer("*", "*", status=status, body=body, headers={"Content-Type": "text/plain"})
+        yield server.host, server.port
 
 
 def test_sweep_non_json_response_is_non_fatal(caplog):
