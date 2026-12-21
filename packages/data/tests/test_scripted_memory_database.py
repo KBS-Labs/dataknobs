@@ -18,6 +18,7 @@ from dataknobs_data.query import Query
 from dataknobs_data.records import Record
 from dataknobs_data.testing import (
     SCRIPTED_OPERATIONS,
+    _scripted,
     DatabaseCall,
     ScriptedAsyncMemoryDatabase,
     ScriptedSyncMemoryDatabase,
@@ -297,3 +298,52 @@ def test_every_scripted_operation_keeps_its_flavour_and_signature(
         wrapper, body = getattr(scripted, operation), getattr(memory, operation)
         assert flavour(wrapper) == flavour(body), operation
         assert inspect.signature(wrapper) == inspect.signature(body), operation
+
+
+class _Holding:
+    """A read that holds something until it is closed, behind the scripted wrapper.
+
+    The memory backend's own read holds nothing, so closing early looks the
+    same whether or not the close reached it; this body makes it visible.
+    ``_scripted`` is applied by hand because an override on a subclass of a
+    scripted database is not wrapped.
+    """
+
+    def __init__(self) -> None:
+        self.held = 0
+
+
+@pytest.mark.parametrize("flavour", ["sync", "async"])
+async def test_closing_a_read_early_closes_the_read_behind_it(flavour: str) -> None:
+    holding = _Holding()
+
+    def sync_body(self: Any) -> Any:
+        holding.held += 1
+        try:
+            yield from (Record({"n": n}) for n in range(3))
+        finally:
+            holding.held -= 1
+
+    async def async_body(self: Any) -> Any:
+        holding.held += 1
+        try:
+            for n in range(3):
+                yield Record({"n": n})
+        finally:
+            holding.held -= 1
+
+    if flavour == "sync":
+        db: Any = ScriptedSyncMemoryDatabase()
+        reads = _scripted("stream_read", sync_body)(db)
+        next(reads)
+        assert holding.held == 1
+        reads.close()
+    else:
+        db = ScriptedAsyncMemoryDatabase()
+        reads = _scripted("stream_read", async_body)(db)
+        await anext(reads)
+        assert holding.held == 1
+        await reads.aclose()
+
+    assert holding.held == 0, "the close did not reach the read behind the wrapper"
+    assert [call.operation for call in db.calls] == ["stream_read"]

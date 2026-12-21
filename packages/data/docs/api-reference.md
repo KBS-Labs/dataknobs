@@ -1657,8 +1657,15 @@ and an `error` that is a class but not an exception raises `TypeError`.
 Two things follow from recording at the method rather than at the store. The
 calls the database makes to itself are recorded and can fail too: the memory
 `all()` and `stream_read(query)` call `search`, so a fault on `search` reaches
-both. And a `stream_read` is recorded, and fails, when it is first iterated,
-as a backend's own read does — not when it is called.
+both, and `update_batch` calls `update` once per record. And a `stream_read` is
+recorded, and fails, when it is first iterated, as a backend's own read does —
+not when it is called; a read created and never iterated leaves no record, so
+assert on `calls` as a whole when the claim is that the store was not reached.
+
+The log holds the caller's own objects rather than copies. A subclass that
+overrides an operation replaces its wrapper, so the override is recorded and
+scripted only if it calls `super()`. Nothing is locked: drive one instance from
+one thread or one event loop.
 
 The two classes are twins: the same arguments and the same log, with
 `fail_on` and `calls_to` synchronous on both, since neither waits on anything.

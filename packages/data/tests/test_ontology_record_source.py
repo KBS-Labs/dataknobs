@@ -562,7 +562,7 @@ async def test_no_refs_is_no_slots_and_no_read() -> None:
     try:
         database.calls.clear()
         assert await registry.get("catalog").entities.fetch_origins([]) == []
-        assert _doors(database) == []
+        assert database.calls == [], "the empty case reached the store"
     finally:
         await registry.close()
 

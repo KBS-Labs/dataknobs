@@ -412,6 +412,8 @@ class DatabaseCall:
         operation: The method called, such as ``"create_batch"``.
         arguments: The arguments it was called with, by parameter name, as
             the caller passed them; a parameter left to its default is absent.
+            The values are the caller's own objects, not copies, so a list
+            the caller changes afterwards reads changed here too.
     """
 
     operation: str
@@ -654,8 +656,14 @@ class ScriptedSyncMemoryDatabase(_ScriptedDatabase, SyncMemoryDatabase):
     A fault raises before the operation does anything, so a refused write
     writes nothing. Every call is recorded, failed or not, in
     :attr:`calls`, including the calls the database makes to itself: the
-    memory ``stream_read`` given a query calls ``search``, and ``all``
-    calls ``search``, so a fault on ``search`` reaches both.
+    memory ``stream_read`` given a query calls ``search``, ``all`` calls
+    ``search``, and ``update_batch`` calls ``update`` per record, so a fault
+    on ``search`` reaches the first two.
+
+    The operations are wrapped on this class. A subclass that overrides one
+    replaces the wrapper, so its override is not recorded or scripted unless
+    it calls ``super()``. The log and the call counts take no lock: drive one
+    instance from one thread, or from one event loop.
 
     Attributes:
         calls: Every call received, in order, as :class:`DatabaseCall`.
