@@ -147,14 +147,8 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
         super().__init__(llm_config, prompt_builder=prompt_builder)
         self.base_url = llm_config.api_base or "https://api-inference.huggingface.co/models"
 
-    # Same finding as ``AsyncLLMProvider.initialize`` one level up, and the
-    # same answer: ``LLMProvider`` declares the pair sync, so the whole async
-    # subtree contradicts its own base. Resolving it moves the pair down into
-    # ``SyncLLMProvider`` --- a public-ABC contract change needing consumer
-    # verification, argued and deferred where the base declares it. Suppressed
-    # here for that decision, not because this override is wrong.
-    async def initialize(self) -> None:  # type: ignore[override]
-        """Initialize HuggingFace client."""
+    async def _open_client(self) -> None:
+        """Open the aiohttp session."""
         await self._check_start()
         try:
             import aiohttp
@@ -168,7 +162,6 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 timeout=aiohttp.ClientTimeout(total=self.config.timeout),
                 trace_configs=redirect_policy(self.config),
             )
-            self._is_initialized = True
         except ImportError as e:
             raise ImportError(
                 "aiohttp package not installed. "

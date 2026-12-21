@@ -253,6 +253,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A provider opens one client per event loop, and closes it.** Every async
+  provider built a new client each time `initialize()` was called, so a second
+  call, entering `async with` after one, or two callers starting it at once
+  left a client open that `close()` never reached (an unclosed aiohttp session
+  for Ollama and HuggingFace). A provider started on the running loop is now
+  left as it is, and a caller arriving during a start waits for it. The client
+  is also closed as its event loop shuts down, so a provider used under one
+  `asyncio.run()` call and then another no longer leaks the first client.
+  `CachingEmbedProvider` behaves the same. `close()` during a start waits for
+  it and closes what it opened. A provider whose loop was closed without
+  shutting down reports `is_initialized` false, since its client can no longer
+  be used, so `CachingEmbedProvider` starts the provider it wraps again rather
+  than reusing that client.
+
+- **`LLMWorkflow.close()` closes every provider.** One whose `close()` raised
+  left every later one open. Each is now closed, the first error is raised
+  after all have been tried, and any later one is logged. A workflow running
+  two executions at once also no longer hands the second a provider that is
+  still starting.
+
+- **`SqliteEmbeddingCache` opens one connection when opened twice at once.**
+  Both calls connected, and the first connection, with its worker thread, was
+  never closed. A connection whose table could not be created is now closed
+  too.
+
 - **`LLMProviderFactory` can be used as a config factory.**
   `create(**settings)` now builds a provider, as every other dataknobs factory
   does. `Config.get_instance` with `factory: dataknobs_llm.LLMProviderFactory`,
@@ -554,6 +579,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synchronous helpers still answer over it.
 
 ### Changed
+
+- **An `AsyncLLMProvider` subclass opens its client in `_open_client()`.** The
+  base `initialize()` calls it once per event loop, and `close()` still calls
+  `_close_client()`. A subclass that overrides `initialize()` keeps working as
+  before, without the once-per-loop start. `initialize()` on a provider already
+  started on the running loop now does nothing, where it used to open a new
+  client; one whose client is open on another loop that is still running raises
+  `ConcurrencyError`. `EchoProvider.init_count` counts starts, not calls.
 
 - **Breaking: a key `LLMConfig` does not have is refused.** `from_dict`, and so
   `create_llm_provider`, `LLMProviderFactory`, `normalize_llm_config`, a nested

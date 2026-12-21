@@ -873,13 +873,7 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 ),
             )
 
-    # Same finding as ``AsyncLLMProvider.initialize`` one level up, and the
-    # same answer: ``LLMProvider`` declares the pair sync, so the whole async
-    # subtree contradicts its own base. Resolving it moves the pair down into
-    # ``SyncLLMProvider`` --- a public-ABC contract change needing consumer
-    # verification, argued and deferred where the base declares it. Suppressed
-    # here for that decision, not because this override is wrong.
-    async def initialize(self) -> None:  # type: ignore[override]
+    async def _open_client(self) -> None:
         """Build and cache the shared aioboto3 session for Bedrock.
 
         The session factory offloads construction off the event loop and
@@ -908,7 +902,6 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
         await asyncio.to_thread(_converse_placeable)
         self._server_info = await self._read_server_info()
         await self._check_start()
-        self._is_initialized = True
 
     async def _read_server_info(self) -> ServerInfo | None:
         """The endpoint and region botocore resolves for this provider's requests.

@@ -1221,14 +1221,8 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
         """
         return self.adapter.adapt_messages(messages)
 
-    # Same finding as ``AsyncLLMProvider.initialize`` one level up, and the
-    # same answer: ``LLMProvider`` declares the pair sync, so the whole async
-    # subtree contradicts its own base. Resolving it moves the pair down into
-    # ``SyncLLMProvider`` --- a public-ABC contract change needing consumer
-    # verification, argued and deferred where the base declares it. Suppressed
-    # here for that decision, not because this override is wrong.
-    async def initialize(self) -> None:  # type: ignore[override]
-        """Initialize Ollama client."""
+    async def _open_client(self) -> None:
+        """Open the aiohttp session, and read which models the server has."""
         await self._check_start()
         try:
             import aiohttp
@@ -1276,7 +1270,6 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
             except Exception as e:
                 logger.warning("Ollama: Could not connect to %s: %s", self.base_url, e)
 
-            self._is_initialized = True
         except ImportError as e:
             raise ImportError(
                 "aiohttp package not installed. Install with: pip install 'dataknobs-llm[ollama]'"

@@ -429,7 +429,11 @@ class EchoProvider(AsyncLLMProvider):
 
     @property
     def init_count(self) -> int:
-        """Get number of initialize() calls made."""
+        """Get the number of times the provider was started.
+
+        One per event loop it was started on and per start after a
+        ``close()``, not one per ``initialize()`` call.
+        """
         return self._init_count
 
     @property
@@ -658,22 +662,16 @@ class EchoProvider(AsyncLLMProvider):
         # Rough approximation: 1 token ~= 4 characters
         return max(1, len(text) // 4)
 
-    # Same finding as ``AsyncLLMProvider.initialize`` one level up, and the
-    # same answer: ``LLMProvider`` declares the pair sync, so the whole async
-    # subtree contradicts its own base. Resolving it moves the pair down into
-    # ``SyncLLMProvider`` --- a public-ABC contract change needing consumer
-    # verification, argued and deferred where the base declares it. Suppressed
-    # here for that decision, not because this override is wrong.
-    async def initialize(self) -> None:  # type: ignore[override]
-        """Initialize echo provider. Tracks call count via ``init_count``.
+    async def _open_client(self) -> None:
+        """Start the echo provider (no client), counting it in ``init_count``.
 
-        Note: ``complete()``, ``stream_complete()``, and ``embed()``
-        auto-call this method if the provider is not yet initialized, which
-        also increments ``init_count``.
+        Counted once per start, as a provider with a client would open one:
+        ``initialize()`` on a provider already started on the running loop
+        does not count. ``complete()``, ``stream_complete()`` and ``embed()``
+        start the provider if it is not started.
         """
         self._init_count += 1
         await self._check_start()
-        self._is_initialized = True
 
     # Same finding as ``AsyncLLMProvider.close`` one level up, and the
     # same answer: ``LLMProvider`` declares the pair sync, so the whole async

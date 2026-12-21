@@ -851,17 +851,8 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
             accepts_inline_system=self.get_constraints().accepts_inline_system,
         )
 
-    # Same finding as ``AsyncLLMProvider.initialize`` one level up, and the
-    # same answer already written beside ``OpenAIProvider.initialize``:
-    # ``LLMProvider`` declares the pair sync, so the whole async subtree
-    # contradicts its own base. Resolving it moves the pair down into
-    # ``SyncLLMProvider`` --- a public-ABC contract change needing consumer
-    # verification, argued and deferred where the base declares it. Suppressed
-    # here for that decision, not because this override is wrong. The sibling
-    # carried the suppression and this one did not, which is the only reason
-    # the finding showed up here alone.
-    async def initialize(self) -> None:  # type: ignore[override]
-        """Initialize Anthropic client."""
+    async def _open_client(self) -> None:
+        """Build the Anthropic SDK client."""
         try:
             import anthropic
 
@@ -882,7 +873,6 @@ class AnthropicProvider(ProfileDetectionMixin, AsyncLLMProvider):
                 ),
             )
             await self._check_start()
-            self._is_initialized = True
         except ImportError as e:
             raise ImportError(
                 "anthropic package not installed. Install with: pip install anthropic"
