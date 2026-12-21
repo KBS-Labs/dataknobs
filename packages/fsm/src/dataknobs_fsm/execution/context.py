@@ -5,6 +5,7 @@
 
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from collections.abc import Callable
@@ -73,8 +74,13 @@ class SubflowFrame:
       pushing state's resources while it runs, so the push must not release them
       there; the parent resumes at ``return_state`` (a sibling of the pushing
       state) on pop, so the pop releases everything acquired under this owner
-      then. Without this the pushing state's owned resources would leak across
-      the push/pop boundary.
+      then, and so does a run that ends without popping. Without this the
+      pushing state's owned resources would leak across the push/pop boundary.
+    - ``pushing_state``, ``pushing_state_resources`` and
+      ``pushing_state_owned_resources`` — the pushing state and its resource
+      views as they were before the sub-network's initial state replaced them,
+      so a push whose entry is refused puts the pushing state back as the
+      current one, still holding what it held.
 
     The frames are a stack (one per live push), so nested subflows each restore
     their own parent state on pop.
@@ -84,6 +90,9 @@ class SubflowFrame:
     parent_data: Any
     prev_parent_state_resources: Any
     pushing_state_owner: Any = None
+    pushing_state: str | None = None
+    pushing_state_resources: Dict[str, Any] = field(default_factory=dict)
+    pushing_state_owned_resources: Dict[str, Any] = field(default_factory=dict)
 
 
 class ExecutionContext:
@@ -155,6 +164,14 @@ class ExecutionContext:
         self.data: Any = None
         self.metadata: Dict[str, Any] = {}
         self.variables: Dict[str, Any] = {}
+
+        # Who holds the resources this context's states and arcs acquire.
+        # Minted here, so it is new for every context: a clone or a child
+        # context is a run of its own (each batch item, each stream record)
+        # and must not share an owner with the context it came from. It is
+        # not the ``execution_id`` a caller may give in ``metadata`` --- that
+        # is a label for history and results and need not be unique.
+        self.run_id: str = uuid.uuid4().hex
 
         # Resource management
         self.resources: Dict[str, ResourceAllocation] = {}
@@ -258,6 +275,9 @@ class ExecutionContext:
     ) -> None:
         """Record the per-push state for a sub-network entered via a push arc.
 
+        The pushing state and its resource views are read from this context,
+        which still names the pushing state when a push is committed.
+
         Pushed alongside :meth:`push_network` when an engine commits a push, and
         consumed by :meth:`pop_subflow_frame` on completion (for result mapping)
         or on a failed entry (for rollback). See :class:`SubflowFrame`.
@@ -277,8 +297,28 @@ class ExecutionContext:
                 parent_data,
                 prev_parent_state_resources,
                 pushing_state_owner,
+                pushing_state=self.current_state,
+                pushing_state_resources=self.current_state_resources,
+                pushing_state_owned_resources=self.current_state_owned_resources,
             )
         )
+
+    def state_resource_owner(self, state_name: str) -> str:
+        """The key this run holds a state's resources under, at the current depth.
+
+        Determined by the state name, how many sub-networks deep the run is,
+        and the run, so the release when the state is left can rebuild it from
+        ``current_state`` without resolving the state definition again. The
+        depth tells apart two states of the same name a run is in at once ---
+        a pushing state and a state of that name in the sub-network it pushed
+        into, or a network that pushes into itself --- of which only one can
+        be active at each depth.
+        """
+        return f"state_{state_name}_{len(self.network_stack)}_{self.run_id}"
+
+    def arc_resource_owner(self, source_state: str, target_state: str) -> str:
+        """The key this run holds an arc's resources under."""
+        return f"arc_{source_state}_to_{target_state}_{self.run_id}"
 
     def pop_subflow_frame(self) -> SubflowFrame | None:
         """Pop the most recent subflow frame, or ``None`` if there is none.

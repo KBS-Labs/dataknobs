@@ -853,10 +853,8 @@ class ArcExecution:
             # No resource manager available - return existing resources
             return resources
 
-        # Generate unique owner ID for this arc execution
-        # Create an arc identifier from source and target states
-        arc_identifier = f"{self.source_state}_to_{self.arc_def.target_state}"
-        owner_id = f"arc_{arc_identifier}_{getattr(context, 'execution_id', 'unknown')}"
+        # The run's own key for this arc, as the async engine builds it.
+        owner_id = context.arc_resource_owner(self.source_state, self.arc_def.target_state)
 
         for _resource_role, resource_name in self.arc_def.required_resources.items():
             # Key by resource NAME (not the role/type key) so a function reads
