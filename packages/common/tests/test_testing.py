@@ -1,7 +1,6 @@
 """Tests for testing utilities."""
 
 import contextlib
-import http.server
 import json
 import socket
 import threading
@@ -12,6 +11,7 @@ from typing import Any
 import pytest
 
 from dataknobs_common.testing import (
+    ScriptedHTTPServer,
     create_test_json_files,
     create_test_markdown_files,
     get_test_bot_config,
@@ -271,57 +271,25 @@ _ES_SETTLE_PATH = "/_cluster/health?wait_for_status=yellow&timeout=5s"
 def _stub_http_json(routes: dict[str, tuple[int, Any]]) -> Iterator[tuple[str, int]]:
     """A real local HTTP server answering probe paths with JSON.
 
-    Not a mock of any dataknobs interface -- an actual ``http.server`` on an
-    ephemeral port, the same construct ``test_elasticsearch_sweep.py`` uses --
-    so a probe runs its genuine request and JSON-parsing path against a
-    controllable endpoint that needs no service behind it.
-
-    ``POST`` is answered from the same table as ``GET``: the probes differ by
-    method and by nothing else a stub here would model, and a second server
-    class for the one that carries a body would be the duplication the shared
-    request helper was just written to remove.
+    A :class:`ScriptedHTTPServer`, so a probe runs its genuine request and
+    JSON-parsing path against a controllable endpoint that needs no service
+    behind it. Every method is answered from the same table: the probes differ
+    by method and by nothing else a stub here would model.
 
     Args:
         routes: Path (``"/_health_report"``, ``"/api/chat"``) to
-            ``(status, json_body)``. A path with no entry answers 404, which
+            ``(status, json_body)``. A path given with a query string answers
+            only that query. A path with no entry answers 404, which
             is what a service predating an endpoint returns.
 
     Yields:
         The ``(host, port)`` the server is listening on.
     """
-
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            status, payload = routes.get(self.path, (404, {"error": "no handler"}))
-            body = json.dumps(payload).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_POST(self) -> None:
-            # Drain the request body before answering: an unread body leaves
-            # bytes in the socket and the client reads them as the next
-            # response, which would make this stub flaky rather than wrong.
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            self.do_GET()
-
-        def log_message(self, *_args: object) -> None:  # silence stderr noise
-            pass
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
-    # A short poll interval so shutdown is prompt: the default 0.5s is what
-    # serve_forever waits to notice the stop flag, and it would put a flat
-    # half-second on every test in this class.
-    thread = threading.Thread(target=lambda: server.serve_forever(0.01), daemon=True)
-    thread.start()
-    try:
-        yield server.server_address[0], server.server_address[1]
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
+    with ScriptedHTTPServer() as server:
+        server.answer("*", "*", status=404, json={"error": "no handler"})
+        for path, (status, payload) in routes.items():
+            server.answer("*", path, status=status, json=payload)
+        yield server.host, server.port
 
 
 class TestElasticsearchReadinessProbe:

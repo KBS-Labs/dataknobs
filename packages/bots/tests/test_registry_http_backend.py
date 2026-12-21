@@ -1,180 +1,23 @@
 """Tests for HTTPRegistryBackend.
 
-The integration tests in this module spin up a real in-process
-``aiohttp.web`` server via ``_MockHttpServer`` (defined below) instead
-of monkey-patching aiohttp through ``aioresponses``. The harness:
-
-* Uses ``aiohttp.web.Application`` + ``AppRunner`` + ``TCPSite`` on a
-  random localhost port — every request goes through the real aiohttp
-  client stack (encoding, headers, query serialization) and the real
-  aiohttp server stack (parsing, routing, multi-valued query handling).
-  Wire-protocol bugs surface here rather than in production.
-* Captures each request as a ``_CapturedCall`` (method, path, query as
-  a multi-valued mapping, headers, body) for assertion.
-* Lets each test register per-endpoint responses (status + JSON payload
-  or raw body) via ``server.get(path, ...)``, ``server.put(...)``, etc.
-
-Replaces the previous ``aioresponses``-driven fixture. ``aioresponses``
-0.7.8 (latest as of 2026-06) did not pass the ``stream_writer`` kwarg
-to ``aiohttp.ClientResponse.__init__`` introduced in aiohttp 3.14, which
-broke every test in this file under aiohttp >= 3.14. Switching to
-the real-server harness frees the bots package from the temporary
-``aiohttp<3.14`` cap (see ``packages/bots/pyproject.toml`` dev deps).
+The integration tests point the backend at a real local server
+(``ScriptedHTTPServer``, through the ``scripted_http_server`` fixture), so
+every request goes through the real aiohttp client stack: encoding, headers
+and query serialization. Each test scripts the answers per method and path,
+and asserts on the requests the server recorded (method, path, query as a
+multi-valued mapping, headers, body).
 """
 
 import json
-from dataclasses import dataclass
-from typing import Any
 
-import aiohttp.web
 import pytest
 
 from dataknobs_bots.registry import HTTPRegistryBackend, create_registry_backend
-
-
-@dataclass
-class _CapturedCall:
-    """A single request received by ``_MockHttpServer``."""
-
-    method: str
-    path: str
-    # Multi-valued query parameters. Single-occurrence keys still map to
-    # a one-element list, so assertions iterate naturally.
-    query: dict[str, list[str]]
-    headers: dict[str, str]
-    body: bytes
-
-
-@dataclass
-class _ResponseSpec:
-    """Per-endpoint stubbed response."""
-
-    status: int = 200
-    payload: Any = None
-    body: bytes | None = None
-
-
-class _MockHttpServer:
-    """In-process aiohttp test server.
-
-    Spins up a real ``aiohttp.web.Application`` on a random port. A
-    catch-all route forwards every request to ``_dispatch``, which logs
-    the call and replies with whatever the test pre-registered for the
-    ``(method, path)`` pair. Unmatched requests get a 404 with a
-    diagnostic body — easier to debug than aioresponses' silent matcher.
-    """
-
-    def __init__(self) -> None:
-        # Single response per (method, path). Re-registering the same
-        # endpoint within a test silently overwrites — fine for the
-        # existing tests (each registers one stub and makes one call),
-        # but tests that need multi-response sequencing or per-call
-        # assertions should drive that off ``calls_for(method)``
-        # instead.
-        self._responses: dict[tuple[str, str], _ResponseSpec] = {}
-        self._calls: list[_CapturedCall] = []
-        self._runner: aiohttp.web.AppRunner | None = None
-        self._host: str = "127.0.0.1"
-        self._port: int = 0
-
-    async def start(self) -> None:
-        app = aiohttp.web.Application()
-        app.router.add_route("*", "/{tail:.*}", self._dispatch)
-        self._runner = aiohttp.web.AppRunner(app)
-        await self._runner.setup()
-        # Bind to port=0 so the OS assigns a free port atomically — no
-        # TOCTOU window between a pre-bind probe and the real bind.
-        site = aiohttp.web.TCPSite(self._runner, self._host, 0)
-        await site.start()
-        assert site.port, "TCPSite failed to bind a port"
-        self._port = site.port
-
-    async def stop(self) -> None:
-        if self._runner is not None:
-            await self._runner.cleanup()
-            self._runner = None
-
-    @property
-    def base_url(self) -> str:
-        """``base_url`` to pass to ``HTTPRegistryBackend`` (incl. /api/v1)."""
-        return f"http://{self._host}:{self._port}/api/v1"
-
-    def get(
-        self,
-        path: str,
-        *,
-        status: int = 200,
-        payload: Any = None,
-        body: bytes | None = None,
-    ) -> None:
-        self._responses[("GET", path)] = _ResponseSpec(status=status, payload=payload, body=body)
-
-    def put(
-        self,
-        path: str,
-        *,
-        status: int = 200,
-        payload: Any = None,
-        body: bytes | None = None,
-    ) -> None:
-        self._responses[("PUT", path)] = _ResponseSpec(status=status, payload=payload, body=body)
-
-    def post(
-        self,
-        path: str,
-        *,
-        status: int = 200,
-        payload: Any = None,
-        body: bytes | None = None,
-    ) -> None:
-        self._responses[("POST", path)] = _ResponseSpec(status=status, payload=payload, body=body)
-
-    def delete(
-        self,
-        path: str,
-        *,
-        status: int = 204,
-        payload: Any = None,
-        body: bytes | None = None,
-    ) -> None:
-        self._responses[("DELETE", path)] = _ResponseSpec(status=status, payload=payload, body=body)
-
-    @property
-    def calls(self) -> list[_CapturedCall]:
-        return list(self._calls)
-
-    def calls_for(self, method: str) -> list[_CapturedCall]:
-        return [c for c in self._calls if c.method.upper() == method.upper()]
-
-    async def _dispatch(self, request: aiohttp.web.Request) -> aiohttp.web.Response:
-        body = await request.read()
-        # ``request.query.keys()`` on a MultiDict returns unique keys in
-        # insertion order — deterministic, no set-hash dedup surprises.
-        query = {key: request.query.getall(key) for key in request.query.keys()}
-        self._calls.append(
-            _CapturedCall(
-                method=request.method,
-                path=request.path,
-                query=query,
-                headers=dict(request.headers),
-                body=body,
-            )
-        )
-        spec = self._responses.get((request.method, request.path))
-        if spec is None:
-            return aiohttp.web.Response(
-                status=404,
-                text=f"No mock registered for {request.method} {request.path}",
-            )
-        if spec.payload is not None:
-            return aiohttp.web.json_response(spec.payload, status=spec.status)
-        if spec.body is not None:
-            return aiohttp.web.Response(status=spec.status, body=spec.body)
-        return aiohttp.web.Response(status=spec.status)
+from dataknobs_common.testing import ScriptedHTTPServer
 
 
 def _captured_params(
-    mock_server: _MockHttpServer, *, method: str = "GET"
+    mock_server: ScriptedHTTPServer, *, method: str = "GET"
 ) -> list[dict[str, str | list[str]]]:
     """Return the captured query dict for every request of ``method``.
 
@@ -183,7 +26,7 @@ def _captured_params(
     naturally agree on for the wire format.
     """
     result: list[dict[str, str | list[str]]] = []
-    for call in mock_server.calls_for(method):
+    for call in mock_server.requests_to(method=method):
         flat: dict[str, str | list[str]] = {}
         for key, values in call.query.items():
             flat[key] = values[0] if len(values) == 1 else values
@@ -191,7 +34,7 @@ def _captured_params(
     return result
 
 
-def _filter_metadata_param(mock_server: _MockHttpServer) -> dict | None:
+def _filter_metadata_param(mock_server: ScriptedHTTPServer) -> dict | None:
     """Return the decoded ``filter_metadata`` from the first matching call."""
     for params in _captured_params(mock_server):
         raw = params.get("filter_metadata")
@@ -299,23 +142,18 @@ class TestHTTPRegistryBackendReadOnly:
 
 
 class TestHTTPRegistryBackendWithMockServer:
-    """Integration tests with a real in-process aiohttp test server."""
+    """Integration tests with a real local HTTP server."""
 
     @pytest.fixture
-    async def mock_server(self):
-        """Spin up the in-process aiohttp test server for the duration of a test."""
-        server = _MockHttpServer()
-        await server.start()
-        try:
-            yield server
-        finally:
-            await server.stop()
+    def mock_server(self, scripted_http_server):
+        """A local server the backend talks to over the real aiohttp stack."""
+        return scripted_http_server
 
     @pytest.fixture
     async def backend(self, mock_server):
         """Create and initialize a backend pointed at the mock server."""
         backend = HTTPRegistryBackend(
-            base_url=mock_server.base_url,
+            base_url=mock_server.url + "/api/v1",
             auth_token="test-token",
         )
         await backend.initialize()
@@ -325,9 +163,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_get_config_success(self, backend, mock_server):
         """Test fetching a configuration."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs/test-bot",
-            payload={
+            json={
                 "bot_id": "test-bot",
                 "config": {"llm": {"provider": "anthropic"}},
                 "status": "active",
@@ -343,7 +182,7 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_get_config_not_found(self, backend, mock_server):
         """Test fetching non-existent configuration."""
-        mock_server.get("/api/v1/configs/missing", status=404)
+        mock_server.answer("GET", "/api/v1/configs/missing", status=404)
 
         config = await backend.get_config("missing")
 
@@ -352,9 +191,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_get_registration(self, backend, mock_server):
         """Test fetching a full registration."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs/test-bot",
-            payload={
+            json={
                 "bot_id": "test-bot",
                 "config": {"key": "value"},
                 "status": "active",
@@ -373,9 +213,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_exists_active(self, backend, mock_server):
         """Test checking if active registration exists."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs/test-bot",
-            payload={
+            json={
                 "bot_id": "test-bot",
                 "config": {},
                 "status": "active",
@@ -387,9 +228,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_exists_inactive(self, backend, mock_server):
         """Test that exists returns False for inactive registrations."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs/test-bot",
-            payload={
+            json={
                 "bot_id": "test-bot",
                 "config": {},
                 "status": "inactive",
@@ -401,9 +243,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_list_all(self, backend, mock_server):
         """Test listing all registrations."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-1", "config": {}, "status": "active"},
                 {"bot_id": "bot-2", "config": {}, "status": "inactive"},
             ],
@@ -418,9 +261,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_list_all_with_items_key(self, backend, mock_server):
         """Test listing with response that has 'items' key."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload={
+            json={
                 "items": [
                     {"bot_id": "bot-1", "config": {}, "status": "active"},
                 ],
@@ -443,9 +287,10 @@ class TestHTTPRegistryBackendWithMockServer:
         ``status`` reapply still applies if a legacy server returns the
         unfiltered list.
         """
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-1", "config": {}, "status": "active"},
                 {"bot_id": "bot-2", "config": {}, "status": "inactive"},
                 {"bot_id": "bot-3", "config": {}, "status": "active"},
@@ -460,9 +305,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_list_ids(self, backend, mock_server):
         """Test listing active bot IDs."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-1", "config": {}, "status": "active"},
                 {"bot_id": "bot-2", "config": {}, "status": "inactive"},
             ],
@@ -475,9 +321,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_count(self, backend, mock_server):
         """Test counting active registrations."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-1", "config": {}, "status": "active"},
                 {"bot_id": "bot-2", "config": {}, "status": "active"},
                 {"bot_id": "bot-3", "config": {}, "status": "inactive"},
@@ -491,9 +338,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_register_new(self, backend, mock_server):
         """``register`` issues a single PUT (upsert) — no probing GET."""
-        mock_server.put(
+        mock_server.answer(
+            "PUT",
             "/api/v1/configs/new-bot",
-            payload={
+            json={
                 "bot_id": "new-bot",
                 "config": {"key": "value"},
                 "status": "active",
@@ -510,9 +358,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_register_update(self, backend, mock_server):
         """Updating uses the same single PUT — server treats register as upsert."""
-        mock_server.put(
+        mock_server.answer(
+            "PUT",
             "/api/v1/configs/existing-bot",
-            payload={
+            json={
                 "bot_id": "existing-bot",
                 "config": {"new": "value"},
                 "status": "active",
@@ -528,7 +377,7 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_unregister(self, backend, mock_server):
         """Test deleting a registration."""
-        mock_server.delete("/api/v1/configs/test-bot", status=204)
+        mock_server.answer("DELETE", "/api/v1/configs/test-bot", status=204)
 
         result = await backend.unregister("test-bot")
 
@@ -537,7 +386,7 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_unregister_not_found(self, backend, mock_server):
         """Test deleting non-existent registration."""
-        mock_server.delete("/api/v1/configs/missing", status=404)
+        mock_server.answer("DELETE", "/api/v1/configs/missing", status=404)
 
         result = await backend.unregister("missing")
 
@@ -546,7 +395,8 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_deactivate(self, backend, mock_server):
         """``deactivate`` hits the dedicated endpoint — no touching GET."""
-        mock_server.post(
+        mock_server.answer(
+            "POST",
             "/api/v1/configs/test-bot/deactivate",
             status=204,
         )
@@ -558,7 +408,8 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_deactivate_not_found(self, backend, mock_server):
         """Server 404 from the dedicated endpoint surfaces as ``False``."""
-        mock_server.post(
+        mock_server.answer(
+            "POST",
             "/api/v1/configs/missing/deactivate",
             status=404,
         )
@@ -572,7 +423,8 @@ class TestHTTPRegistryBackendWithMockServer:
         """Test HTTP error response handling."""
         from aiohttp import ClientResponseError
 
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs/test-bot",
             status=500,
             body=b"Internal Server Error",
@@ -586,9 +438,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_peek_config_success(self, backend, mock_server):
         """peek_config returns the config dict for an existing bot."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs/peek-bot",
-            payload={
+            json={
                 "bot_id": "peek-bot",
                 "config": {"llm": {"provider": "anthropic"}},
                 "status": "active",
@@ -602,7 +455,7 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_peek_config_not_found(self, backend, mock_server):
         """peek_config returns None when the bot is missing."""
-        mock_server.get("/api/v1/configs/missing", status=404)
+        mock_server.answer("GET", "/api/v1/configs/missing", status=404)
 
         config = await backend.peek_config("missing")
 
@@ -623,9 +476,10 @@ class TestHTTPRegistryBackendWithMockServer:
         every actually-sent query parameter, so a client-imposed hint
         would surface here.
         """
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs/hint-bot",
-            payload={
+            json={
                 "bot_id": "hint-bot",
                 "config": {"k": "v"},
                 "status": "active",
@@ -635,7 +489,7 @@ class TestHTTPRegistryBackendWithMockServer:
         config = await backend.peek_config("hint-bot")
         assert config == {"k": "v"}
 
-        calls = mock_server.calls
+        calls = mock_server.requests
         assert calls, "expected at least one captured request"
         for call in calls:
             assert not call.query, (
@@ -648,14 +502,15 @@ class TestHTTPRegistryBackendWithMockServer:
     async def test_peek_config_works_in_read_only_mode(self, mock_server):
         """peek_config is a read; allowed in read-only mode."""
         backend = HTTPRegistryBackend(
-            base_url=mock_server.base_url,
+            base_url=mock_server.url + "/api/v1",
             read_only=True,
         )
         await backend.initialize()
         try:
-            mock_server.get(
+            mock_server.answer(
+                "GET",
                 "/api/v1/configs/ro-bot",
-                payload={
+                json={
                     "bot_id": "ro-bot",
                     "config": {"k": "v"},
                     "status": "active",
@@ -669,9 +524,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_list_all_no_filter_sends_no_query_param(self, backend, mock_server):
         """``list_all()`` with no filter must not pass ``params`` to aiohttp."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-1", "config": {}, "status": "active"},
             ],
         )
@@ -686,9 +542,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_list_all_pushes_filter_metadata_to_server(self, backend, mock_server):
         """list_all sends filter_metadata as a URL-encoded JSON query param."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {
                     "bot_id": "bot-1",
                     "config": {},
@@ -706,9 +563,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_list_active_pushes_filter_metadata_to_server(self, backend, mock_server):
         """list_active routes filter_metadata down to the same GET /configs call."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {
                     "bot_id": "bot-1",
                     "config": {},
@@ -726,9 +584,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_count_pushes_filter_metadata_to_server(self, backend, mock_server):
         """count() routes filter_metadata down to the underlying list call."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {
                     "bot_id": "bot-1",
                     "config": {},
@@ -757,7 +616,7 @@ class TestHTTPRegistryBackendWithMockServer:
         the same logical filter must produce the same wire-level query
         string regardless of input dict order.
         """
-        mock_server.get("/api/v1/configs", payload=[])
+        mock_server.answer("GET", "/api/v1/configs", json=[])
 
         await backend.list_all(filter_metadata={"z_last": 1, "a_first": 2})
 
@@ -781,9 +640,10 @@ class TestHTTPRegistryBackendWithMockServer:
         ``filter_metadata`` return the unfiltered list. The client's
         defensive post-filter guarantees correctness.
         """
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {
                     "bot_id": "bot-1",
                     "config": {},
@@ -809,9 +669,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_status_pushed_to_server(self, backend, mock_server):
         """``list_all(status=...)`` sends ``?status=<value>``."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-1", "config": {}, "status": "active"},
             ],
         )
@@ -826,9 +687,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_list_inactive_pushes_status_to_server(self, backend, mock_server):
         """``list_inactive()`` routes through the same ``?status=`` push-down."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-1", "config": {}, "status": "inactive"},
             ],
         )
@@ -851,7 +713,7 @@ class TestHTTPRegistryBackendWithMockServer:
         """
         from dataknobs_data import SortOrder, SortSpec
 
-        mock_server.get("/api/v1/configs", payload=[])
+        mock_server.answer("GET", "/api/v1/configs", json=[])
 
         await backend.list_all(sort=[SortSpec(field="bot_id", order=SortOrder.DESC)])
 
@@ -864,7 +726,7 @@ class TestHTTPRegistryBackendWithMockServer:
         """Multi-key sort serializes as a list (repeated query param)."""
         from dataknobs_data import SortOrder, SortSpec
 
-        mock_server.get("/api/v1/configs", payload=[])
+        mock_server.answer("GET", "/api/v1/configs", json=[])
 
         await backend.list_all(
             sort=[
@@ -881,7 +743,7 @@ class TestHTTPRegistryBackendWithMockServer:
 
     @pytest.mark.asyncio
     async def test_limit_pushed_to_server(self, backend, mock_server):
-        mock_server.get("/api/v1/configs", payload=[])
+        mock_server.answer("GET", "/api/v1/configs", json=[])
 
         await backend.list_all(limit=10)
 
@@ -891,7 +753,7 @@ class TestHTTPRegistryBackendWithMockServer:
 
     @pytest.mark.asyncio
     async def test_offset_pushed_to_server(self, backend, mock_server):
-        mock_server.get("/api/v1/configs", payload=[])
+        mock_server.answer("GET", "/api/v1/configs", json=[])
 
         await backend.list_all(offset=5)
 
@@ -908,9 +770,10 @@ class TestHTTPRegistryBackendWithMockServer:
         page the client requested; the client must surface all 3 rows
         even though offset=5 would skip past everything if reapplied.
         """
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-5", "config": {}, "status": "active"},
                 {"bot_id": "bot-6", "config": {}, "status": "active"},
                 {"bot_id": "bot-7", "config": {}, "status": "active"},
@@ -924,9 +787,10 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_limit_not_reapplied_client_side(self, backend, mock_server):
         """The server is trusted on limit; client does not re-truncate."""
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-0", "config": {}, "status": "active"},
                 {"bot_id": "bot-1", "config": {}, "status": "active"},
             ],
@@ -945,9 +809,10 @@ class TestHTTPRegistryBackendWithMockServer:
         client-side reapply guarantees correctness when the server
         ignores ``?status=``.
         """
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-1", "config": {}, "status": "active"},
                 {"bot_id": "bot-2", "config": {}, "status": "inactive"},
             ],
@@ -967,9 +832,10 @@ class TestHTTPRegistryBackendWithMockServer:
         """
         from dataknobs_data import SortOrder, SortSpec
 
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "charlie", "config": {}, "status": "active"},
                 {"bot_id": "alice", "config": {}, "status": "active"},
                 {"bot_id": "bob", "config": {}, "status": "active"},
@@ -984,9 +850,10 @@ class TestHTTPRegistryBackendWithMockServer:
         """``count(filter_metadata=...)`` already sends ``filter_metadata``;
         this confirms ``count_all(status=...)`` adds ``?status=``.
         """
-        mock_server.get(
+        mock_server.answer(
+            "GET",
             "/api/v1/configs",
-            payload=[
+            json=[
                 {"bot_id": "bot-1", "config": {}, "status": "inactive"},
                 {"bot_id": "bot-2", "config": {}, "status": "inactive"},
             ],
@@ -1002,7 +869,7 @@ class TestHTTPRegistryBackendWithMockServer:
     @pytest.mark.asyncio
     async def test_no_params_sends_no_query_string(self, backend, mock_server):
         """Confirm invariant: bare ``list_all()`` adds no query string."""
-        mock_server.get("/api/v1/configs", payload=[])
+        mock_server.answer("GET", "/api/v1/configs", json=[])
 
         await backend.list_all()
 
@@ -1022,20 +889,21 @@ class TestHTTPRegistryBackendWithMockServer:
         ClientSession all the way to the wire.
         """
         backend = HTTPRegistryBackend(
-            base_url=mock_server.base_url,
+            base_url=mock_server.url + "/api/v1",
             auth_token="my-secret-token",
         )
         await backend.initialize()
 
         try:
-            mock_server.get(
+            mock_server.answer(
+                "GET",
                 "/api/v1/configs/test",
-                payload={"bot_id": "test", "config": {}, "status": "active"},
+                json={"bot_id": "test", "config": {}, "status": "active"},
             )
 
             await backend.get("test")
 
-            calls = mock_server.calls_for("GET")
+            calls = mock_server.requests_to(method="GET")
             assert calls, "expected a GET request"
             assert calls[0].headers.get("Authorization") == "Bearer my-secret-token"
         finally:

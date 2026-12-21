@@ -15,7 +15,6 @@ Issues covered:
 """
 
 from typing import Any
-from unittest.mock import sentinel
 
 import pytest
 
@@ -566,7 +565,7 @@ class TestWizardTransformContext:
         loader = WizardConfigLoader()
         wizard_fsm = loader.load_from_dict(config, custom_fns)
 
-        fake_llm = sentinel.llm_provider
+        fake_llm = object()
         reasoning = WizardReasoning(
             wizard_fsm=wizard_fsm,
             extractor=extractor,
@@ -594,7 +593,7 @@ class TestWizardTransformContext:
         """
         manager, _ = conversation_manager_pair
         _captured_contexts.clear()
-        fake_registry = sentinel.artifact_registry
+        fake_registry = object()
 
         config = {
             "name": "registry-test",

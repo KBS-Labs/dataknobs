@@ -14,6 +14,7 @@ Test utilities for dataknobs packages including service availability checks, pyt
 - [Async Blocking Detection](#async-blocking-detection)
 - [A Fixed Clock](#a-fixed-clock)
 - [Declaring a Test Import Root](#declaring-a-test-import-root)
+- [A Scripted HTTP Server](#a-scripted-http-server)
 - [Shared Integration Fixtures: Postgres and Elasticsearch](#shared-integration-fixtures-postgres-and-elasticsearch)
 - [Usage Examples](#usage-examples)
 
@@ -1063,6 +1064,92 @@ When the shared thing is a *path* rather than an object — a config block namin
 a class by dotted path — derive it with
 `dotted_path` (see the *Dotted paths* guide) rather than writing
 the module name out, for the same reason.
+
+---
+
+## A Scripted HTTP Server
+
+Code that talks HTTP is tested against `ScriptedHTTPServer`, a real local
+server, rather than a patched client. The request goes through the real client
+and transport, and the test asserts on what the server received. The server
+runs on a thread of its own, so it serves synchronous clients (`requests`,
+`urllib`) and asynchronous ones (`aiohttp`, `httpx`) alike.
+
+The `scripted_http_server` fixture is a pytest11 plugin, available to any
+package that depends on `dataknobs-common`:
+
+```python
+def test_reads_orders(scripted_http_server):
+    scripted_http_server.answer("GET", "/orders", json=[{"id": 1}])
+
+    assert fetch_orders(scripted_http_server.url) == [{"id": 1}]
+    assert scripted_http_server.last.headers["Accept"] == "application/json"
+```
+
+Outside pytest, or for a server of your own, use it as a context manager:
+
+```python
+from dataknobs_common.testing import ScriptedHTTPServer
+
+with ScriptedHTTPServer() as server:
+    server.answer("*", "*", status=503)
+    ...
+```
+
+### Scripting answers
+
+`answer(method, path, ...)` takes the answer as keywords (`status`, `json` or
+`body`, `headers`, `reason`, `delay`, `chunks`) or as a `ScriptedResponse`
+built beforehand.
+
+- **Matching.** A path is matched without its query string unless the path
+  scripted carries one: `"/health?wait=yellow"` matches that query string
+  exactly, as written. `"*"` as the method or the path matches any.
+- **Standing answers and used-up answers.** An answer without `times=` is a
+  standing answer, serving every request it matches; a new one for the same
+  method and path replaces it. One with `times=` serves that many requests.
+- **Which answer a request gets.** The most specific answer not yet used up,
+  and only when there is none, the most specific standing answer. So an
+  answer given `times=` wins over every standing answer, however specific, and
+  "the next two requests fail" can be scripted over standing successes:
+
+  ```python
+  server.answer("GET", "/orders", json=[])
+  server.answer("*", "*", status=503, times=2)  # then [] again
+  ```
+
+  Most specific first: the path with its query string (the method, then
+  `"*"`), the method and path, `"*"` and the path, the method and `"*"`, then
+  `"*"` and `"*"`. Answers not yet used up for the same method and path are
+  used in the order given.
+
+- **Unscripted requests** get a 404 whose JSON body says what was asked:
+  `{"error": "no answer scripted for GET /missing"}`.
+- **Requests whose body cannot be read** (a chunk size or `Content-Length`
+  that is not a number, or a body cut short) get a 400 saying why, and are not
+  recorded.
+- **`reason`** sets the status line's phrase, as a proxy that writes its own
+  does. **`delay`** waits that many seconds before answering. **`chunks`** sends
+  the body piece by piece with `Transfer-Encoding: chunked`, for server-sent
+  events or newline-delimited JSON. The server sets `Content-Length` or
+  `Transfer-Encoding` itself, so `headers` may not name them.
+- **Stopping** closes the connections clients still hold open, abandons any
+  answer still waiting out its `delay`, and joins the threads that served
+  them, so nothing the server started outlives it.
+
+### What it received
+
+`requests` is every request in order, `last` the latest, and
+`requests_to(path, method=None)` those for one path (`"*"` for any). Each is a
+`RecordedRequest` with `method`, `path`, `query` (every value of each
+parameter), `headers`, `body` (with any chunked encoding removed) and `.json()`.
+
+### Mocks are refused in tests
+
+`unittest.mock` is banned by ruff's `TID251` (the `banned-api` table in the
+root `pyproject.toml`). The files that still import it are listed in that
+file's per-file ignores, each saying what it mocks, and leave the list as they
+move onto a real construct.
 
 ---
 

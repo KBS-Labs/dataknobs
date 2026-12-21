@@ -106,6 +106,7 @@ These exist for use by dataknobs tests AND all consuming projects:
 | Async database | `AsyncMemoryDatabase` | `dataknobs-data` |
 | Vector store | `MemoryVectorStore` | `dataknobs-data` |
 | Event bus | `InMemoryEventBus` | `dataknobs-common` |
+| HTTP service (any client, sync or async) | `ScriptedHTTPServer` / `scripted_http_server` fixture - scripted answers per method and path, recorded requests | `dataknobs-common` |
 | Rate limiter | `InMemoryRateLimiter` - sliding window, per-category rates, weighted ops | `dataknobs-common` |
 | Pytest markers | `@requires_ollama`, `@requires_faiss`, `@requires_redis` | `dataknobs-common` |
 | Elasticsearch index for read-only tests | `make_elasticsearch_corpus` fixture - seeded once per module and name, shared, errors a test that writes to it; seed with `seed_elasticsearch_records` (`dataknobs_data.testing`) | `dataknobs-common` |

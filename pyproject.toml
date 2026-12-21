@@ -257,6 +257,7 @@ select = [
     "ARG",  # flake8-unused-arguments
     "PYI",  # flake8-pyi
     "ASYNC",  # flake8-async - async code must not block the event loop
+    "TID251",  # flake8-tidy-imports banned-api: unittest.mock (see banned-api below)
 ]
 
 ignore = [
@@ -621,7 +622,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 # in the SIM115 block below, the way io/adapters.py above carries both codes.
 "packages/fsm/tests/test_execution_real.py" = ["ASYNC240"]  # one `finally:` unlink of a temp config file
 "packages/data/tests/test_backends/test_file.py" = ["ASYNC240"]  # four fixture-teardown removes plus two assertions that the backend created its file; the fixture that needed no loop at all was made sync instead of waived
-"packages/data/tests/test_backends/test_file_edge_cases.py" = ["ASYNC240"]  # one `finally:` cleanup of a file and its .gz sibling
+"packages/data/tests/test_backends/test_file_edge_cases.py" = ["ASYNC240", "TID251"]  # ASYNC240: one `finally:` cleanup of a file and its .gz sibling. TID251: fakes Windows' msvcrt module, not yet moved to a per-line exception
 "packages/data/tests/test_file_temp_default.py" = ["ASYNC240"]  # four existence assertions — the temp-file lifecycle is what this suite asserts, so the stats are the test's subject-matter, not I/O it performs incidentally
 "packages/data/tests/test_vector_stores.py" = ["ASYNC230"]  # one pickle write constructing a legacy-format store to load
 "packages/data/tests/vector/stores/test_update_metadata_where.py" = ["ASYNC230"]  # a pickle read/write pair that downgrades a fixture to the legacy shape under test
@@ -631,6 +632,25 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 "packages/bots/tests/test_knowledge_service.py" = ["ASYNC240"]  # two write_text calls creating the documents to be ingested
 "packages/xization/tests/ingestion/test_document_source.py" = ["ASYNC240"]  # one is_file() inside the comprehension that builds the expected set to compare against
 "tests/test_package_interop.py" = ["F401"]  # an import smoke test: the import IS the assertion, so "unused" is the subject rather than a defect
+# TID251 (unittest.mock, banned in the banned-api table below) — the files not
+# yet moved onto a real construct. Each says what it mocks and what replaces it;
+# a file leaves this list in the change that moves it, and none joins it.
+"packages/data/tests/test_async_elasticsearch_native.py" = ["TID251"]  # mocks the Elasticsearch client; the real cluster fixture and a scripted server for its error replies replace it
+"packages/data/tests/test_pool_manager.py" = ["TID251"]  # mocks asyncpg.create_pool and its pools; the real Postgres fixture and a closed port replace them
+"packages/data/tests/test_sqlite_coverage.py" = ["TID251"]  # mocks a filter spec and patches id generation; real objects replace them
+"packages/data/tests/test_s3_config_integration.py" = ["TID251"]  # patches boto3.client; the LocalStack fixture replaces it
+"packages/data/tests/test_factory.py" = ["TID251"]  # patches boto3.client; the LocalStack fixture replaces it
+"packages/data/tests/test_pandas_batch_ops.py" = ["TID251"]  # mocks a database whose create fails once and a progress callback; a memory database and a plain callback replace them
+"packages/data/tests/test_hybrid.py" = ["TID251"]  # mocks records; real Record objects replace them
+"packages/data/tests/test_async_postgres_connect_release.py" = ["TID251"]  # mocks the asyncpg pool; the real Postgres fixture replaces it
+"packages/data/tests/examples/test_basic_vector_search.py" = ["TID251"]  # patches SentenceTransformer, which downloads a model; an injected embedder replaces it
+"packages/data/tests/test_vector_performance.py" = ["TID251"]  # one Mock standing in for a model; a real object replaces it
+"packages/fsm/tests/test_execution_stream.py" = ["TID251"]  # mocks sinks and the engine and patches time.time; real FSM objects and an injected clock replace them
+"packages/fsm/tests/test_streaming_core_extensions.py" = ["TID251"]  # mocks a sink that fails on a chunk and a chunk; MemoryStreamSink and StreamChunk replace them
+"packages/fsm/tests/test_api_advanced_real.py" = ["TID251"]  # mocks storage and the hooks; a memory store and plain callbacks replace them
+"packages/fsm/tests/test_builder_execution.py" = ["TID251"]  # patches the engine and the execution context; a real FSM replaces them
+"packages/fsm/tests/test_arc_resource_management.py" = ["TID251"]  # mocks a resource provider whose release fails; a real provider replaces it
+"packages/fsm/tests/test_a_read_is_closed_by_whoever_opened_it.py" = ["TID251"]  # patches AsyncDatabase.from_backend; a real backend replaces it
 # SIM115 — the twelve files that own a handle past the expression that opens
 # it, which is the one shape the rule cannot distinguish from a leak. Scoped here
 # rather than declined repo-wide (see the note beside SIM117 above). Each was
@@ -688,6 +708,14 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 "tests/worked_anchored_view_call_site.py" = ["B018"]  # same, for the anchored-view guide's cursor call site: 4 bare reads of a node id and an ancestor's name and description
 "tests/worked_content_tags_call_site.py" = ["B018"]  # same, for the content-tags guide's read call site: 6 bare reads of a malformed row's reason, a node id, an entity name and three projections
 "tests/worked_roll_up_call_site.py" = ["B018"]  # same, for the roll-up guide's call site: 1 bare read of the rows a set of hits supported nothing with
+
+# A test exercises real code, so it uses a real construct rather than a mock: a
+# dataknobs testing construct (EchoProvider, the memory databases,
+# ScriptedHTTPServer, the service fixtures) or the real dependency behind a
+# requires_* marker. The files still importing it are listed in per-file-ignores
+# above, each with what it mocks, and leave the list as they move off it.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"unittest.mock".msg = "use a real construct, not a mock: a dataknobs testing construct (EchoProvider, a memory database, ScriptedHTTPServer) or the real service fixture"
 
 [tool.ruff.lint.isort]
 # Configure import sorting

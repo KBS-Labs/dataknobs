@@ -1,16 +1,17 @@
 """Tests for synchronous I/O provider implementations.
 
-This module tests the completed loose end implementations for sync I/O providers:
-- SyncDatabaseProvider class (lines 362-454 in io/adapters.py)
-- SyncHTTPProvider class (lines 579-714 in io/adapters.py)
+SyncDatabaseProvider runs against SQLite; SyncHTTPProvider against a real local
+server (``scripted_http_server``), so every request goes through ``requests``.
 """
 
-import pytest
-import json
-import sqlite3
-from unittest.mock import Mock, patch
-import tempfile
 import os
+import socket
+import sqlite3
+import tempfile
+import time
+
+import pytest
+import requests
 
 from dataknobs_fsm.io.base import IOConfig, IOMode
 from dataknobs_fsm.io.adapters import (
@@ -280,8 +281,14 @@ class TestSyncDatabaseProvider:
         provider.close()
 
 
+def _closed_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 class TestSyncHTTPProvider:
-    """Test the SyncHTTPProvider class."""
+    """Test SyncHTTPProvider against a real local server."""
 
     def test_provider_initialization(self):
         """Test SyncHTTPProvider initialization."""
@@ -294,242 +301,211 @@ class TestSyncHTTPProvider:
         assert provider._is_open is False
         assert provider.adapter is not None
 
-    @patch("requests.Session")
-    def test_provider_open(self, mock_session_class):
-        """Test opening HTTP session."""
-        mock_session = Mock()
-        mock_session_class.return_value = mock_session
-
+    def test_provider_open_sends_the_configured_headers(self, scripted_http_server):
+        scripted_http_server.answer("GET", "/", json={})
         config = IOConfig(
             mode=IOMode.READ,
             format="json",
-            source="http://api.test.com",
+            source=scripted_http_server.url + "/",
             headers={"Authorization": "Bearer token"},
         )
 
         provider = SyncHTTPProvider(config)
         provider.open()
+        provider.read()
 
         assert provider._is_open is True
-        assert provider.session == mock_session
-        mock_session.headers.update.assert_called_once_with({"Authorization": "Bearer token"})
+        assert isinstance(provider.session, requests.Session)
+        assert scripted_http_server.last.headers["Authorization"] == "Bearer token"
 
-    @patch("requests.Session")
-    def test_provider_close(self, mock_session_class):
-        """Test closing HTTP session."""
-        mock_session = Mock()
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com")
+    def test_provider_close_releases_its_connections(self, scripted_http_server):
+        scripted_http_server.answer("GET", "/", json={})
+        config = IOConfig(mode=IOMode.READ, format="json", source=scripted_http_server.url + "/")
 
         provider = SyncHTTPProvider(config)
-        provider.open()
+        provider.read()
+        pools = provider.session.get_adapter(config.source).poolmanager.pools
+        assert len(pools) == 1
         provider.close()
 
         assert provider._is_open is False
-        mock_session.close.assert_called_once()
+        assert len(pools) == 0
 
-    @patch("requests.Session")
-    def test_provider_validate(self, mock_session_class):
-        """Test validating HTTP endpoint."""
-        mock_session = Mock()
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_session.head.return_value = mock_response
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com", timeout=10)
+    def test_provider_validate(self, scripted_http_server):
+        """A HEAD answered below 400 is valid; an error or no server is not."""
+        scripted_http_server.answer("HEAD", "/")
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/", timeout=10
+        )
 
         provider = SyncHTTPProvider(config)
         provider.open()
 
         assert provider.validate() is True
-        mock_session.head.assert_called_once_with("http://api.test.com", timeout=10)
+        assert scripted_http_server.last.method == "HEAD"
 
-        # Test with error response
-        mock_response.status_code = 404
+        scripted_http_server.answer("HEAD", "/", status=404)
         assert provider.validate() is False
 
-        # Test with exception
-        mock_session.head.side_effect = Exception("Connection error")
+        provider.config = IOConfig(
+            mode=IOMode.READ, format="json", source=f"http://127.0.0.1:{_closed_port()}/"
+        )
         assert provider.validate() is False
 
-    @patch("requests.Session")
-    def test_provider_read_json(self, mock_session_class):
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda provider: provider.read(),
+            lambda provider: provider.write({"id": 1}),
+            lambda provider: list(provider.stream_read()),
+        ],
+        ids=["read", "write", "stream_read"],
+    )
+    def test_a_request_gives_up_after_the_configured_timeout(self, scripted_http_server, call):
+        scripted_http_server.answer("*", "/", json={}, delay=5)
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/", timeout=0.2
+        )
+        provider = SyncHTTPProvider(config)
+        provider.open()
+
+        with pytest.raises(requests.Timeout):
+            call(provider)
+        provider.close()
+
+    def test_a_server_slower_than_the_timeout_is_not_valid(self, scripted_http_server):
+        scripted_http_server.answer("HEAD", "/", delay=5)
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/", timeout=0.2
+        )
+        provider = SyncHTTPProvider(config)
+        provider.open()
+
+        started = time.monotonic()
+        assert provider.validate() is False
+        assert time.monotonic() - started < 2
+        provider.close()
+
+    def test_a_provider_never_opened_is_not_valid(self, scripted_http_server):
+        scripted_http_server.answer("HEAD", "/")
+        config = IOConfig(mode=IOMode.READ, format="json", source=scripted_http_server.url + "/")
+
+        assert SyncHTTPProvider(config).validate() is False
+        assert scripted_http_server.requests == []
+
+    def test_provider_read_json(self, scripted_http_server):
         """Test reading JSON data from HTTP endpoint."""
-        mock_session = Mock()
-        mock_response = Mock()
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.json.return_value = {"key": "value"}
-        mock_session.get.return_value = mock_response
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com/data")
+        scripted_http_server.answer("GET", "/data", json={"key": "value"})
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/data"
+        )
 
         provider = SyncHTTPProvider(config)
         result = provider.read()
 
         assert result == {"key": "value"}
         assert provider._is_open is True
-        mock_session.get.assert_called_once_with("http://api.test.com/data", timeout=30)
-        mock_response.raise_for_status.assert_called_once()
+        assert len(scripted_http_server.requests_to("/data", "GET")) == 1
 
-    @patch("requests.Session")
-    def test_provider_read_text(self, mock_session_class):
+    def test_provider_read_text(self, scripted_http_server):
         """Test reading text data from HTTP endpoint."""
-        mock_session = Mock()
-        mock_response = Mock()
-        mock_response.headers = {"content-type": "text/plain"}
-        mock_response.text = "Plain text response"
-        mock_response.json.side_effect = json.JSONDecodeError("error", "", 0)
-        mock_session.get.return_value = mock_response
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com/data")
-
-        provider = SyncHTTPProvider(config)
-        result = provider.read()
-
-        assert result == "Plain text response"
-
-    @patch("requests.Session")
-    def test_provider_write(self, mock_session_class):
-        """Test writing data to HTTP endpoint."""
-        mock_session = Mock()
-        mock_response = Mock()
-        mock_session.post.return_value = mock_response
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com/data")
-
-        provider = SyncHTTPProvider(config)
-        data = {"key": "value"}
-        provider.write(data)
-
-        mock_session.post.assert_called_once()
-        call_args = mock_session.post.call_args
-        assert call_args[0][0] == "http://api.test.com/data"
-        assert "timeout" in call_args[1]
-        mock_response.raise_for_status.assert_called_once()
-
-    @patch("requests.Session")
-    def test_provider_stream_read(self, mock_session_class):
-        """Test streaming read from HTTP endpoint."""
-        mock_session = Mock()
-        mock_response = Mock()
-
-        # Mock streaming lines
-        mock_response.iter_lines.return_value = [
-            b'{"id": 1, "value": "test1"}',
-            b'{"id": 2, "value": "test2"}',
-            b"",  # Empty line should be skipped
-            b'{"id": 3, "value": "test3"}',
-        ]
-        mock_session.get.return_value = mock_response
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com/stream")
-
-        provider = SyncHTTPProvider(config)
-        results = list(provider.stream_read())
-
-        assert len(results) == 3
-        assert results[0] == {"id": 1, "value": "test1"}
-        assert results[1] == {"id": 2, "value": "test2"}
-        assert results[2] == {"id": 3, "value": "test3"}
-
-        mock_session.get.assert_called_once_with(
-            "http://api.test.com/stream", stream=True, timeout=30
+        scripted_http_server.answer(
+            "GET", "/data", body="Plain text response", headers={"Content-Type": "text/plain"}
         )
-
-    @patch("requests.Session")
-    def test_provider_stream_read_text(self, mock_session_class):
-        """Test streaming non-JSON text from HTTP endpoint."""
-        mock_session = Mock()
-        mock_response = Mock()
-
-        # Mock streaming lines with non-JSON data
-        mock_response.iter_lines.return_value = [b"plain text line 1", b"plain text line 2"]
-        mock_session.get.return_value = mock_response
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com/stream")
-
-        provider = SyncHTTPProvider(config)
-        results = list(provider.stream_read())
-
-        assert len(results) == 2
-        assert results[0] == "plain text line 1"
-        assert results[1] == "plain text line 2"
-
-    @patch("requests.Session")
-    def test_provider_stream_write(self, mock_session_class):
-        """Test streaming write to HTTP endpoint."""
-        mock_session = Mock()
-        mock_response = Mock()
-        mock_session.post.return_value = mock_response
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com/stream")
-
-        provider = SyncHTTPProvider(config)
-
-        def data_generator():
-            for i in range(3):
-                yield {"id": i, "value": f"value{i}"}
-
-        provider.stream_write(data_generator())
-
-        # Should have made one POST per item
-        assert mock_session.post.call_count == 3
-
-    @patch("requests.Session")
-    def test_provider_batch_operations(self, mock_session_class):
-        """Test batch operations."""
-        mock_session = Mock()
-        mock_response = Mock()
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.json.return_value = {"status": "ok"}
-        mock_response.text = "ok"
-        mock_session.post.return_value = mock_response
-        mock_session.get.return_value = mock_response
-        mock_session_class.return_value = mock_session
-
         config = IOConfig(
-            mode=IOMode.WRITE, format="json", source="http://api.test.com/batch", batch_size=2
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/data"
         )
 
         provider = SyncHTTPProvider(config)
 
-        # Test batch_write
-        data = [{"id": i} for i in range(5)]
-        batch_size = 2
-        batches = [data[i : i + batch_size] for i in range(0, len(data), batch_size)]
+        assert provider.read() == "Plain text response"
 
-        provider.batch_write(iter(batches))
+    def test_provider_write(self, scripted_http_server):
+        """Test writing data to HTTP endpoint."""
+        scripted_http_server.answer("POST", "/data", status=201)
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/data"
+        )
 
-        # Should have made 3 POST calls (5 items / batch_size 2)
-        assert mock_session.post.call_count == 3
+        provider = SyncHTTPProvider(config)
+        provider.write({"key": "value"})
 
-        # Test batch_read
-        # Mock paginated responses
-        mock_responses = [
-            Mock(
-                headers={"content-type": "application/json"},
-                json=Mock(return_value=[{"id": 0}, {"id": 1}]),
-            ),
-            Mock(
-                headers={"content-type": "application/json"},
-                json=Mock(return_value=[{"id": 2}, {"id": 3}]),
-            ),
-            Mock(headers={"content-type": "application/json"}, json=Mock(return_value=[])),
+        (sent,) = scripted_http_server.requests_to("/data", "POST")
+        assert sent.json() == {"key": "value"}
+
+    def test_provider_stream_read(self, scripted_http_server):
+        """Test streaming read from HTTP endpoint; blank lines are skipped."""
+        scripted_http_server.answer(
+            "GET",
+            "/stream",
+            chunks=[
+                '{"id": 1, "value": "test1"}\n',
+                '{"id": 2, "value": "test2"}\n\n',
+                '{"id": 3, "value": "test3"}\n',
+            ],
+        )
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/stream"
+        )
+
+        provider = SyncHTTPProvider(config)
+        results = list(provider.stream_read())
+
+        assert results == [
+            {"id": 1, "value": "test1"},
+            {"id": 2, "value": "test2"},
+            {"id": 3, "value": "test3"},
         ]
-        for resp in mock_responses:
-            resp.raise_for_status = Mock()
-        mock_session.get.side_effect = mock_responses
+
+    def test_provider_stream_read_text(self, scripted_http_server):
+        """Test streaming non-JSON text from HTTP endpoint."""
+        scripted_http_server.answer(
+            "GET", "/stream", chunks=["plain text line 1\n", "plain text line 2\n"]
+        )
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/stream"
+        )
+
+        provider = SyncHTTPProvider(config)
+
+        assert list(provider.stream_read()) == ["plain text line 1", "plain text line 2"]
+
+    def test_provider_stream_write(self, scripted_http_server):
+        """Test streaming write to HTTP endpoint: one POST per item."""
+        scripted_http_server.answer("POST", "/stream")
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=scripted_http_server.url + "/stream"
+        )
+
+        provider = SyncHTTPProvider(config)
+        provider.stream_write({"id": i, "value": f"value{i}"} for i in range(3))
+
+        sent = scripted_http_server.requests_to("/stream", "POST")
+        assert [r.json() for r in sent] == [{"id": i, "value": f"value{i}"} for i in range(3)]
+
+    def test_provider_batch_operations(self, scripted_http_server):
+        """Batches are written one POST each, and read page by page until empty."""
+        server = scripted_http_server
+        server.answer("POST", "/batch")
+        server.answer("GET", "/batch?page=0&limit=2", json=[{"id": 0}, {"id": 1}])
+        server.answer("GET", "/batch?page=1&limit=2", json=[{"id": 2}, {"id": 3}])
+        server.answer("GET", "/batch?page=2&limit=2", json=[])
+        config = IOConfig(
+            mode=IOMode.WRITE, format="json", source=server.url + "/batch", batch_size=2
+        )
+        provider = SyncHTTPProvider(config)
+
+        data = [{"id": i} for i in range(5)]
+        provider.batch_write(iter([data[i : i + 2] for i in range(0, len(data), 2)]))
+
+        sent = server.requests_to("/batch", "POST")
+        assert [r.json() for r in sent] == [data[0:2], data[2:4], data[4:5]]
 
         results = list(provider.batch_read(batch_size=2))
-        assert len(results) == 2  # Two batches before empty response
+
+        assert results == [[{"id": 0}, {"id": 1}], [{"id": 2}, {"id": 3}]]
+        pages = [r.query["page"] for r in server.requests_to("/batch", "GET")]
+        assert pages == [["0"], ["1"], ["2"]]
 
 
 class TestProviderCreation:
@@ -572,32 +548,23 @@ class TestErrorHandling:
 
         provider.close()
 
-    @patch("requests.Session")
-    def test_http_provider_connection_error(self, mock_session_class):
-        """Test HTTP provider with connection error."""
-        mock_session = Mock()
-        mock_session.get.side_effect = Exception("Connection refused")
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com")
+    def test_http_provider_connection_error(self):
+        """A server that is not there raises the client's connection error."""
+        config = IOConfig(
+            mode=IOMode.READ, format="json", source=f"http://127.0.0.1:{_closed_port()}/"
+        )
 
         provider = SyncHTTPProvider(config)
 
-        with pytest.raises(Exception, match="Connection refused"):
+        with pytest.raises(requests.ConnectionError):
             provider.read()
 
-    @patch("requests.Session")
-    def test_http_provider_status_error(self, mock_session_class):
-        """Test HTTP provider with HTTP error status."""
-        mock_session = Mock()
-        mock_response = Mock()
-        mock_response.raise_for_status.side_effect = Exception("404 Not Found")
-        mock_session.get.return_value = mock_response
-        mock_session_class.return_value = mock_session
-
-        config = IOConfig(mode=IOMode.READ, format="json", source="http://api.test.com")
+    def test_http_provider_status_error(self, scripted_http_server):
+        """An error status is raised."""
+        scripted_http_server.answer("GET", "/", status=404)
+        config = IOConfig(mode=IOMode.READ, format="json", source=scripted_http_server.url + "/")
 
         provider = SyncHTTPProvider(config)
 
-        with pytest.raises(Exception, match="404 Not Found"):
+        with pytest.raises(requests.HTTPError, match="404"):
             provider.read()

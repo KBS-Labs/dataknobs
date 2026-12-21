@@ -7,15 +7,13 @@ from __future__ import annotations
 
 import json
 import socket
-import threading
 import time
-from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.error import HTTPError
 
 import pytest
 
+from dataknobs_common.testing import ScriptedHTTPServer
 from dataknobs_fsm.functions.base import ResourceError
 from dataknobs_fsm.resources.base import ResourceHealth, ResourceStatus
 from dataknobs_fsm.resources.http import HTTPServiceResource, HTTPSession
@@ -24,59 +22,22 @@ from dataknobs_fsm.resources.http import HTTPServiceResource, HTTPSession
 _SERVER_WORDS = "upstream svc:hunter2@db.internal"
 
 
-class _Server(ThreadingHTTPServer):
-    """Answers each request with the next scripted status, then 200."""
-
-    def __init__(self) -> None:
-        super().__init__(("127.0.0.1", 0), _Handler)
-        self.statuses: list[int] = []
-        self.requests: list[dict[str, Any]] = []
-
-    @property
-    def url(self) -> str:
-        return f"http://127.0.0.1:{self.server_port}"
+@pytest.fixture
+def server(scripted_http_server: ScriptedHTTPServer) -> ScriptedHTTPServer:
+    """Answers ``{"ok": true}`` to everything, and ``not json`` at ``/text``."""
+    scripted_http_server.answer("*", "*", body=b'{"ok": true}')
+    scripted_http_server.answer("*", "/text", body=b"not json")
+    return scripted_http_server
 
 
-class _Handler(BaseHTTPRequestHandler):
-    server: _Server
-
-    def _answer(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        self.server.requests.append(
-            {
-                "method": self.command,
-                "path": self.path,
-                "headers": dict(self.headers),
-                "body": self.rfile.read(length),
-            }
-        )
-        status = self.server.statuses.pop(0) if self.server.statuses else 200
-        body = b"not json" if self.path == "/text" else b'{"ok": true}'
-        self.send_response(status, None if status == 200 else _SERVER_WORDS)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
-
-    do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = _answer  # noqa: N815
-
-    def log_message(self, format: str, *args: Any) -> None:
-        pass
+def _refuse(server: ScriptedHTTPServer, *statuses: int) -> None:
+    """Answer the next requests with ``statuses``, in the words a server chose."""
+    for status in statuses:
+        server.answer("*", "*", status=status, reason=_SERVER_WORDS, body=b'{"ok": true}', times=1)
 
 
 @pytest.fixture
-def server() -> Iterator[_Server]:
-    running = _Server()
-    thread = threading.Thread(target=running.serve_forever, args=(0.01,), daemon=True)
-    thread.start()
-    yield running
-    running.shutdown()
-    running.server_close()
-    thread.join()
-
-
-@pytest.fixture
-def api(server: _Server) -> HTTPServiceResource:
+def api(server: ScriptedHTTPServer) -> HTTPServiceResource:
     return HTTPServiceResource("orders_api", server.url)
 
 
@@ -97,19 +58,19 @@ class TestRequests:
 
         assert response["status"] == 200
         assert response["body"] == {"ok": True}
-        assert (server.requests[0]["method"], server.requests[0]["path"]) == (
+        assert (server.requests[0].method, server.requests[0].path) == (
             method.upper(),
             "/orders",
         )
 
     def test_a_dict_is_sent_as_json(self, api, server):
         api.post("/orders", {"id": 1})
-        assert json.loads(server.requests[0]["body"]) == {"id": 1}
-        assert server.requests[0]["headers"]["Content-Type"] == "application/json"
+        assert json.loads(server.requests[0].body) == {"id": 1}
+        assert server.requests[0].headers["Content-Type"] == "application/json"
 
     def test_bytes_are_sent_as_they_are(self, api, server):
         api.put("/orders", b"raw")
-        assert server.requests[0]["body"] == b"raw"
+        assert server.requests[0].body == b"raw"
 
     def test_a_body_that_is_not_json_is_returned_as_bytes(self, api):
         assert api.get("/text")["body"] == b"not json"
@@ -117,7 +78,7 @@ class TestRequests:
     def test_headers_for_one_request_are_added_to_the_sessions(self, server):
         api = HTTPServiceResource("a", server.url, headers={"X-Base": "b"})
         api.get("/", headers={"X-One": "o"})
-        sent = server.requests[0]["headers"]
+        sent = server.requests[0].headers
         assert (sent["X-Base"], sent["X-One"]) == ("b", "o")
 
     @pytest.mark.parametrize(
@@ -136,11 +97,11 @@ class TestRequests:
     )
     def test_auth_is_sent(self, server, auth, header, value):
         HTTPServiceResource("a", server.url, auth=auth).get("/")
-        assert server.requests[0]["headers"].get(header) == value
+        assert server.requests[0].headers.get(header) == value
 
     def test_no_auth_sends_none(self, api, server):
         api.get("/")
-        assert "Authorization" not in server.requests[0]["headers"]
+        assert "Authorization" not in server.requests[0].headers
 
     def test_auth_is_not_written_into_the_callers_headers(self, server):
         """Two resources given one dict must not send each other's credential."""
@@ -149,8 +110,8 @@ class TestRequests:
         HTTPServiceResource("b", server.url, headers=shared).get("/")
 
         assert shared == {"X-Base": "b"}
-        assert "Authorization" not in server.requests[0]["headers"]
-        assert server.requests[0]["headers"]["X-Base"] == "b"
+        assert "Authorization" not in server.requests[0].headers
+        assert server.requests[0].headers["X-Base"] == "b"
 
 
 class TestSessions:
@@ -186,7 +147,7 @@ class TestSessions:
 
 class TestFailures:
     def test_a_client_error_is_not_retried_and_says_the_standard_phrase(self, api, server):
-        server.statuses = [404]
+        _refuse(server, 404)
         with pytest.raises(ResourceError) as excinfo:
             api.get("/orders/9", session=_session(api))
 
@@ -196,17 +157,17 @@ class TestFailures:
         assert len(server.requests) == 1
 
     def test_a_code_with_no_standard_phrase_is_given_alone(self, api, server):
-        server.statuses = [499]
+        _refuse(server, 499)
         with pytest.raises(ResourceError, match=r"^HTTP 499$"):
             api.get("/", session=_session(api))
 
     def test_a_server_error_is_retried(self, api, server):
-        server.statuses = [503, 503]
+        _refuse(server, 503, 503)
         assert api.get("/", session=_session(api))["status"] == 200
         assert len(server.requests) == 3
 
     def test_a_server_error_that_lasts_names_its_status(self, api, server):
-        server.statuses = [503] * 3
+        _refuse(server, *[503] * 3)
         with pytest.raises(ResourceError) as excinfo:
             api.get("/", session=_session(api))
 
@@ -239,7 +200,7 @@ class TestFailures:
         ],
     )
     def test_a_credential_in_the_path_is_not_in_the_operation(self, api, server, path, operation):
-        server.statuses = [404]
+        _refuse(server, 404)
         with pytest.raises(ResourceError) as excinfo:
             api.get(path, session=_session(api, max_retries=1))
         assert excinfo.value.operation == operation
@@ -262,7 +223,7 @@ class TestFailures:
             answered.append(error)
 
         monkeypatch.setattr(HTTPError, "__init__", record)
-        server.statuses = [503, 503]
+        _refuse(server, 503, 503)
         with pytest.raises(ResourceError) as excinfo:
             api.get("/", session=_session(api, max_retries=2))
 
@@ -278,9 +239,9 @@ class TestFailures:
 
 
 class TestCircuit:
-    def _opened(self, api: HTTPServiceResource, server: _Server) -> HTTPSession:
+    def _opened(self, api: HTTPServiceResource, server: ScriptedHTTPServer) -> HTTPSession:
         session = _session(api)
-        server.statuses = [404] * session.failure_threshold
+        _refuse(server, *[404] * session.failure_threshold)
         for _ in range(session.failure_threshold):
             with pytest.raises(ResourceError, match="HTTP 404"):
                 api.get("/", session=session)
@@ -309,7 +270,7 @@ class TestCircuit:
     def test_a_failure_after_the_wait_opens_it_again(self, api, server):
         session = self._opened(api, server)
         session.last_failure_time = time.time() - session.circuit_half_open_after - 1
-        server.statuses = [404]
+        _refuse(server, 404)
 
         with pytest.raises(ResourceError, match="HTTP 404"):
             api.get("/", session=session)
