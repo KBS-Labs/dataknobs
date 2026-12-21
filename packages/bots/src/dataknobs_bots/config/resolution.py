@@ -346,9 +346,10 @@ class BotResourceResolver:
     ) -> Any:
         """Resolve a provider, and initialize it unless it already is.
 
-        A provider's ``initialize()`` opens a new client each time it is
-        called, so calling it on a cached provider would leave the client in
-        use open and unreachable.
+        An ``AsyncLLMProvider`` started on the running loop ignores a second
+        ``initialize()``, but a provider that overrides ``initialize()`` opens
+        a new client each time it is called, so calling it on a cached one
+        would leave the client in use open and unreachable.
         """
         provider = self._resolver.resolve(resource_type, name, use_cache=use_cache, **overrides)
         async with self._start_of(provider):

@@ -261,7 +261,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left as it is, and a caller arriving during a start waits for it. The client
   is also closed as its event loop shuts down, so a provider used under one
   `asyncio.run()` call and then another no longer leaks the first client.
-  `CachingEmbedProvider` behaves the same.
+  `CachingEmbedProvider` behaves the same. `close()` during a start waits for
+  it and closes what it opened. A provider whose loop was closed without
+  shutting down reports `is_initialized` false, since its client can no longer
+  be used, so `CachingEmbedProvider` starts the provider it wraps again rather
+  than reusing that client.
 
 - **`LLMWorkflow.close()` closes every provider.** One whose `close()` raised
   left every later one open. Each is now closed, the first error is raised

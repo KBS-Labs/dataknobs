@@ -25,6 +25,7 @@ import pytest
 from dataknobs_common.exceptions import ConcurrencyError
 from dataknobs_llm.llm.base import AsyncLLMProvider, LLMConfig
 from dataknobs_llm.llm.providers import create_llm_provider
+from dataknobs_llm.llm.providers.caching import CachingEmbedProvider, MemoryEmbeddingCache
 from dataknobs_llm.llm.providers.echo import EchoProvider
 
 # Each builds its client without reaching a server: port 9 refuses at once,
@@ -129,6 +130,56 @@ def test_a_client_is_closed_as_its_event_loop_shuts_down(no_unclosed_sessions: N
     assert _is_closed(second)
 
 
+class _OpensSlowly(EchoProvider):
+    """Opens its client only once told to, so a close can arrive meanwhile."""
+
+    def __init__(self) -> None:
+        super().__init__(LLMConfig(provider="echo", model="m"))
+        self.opening = asyncio.Event()
+        self.may_open = asyncio.Event()
+        self.open_clients = 0
+
+    async def _open_client(self) -> None:
+        self.opening.set()
+        await self.may_open.wait()
+        self.open_clients += 1
+
+    async def _close_client(self) -> None:
+        self.open_clients -= 1
+
+
+async def test_a_provider_closed_while_it_starts_is_left_closed() -> None:
+    provider = _OpensSlowly()
+    starting = asyncio.ensure_future(provider.initialize())
+    await provider.opening.wait()
+
+    closing = asyncio.ensure_future(provider.close())
+    await asyncio.sleep(0)
+    provider.may_open.set()
+    await asyncio.gather(starting, closing)
+
+    assert provider.open_clients == 0, "the client the start opened was left open"
+    assert not provider.is_initialized
+
+
+def test_a_wrapper_restarts_the_provider_it_wraps_after_their_loop_closed() -> None:
+    inner = EchoProvider(LLMConfig(provider="echo", model="m"))
+    wrapper = CachingEmbedProvider(inner, MemoryEmbeddingCache())
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(wrapper.initialize())
+    finally:
+        loop.close()
+
+    async def start_again() -> None:
+        await wrapper.initialize()
+        await wrapper.close()
+
+    asyncio.run(start_again())
+    assert inner.init_count == 2, "the wrapper kept a client on a closed loop"
+    assert inner.close_count == 1
+
+
 def test_closing_a_provider_stops_it_closing_again_as_its_loop_ends() -> None:
     provider = EchoProvider(LLMConfig(provider="echo", model="m"))
 
@@ -149,6 +200,7 @@ def test_a_client_on_a_loop_closed_without_shutting_down_is_dropped(
         loop.run_until_complete(provider.initialize())
     finally:
         loop.close()
+    assert not provider.is_initialized, "its client cannot be used on any loop"
 
     async def start_again() -> None:
         await provider.initialize()

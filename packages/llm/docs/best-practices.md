@@ -1320,9 +1320,13 @@ An async provider's client belongs to the event loop it was opened on, and
   each of them gets its error, and the next call starts again.
 - The client is closed by `close()`, or as its event loop shuts down
   (`asyncio.run()` and pytest-asyncio both shut their loops down). The provider
-  can then be started on the next loop.
-- A client whose loop was closed without shutting down cannot be closed. The
-  next start drops it, logs a warning, and opens a new one.
+  can then be started on the next loop. Until one of those, the loop holds the
+  provider, so one that is started and never closed lives as long as its loop.
+- `close()` during a start on the same loop waits for that start, then closes
+  what it opened.
+- A client whose loop was closed without shutting down cannot be closed.
+  `is_initialized` is then false, and the next start drops the client, logs a
+  warning, and opens a new one.
 - A provider whose client is open on another loop that is still running, in
   another thread, refuses to start with `ConcurrencyError`. A provider holds
   one client, so it serves one loop at a time.
@@ -1345,6 +1349,8 @@ When subclassing `AsyncLLMProvider`, open the client in `_open_client()` and clo
 
 ```python
 class MyProvider(AsyncLLMProvider):
+    _client: httpx.AsyncClient | None = None  # closing before a start is allowed
+
     async def _open_client(self) -> None:
         """Open the httpx client."""
         self._client = httpx.AsyncClient(timeout=30.0)
@@ -1353,6 +1359,7 @@ class MyProvider(AsyncLLMProvider):
         """Close the httpx client."""
         if self._client is not None:
             await self._client.aclose()
+            self._client = None
 ```
 
 `_open_client()` is called once per event loop, as described under

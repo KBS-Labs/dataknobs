@@ -3424,6 +3424,17 @@ class AsyncLLMProvider(LLMProvider, ConfigOverrideMixin):
     _starting: asyncio.Task[None] | None = None
     _shutdown: LoopShutdownHook | None = None
 
+    @property
+    def is_initialized(self) -> bool:
+        """Whether the provider is started, on a loop that has not closed.
+
+        A client whose loop was closed without shutting down can no longer
+        be used, so a provider holding one is not started: the next
+        :meth:`initialize` opens another.
+        """
+        loop = self._client_loop
+        return self._is_initialized and (loop is None or not loop.is_closed())
+
     @abstractmethod
     async def complete(
         self,
@@ -3998,11 +4009,28 @@ class AsyncLLMProvider(LLMProvider, ConfigOverrideMixin):
         """Close provider, cancelling in-flight requests.
 
         Safe to call multiple times (idempotent). Cancels any tracked
-        in-flight requests before closing the underlying HTTP client.
+        in-flight requests before closing the underlying HTTP client. A
+        start under way on this loop is let finish first, so the client it
+        opens is closed here rather than left open after this returns.
         """
         if self._is_closing:
             return
         self._is_closing = True
+
+        starting = self._starting
+        if (
+            starting is not None
+            and starting is not asyncio.current_task()  # closed by its own start
+            and starting.get_loop() is asyncio.get_running_loop()
+        ):
+            # Waited for, not cancelled: its callers get the start's outcome,
+            # and nothing is left half-open. ``wait`` does not cancel it if
+            # this caller is cancelled.
+            try:
+                await asyncio.wait({starting})
+            except BaseException:
+                self._is_closing = False
+                raise
 
         # Cancel in-flight requests
         if self._in_flight:
