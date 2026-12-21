@@ -337,8 +337,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- **`pytest-mock` from the `dev` extra.** No test uses it, and the repository's
-  tests do not mock (ruff bans `unittest.mock`); a consumer who used it through
+- **`pytest-mock` from the `dev` extra.** No test uses it, and ruff bans
+  `unittest.mock` in the repository's tests; a consumer who used it through
   `dataknobs-fsm[dev]` installs it directly.
 
 - **BREAKING: the `stream_optimized` strategy.** It preferred arcs that support

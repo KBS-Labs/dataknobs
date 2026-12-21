@@ -87,7 +87,7 @@ async def test_connect_releases_holder_when_index_setup_fails(es_config):
     baseline = _client_manager.get_pool_count()
     db = AsyncElasticsearchDatabase({**es_config, "settings": {"number_of_shards": 0}})
 
-    with pytest.raises(BadRequestError):
+    with pytest.raises(BadRequestError, match="number_of_shards"):
         await db.connect()
 
     # The failed connect must not leak a holder slot.

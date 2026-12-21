@@ -1,4 +1,8 @@
-"""Test S3 backend configuration integration."""
+"""Test S3 backend configuration integration.
+
+These build databases from configuration and never connect, so they need no
+S3: the backend makes its client in ``connect()``, not on construction.
+"""
 
 import os
 import pytest

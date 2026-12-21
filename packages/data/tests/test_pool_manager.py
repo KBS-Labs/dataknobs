@@ -837,6 +837,19 @@ class TestAsyncpgHelpers:
             await pool.close()
 
     @pytest.mark.asyncio
+    async def test_create_asyncpg_pool_applies_the_command_timeout(self, postgres_config):
+        """A query outlasting the config's command_timeout is cut off by the pool."""
+        config = PostgresPoolConfig.from_dict({**postgres_config, "command_timeout": 0.2})
+
+        pool = await create_asyncpg_pool(config)
+        try:
+            async with pool.acquire() as conn:
+                with pytest.raises(TimeoutError):
+                    await conn.fetchval("SELECT pg_sleep(5)")
+        finally:
+            await pool.close()
+
+    @pytest.mark.asyncio
     async def test_validate_asyncpg_pool(self, postgres_config):
         """A working pool validates; a closed one is refused."""
         import asyncpg
