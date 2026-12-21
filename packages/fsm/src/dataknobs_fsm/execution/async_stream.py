@@ -48,6 +48,8 @@ class AsyncStreamExecutor:
         stream_config: StreamConfig | None = None,
         enable_backpressure: bool = True,
         progress_callback: Union[Callable, None] = None,
+        *,
+        clock: Callable[[], float] = time.time,
     ):
         """Initialize async stream executor.
 
@@ -56,11 +58,16 @@ class AsyncStreamExecutor:
             stream_config: Stream configuration.
             enable_backpressure: Enable backpressure handling.
             progress_callback: Callback for progress updates.
+            clock: What "now" is read from, in seconds: each stream's
+                :class:`StreamProgress` takes it, so the chunk stamps and the
+                result's ``duration`` and ``throughput`` are all its readings.
+                ``time.time`` unless given.
         """
         self.fsm = fsm
         self.stream_config = stream_config or StreamConfig()
         self.enable_backpressure = enable_backpressure
         self.progress_callback = progress_callback
+        self._clock = clock
 
         # Create execution engine. Use the async engine (the same one
         # AsyncBatchExecutor drives) so streaming shares one functional code
@@ -92,8 +99,7 @@ class AsyncStreamExecutor:
         Returns:
             Stream processing result.
         """
-        progress = StreamProgress()
-        start_time = time.time()
+        progress = StreamProgress(clock=self._clock)
 
         # Create base context
         # Use SINGLE mode since we process items individually
@@ -155,7 +161,7 @@ class AsyncStreamExecutor:
                 await source.aclose()
 
         # Calculate final statistics
-        duration = time.time() - start_time
+        duration = progress.elapsed_time
         return AsyncStreamResult(
             total_processed=progress.records_processed,
             successful=progress.records_processed - len(progress.errors),

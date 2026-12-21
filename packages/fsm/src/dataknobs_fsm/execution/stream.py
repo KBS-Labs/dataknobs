@@ -53,9 +53,9 @@ class StreamProgress:
 
     Attributes:
         clock: What "now" is read from, in seconds. ``time.time`` unless
-            given; ``start_time`` and ``last_chunk_time`` default to its
-            reading at construction, and ``elapsed_time`` and both rates
-            are measured against it.
+            given; ``start_time`` defaults to its reading at construction
+            and ``last_chunk_time`` to ``start_time``, and ``elapsed_time``
+            and both rates are measured against it.
     """
 
     chunks_processed: int = 0
@@ -117,6 +117,7 @@ class StreamExecutor:
         *,
         bridge: SyncLoopBridge | None = None,
         timeout: float | None = None,
+        clock: Callable[[], float] = time.time,
     ):
         """Initialize stream executor.
 
@@ -144,6 +145,10 @@ class StreamExecutor:
                 rather than destroying it mid-flight. See
                 :func:`~dataknobs_common.bridged_operation`. ``None`` (the
                 default) waits for as long as the stream takes.
+            clock: What "now" is read from, in seconds: each operation's
+                :class:`StreamProgress` takes it, so the chunk stamps, the
+                rates and the reported ``duration`` are all its readings.
+                ``time.time`` unless given.
         """
         self.fsm = fsm
         self.stream_config = stream_config or StreamConfig()
@@ -151,6 +156,7 @@ class StreamExecutor:
         self.progress_callback = progress_callback
         self._bridge = bridge
         self._timeout = timeout
+        self._clock = clock
 
         # The single async execution engine; sync stream entry points drive it
         # through an async→sync bridge scoped to the operation, so a discarded
@@ -187,7 +193,7 @@ class StreamExecutor:
                 way out.
         """
         # Create progress tracker
-        progress = StreamProgress()
+        progress = StreamProgress(clock=self._clock)
 
         # Create base context
         if context_template is None:

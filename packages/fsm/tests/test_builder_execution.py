@@ -195,9 +195,11 @@ class TestFSMExecute:
 
         The FSM's constructor and config both refuse a strategy that is not
         one, so the attribute is reassigned afterwards: the engine is then
-        built from it for real, and refuses it. Context creation has no
-        failure of its own to provoke (it only stores its arguments), so this
-        is the one path into the report.
+        built from it for real, and refuses it. Preparing the context has no
+        failure of its own to provoke in any data mode: it stores its
+        arguments, wraps batch input in a list, and queues stream input on a
+        fresh queue whose overflow is returned as ``False`` rather than raised.
+        So this is the one path into the report.
         """
         fsm_instance.execution_strategy = "no_such_strategy"
 

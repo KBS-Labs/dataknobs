@@ -1,5 +1,6 @@
 """Tests for stream execution module."""
 
+from dataknobs_fsm.execution.async_stream import AsyncStreamExecutor
 from dataknobs_fsm.execution.stream import StreamExecutor, StreamPipeline, StreamProgress
 from dataknobs_fsm.core.fsm import FSM
 from dataknobs_fsm.core.network import StateNetwork
@@ -280,6 +281,42 @@ class TestStreamExecutor:
             {"chunks": 1, "records": 2},
             {"chunks": 2, "records": 4},
         ]
+
+    def test_times_come_from_the_executors_clock(self, simple_fsm):
+        """Each chunk is stamped from the given clock, and the duration measured on it."""
+        clock = SteppedClock(1000.0)
+        stamps = []
+
+        def progress_callback(progress):
+            stamps.append(progress.last_chunk_time)
+            clock.now += 10.0
+
+        executor = StreamExecutor(fsm=simple_fsm, progress_callback=progress_callback, clock=clock)
+
+        result = executor.execute_stream(
+            StreamPipeline(source=MemoryStreamSource(_records(1, 2, 3, 4), chunk_size=2))
+        )
+
+        assert stamps == [1000.0, 1010.0]
+        assert result["duration"] == 20.0
+
+    @pytest.mark.asyncio
+    async def test_async_duration_comes_from_the_executors_clock(self, simple_fsm):
+        """The async executor measures its duration on the given clock too."""
+        clock = SteppedClock(1000.0)
+
+        def progress_callback(progress):
+            clock.now += 10.0
+
+        executor = AsyncStreamExecutor(
+            fsm=simple_fsm, progress_callback=progress_callback, clock=clock
+        )
+
+        result = await executor.execute_stream(source=_records(1, 2, 3, 4), chunk_size=2)
+
+        assert result.total_processed == 4
+        assert result.duration == 20.0
+        assert result.throughput == 0.2
 
     def test_should_apply_backpressure_disabled(self, simple_fsm):
         """Test backpressure check when disabled."""

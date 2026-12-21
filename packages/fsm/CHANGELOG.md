@@ -13,10 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the event loop, one at a time, rather than on worker threads. The default is
   unchanged.
 - **`StreamProgress(clock=...)`** takes what "now" is read from, `time.time`
-  unless given. `start_time` and `last_chunk_time` default to its reading at
-  construction, `elapsed_time` and both rates are measured against it, and both
-  stream executors stamp each chunk from it, so a caller with its own clock gets
-  readings from that clock alone.
+  unless given. `start_time` defaults to its reading at construction and
+  `last_chunk_time` to `start_time`, and `elapsed_time` and both rates are
+  measured against it. `StreamExecutor` and `AsyncStreamExecutor` take the same
+  keyword-only `clock` and hand it to their progress, so the chunk stamps and the
+  reported `duration` and `throughput` are all its readings; the async result's
+  `duration` is now `elapsed_time`, as the sync one's already was.
 - **`config.schema.ResourceConfig.to_runtime()`** converts a resource as a
   configuration document declares it into `functions.base.ResourceConfig`, the
   runtime type a state actually holds. `config` becomes `connection_params`,
