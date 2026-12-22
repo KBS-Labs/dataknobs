@@ -1365,10 +1365,10 @@ class OllamaProvider(ProfileDetectionMixin, AsyncLLMProvider):
                     logger.debug("Ollama /api/show failed for %s: %s", name, exc)
             return entry
 
-        entries: list[dict[str, Any]]
-        self._server_version, entries = await asyncio.gather(
+        answers: tuple[str | None, list[dict[str, Any]]] = await asyncio.gather(
             self._read_server_version(), asyncio.gather(*(_enrich(name) for name in listed))
         )
+        self._server_version, entries = answers
         return entries
 
     async def _read_server_version(self) -> str | None:

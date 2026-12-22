@@ -404,11 +404,10 @@ class HuggingFaceProvider(ProfileDetectionMixin, AsyncLLMProvider):
         payload = {"inputs": texts}
 
         await self._check_route()
-        embeddings: List[List[float]]
         try:
             async with self._session.post(url, json=payload) as response:
                 await raise_for_status_with_body(response)
-                embeddings = await response.json()
+                embeddings: List[List[float]] = await response.json()
         except Exception as exc:
             self._raise_translated(exc)
 

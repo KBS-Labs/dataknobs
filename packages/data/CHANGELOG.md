@@ -3000,6 +3000,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by rebuilding a `VectorField` by hand, so the loss only showed on a direct
   `field.copy()`. The base is fixed and the hand-rolled branch is gone.
 
+- **`ChromaVectorStore.search_documents` declares that a hit may have no
+  document.** A row written by `add_vectors` has always come back with `None` in
+  the document position, while the return type promised `str`. The type is now
+  `str | None`; what is returned has not changed.
+
 ### Licensing
 
 - **Relicensed from MIT to Apache-2.0.** This version and every later version

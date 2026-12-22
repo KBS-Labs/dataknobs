@@ -1352,8 +1352,13 @@ class ChromaVectorStore(VectorStore[ChromaVectorStoreConfig]):
         filter: dict[str, Any] | None = None,
         include_metadata: bool = True,
         include_timestamps: bool = False,
-    ) -> list[tuple[str, float, str, dict[str, Any] | None]]:
+    ) -> list[tuple[str, float, str | None, dict[str, Any] | None]]:
         """Search using text query (uses Chroma's embedding).
+
+        Each row is ``(id, score, document, metadata)``. The document is
+        ``None`` for a row :meth:`add_vectors` wrote: it shares this
+        collection and is found by its vector, but no text was stored
+        with it.
 
         See :meth:`get_vectors` for what ``include_timestamps`` exposes
         and how a key collision is arbitrated. This method is Chroma's
@@ -1385,7 +1390,7 @@ class ChromaVectorStore(VectorStore[ChromaVectorStoreConfig]):
                 include=["documents", "metadatas", "distances"],
             )
 
-        def build_rows(results: Any) -> list[tuple[str, float, str, dict[str, Any] | None]]:
+        def build_rows(results: Any) -> list[tuple[str, float, str | None, dict[str, Any] | None]]:
             ids_groups = self._as_list(results.get("ids"))
             if not ids_groups:
                 return []
@@ -1399,7 +1404,7 @@ class ChromaVectorStore(VectorStore[ChromaVectorStoreConfig]):
             meta_groups = self._as_list(results.get("metadatas"))
             metadatas = self._as_list(meta_groups[0]) if meta_groups else [None] * len(ids)
 
-            rows: list[tuple[str, float, str, dict[str, Any] | None]] = []
+            rows: list[tuple[str, float, str | None, dict[str, Any] | None]] = []
             for id_val, distance, doc, raw_meta in zip(
                 ids, distances, documents, metadatas, strict=False
             ):

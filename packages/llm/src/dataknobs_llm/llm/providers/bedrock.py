@@ -1539,9 +1539,8 @@ class BedrockProvider(ProfileDetectionMixin, AsyncLLMProvider):
             "bedrock-runtime",
             **self._client_kwargs(read_timeout=self.config.timeout, model=model),
         ) as client:
-            vectors: list[list[float]]
             try:
-                vectors = await embed_fn(
+                vectors: list[list[float]] = await embed_fn(
                     client,
                     model,
                     text_list,
