@@ -1,37 +1,43 @@
 {
-  "timestamp": "2026-12-21T16:47:08Z",
+  "timestamp": "2026-12-22T00:20:21Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
-  "packages": "bots data fsm llm",
+  "packages": "bots common config data fsm legacy llm structures utils xization",
   "tested_packages": [
     "bots",
+    "common",
+    "config",
     "data",
     "fsm",
-    "llm"
+    "legacy",
+    "llm",
+    "structures",
+    "utils",
+    "xization"
   ],
-  "coverage_percent": 90.6,
+  "coverage_percent": 86.3,
   "package_hashes": {
     "bots": "52066085f1b387cd72f3c80b97dcd5b0d58a77484ea0cc9bbbd8001483b90da6",
     "common": "a0c7c12617cb97f1533452f3813a51e2131261c5e24af2fb346afaa5c30c103d",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
-    "data": "8043654d6ff87fac5737ccc28d8544fc3b1b1ded37de76fffb051d5df07b5bdf",
+    "data": "d6f551e1de4a6a0e1f4573a67f59b3eebead74972a84a9ce0baf0b7d74794399",
     "fsm": "dbfced46300dc6026da191a358128b2b593432148a3b7d0d52f93dc85fe15bcc",
     "legacy": "62c8bb7efa5e96033069ccb6f7e6a9d76c48a96d617983f2c15282d1ad89d32b",
-    "llm": "8f824efba7efa443e010b44aa50be890102e2747fe707129c89b42f8962830b3",
+    "llm": "f801b6be268c98a1a447a22b72df3cf0b20b5ff4b3da60058b80242c274c9d4c",
     "structures": "545ea57390dc2b94d696140966730e6841716893d67c1a3b87622b0709ed26ee",
     "utils": "717e2421eec51c7db8dcd2d0bf9d1c0848fa099dd10f45a6753c6baf349997b8",
     "xization": "cc1b1380f17894997a87f0c6525a0163ca13235d4de8f621a47208be19be1099",
     "_algorithm_version": 3
   },
   "workspace_hashes": {
-    "toolchain": "82f37e702b42f4e947585485893fad0fb6a6c5094170d6494011fe2784940060",
+    "toolchain": "39b0fa35f22b8ac2adb364860cb089e1888dc05a2eed9ace0cc6d07b0d44f54e",
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
     "workspace_tests": "2f7027e64190faf4e1563d0ad282af7d5ff2edd23e6282f7d5b3e112d61b3d31",
     "docs": "efe8a4496f83ead4ce4a42c00b74f29d5784075e5f98ae72ecdf3a5f8e789ecd"
   },
-  "total_seconds": 114,
+  "total_seconds": 129,
   "checks": {
     "workflow_lint": {
       "status": "pass",
@@ -49,44 +55,51 @@
       "status": "pass",
       "exit_code": 0,
       "tool": "quality-contract.py",
-      "duration_seconds": 2
+      "duration_seconds": 1
     },
     "validation": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 19
+      "duration_seconds": 25
     },
     "provisioning": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "quality-contract.py",
-      "duration_seconds": 1
+      "duration_seconds": 0
     },
     "unit_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 52,
-      "workspace_guards_seconds": 30,
+      "duration_seconds": 61,
+      "workspace_guards_seconds": 34,
       "suite_seconds": {
-        "bots": 22,
+        "bots": 23,
+        "common": 23,
+        "config": 6,
         "data": 47,
-        "fsm": 10,
-        "llm": 42
+        "fsm": 11,
+        "legacy": 2,
+        "llm": 41,
+        "structures": 2,
+        "utils": 3,
+        "xization": 3
       }
     },
     "integration_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 28,
+      "duration_seconds": 29,
       "suite_seconds": {
-        "bots": 10,
-        "data": 28,
-        "llm": 5
+        "bots": 8,
+        "data": 29,
+        "llm": 5,
+        "utils": 4
       }
     },
     "documentation": {
@@ -94,7 +107,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "mkdocs",
-      "duration_seconds": 37
+      "duration_seconds": 38
     },
     "documentation_versions": {
       "status": "pass",
@@ -108,7 +121,7 @@
       "exit_code": 0,
       "skipped": false,
       "tool": "docs-mirror-check.py",
-      "duration_seconds": 1
+      "duration_seconds": 0
     }
   }
 }

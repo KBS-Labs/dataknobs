@@ -85,6 +85,24 @@ async def test_add_documents_applies_the_configured_domain():  # type: ignore[no
         await _drop(store)
 
 
+async def test_search_documents_reports_no_document_for_a_vector_row() -> None:
+    """A row ``add_vectors`` wrote is found, with ``None`` for its document.
+
+    Both write paths share a collection, so a text query reaches rows no
+    text was ever stored for. The declared return type promised a ``str``
+    for every hit.
+    """
+    store = await _store()
+    try:
+        await store.add_documents(["a written document"], ids=["d1"])
+        await store.add_vectors([[1.0] * EF_DIMENSIONS], ids=["v1"])
+
+        hits = await store.search_documents("a written document", k=5)
+        assert {h[0]: h[2] for h in hits} == {"d1": "a written document", "v1": None}
+    finally:
+        await _drop(store)
+
+
 async def test_add_documents_does_not_cross_domains():  # type: ignore[no-untyped-def]
     """The default is a default, not an override.
 
