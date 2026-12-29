@@ -67,3 +67,13 @@ reason = "orjson.loads() use-after-free on a released memoryview; no fix through
 id = "GHSA-x24x-6cph-g679"  # PYSEC-2026-4406 / CVE-2026-120506
 ignoreUntil = 2027-01-25
 reason = "orjson.dumps() heap overflow closing nested arrays; no fix through 3.13.0; chromadb's HTTP code is unreachable here — see packages/data/pyproject.toml"
+
+# pillow: one advisory, last_affected=13.0.0 (the latest release); the fix is
+# merged upstream for 13.1.0. matplotlib (root dev group) is the only
+# dependency that requires pillow, and it never uses ImageMath; nothing in the
+# workspace imports PIL. Triage: pyproject.toml, the matplotlib entry.
+
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"  # CVE-2026-137940
+ignoreUntil = 2027-01-25
+reason = "pillow ImageMath divide/modulo overflow crashes the process; no fix through 13.0.0; ImageMath is unreachable here — see pyproject.toml, the matplotlib entry"

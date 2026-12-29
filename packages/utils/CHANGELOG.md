@@ -91,6 +91,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Bumped minimum `python3-nmap` requirement from `>=1.5.0` to `>=1.5.1`.
+  1.5.0 declares `sphinx` and `sphinx-rtd-theme` as runtime dependencies, so an
+  install at the floor carried a documentation toolchain, and with it a
+  `docutils` older than 0.23.1, affected by GHSA-c3cf-rq9c-2hg9 /
+  CVE-2026-144963 (CVSS 8.2, TeX injection through image URIs in the LaTeX
+  writer) and GHSA-v94f-35v7-v735 / CVE-2026-144966 (CVSS 6.1, XSS through
+  image alt text in the HTML writers). 1.5.1 requires only `simplejson`, so
+  none of those packages is installed. Neither flaw is reachable from this
+  package, which renders no reStructuredText. Surfaced by the floor-resolve
+  audit (`bin/audit-floor.sh`).
+
 - Bumped minimum `nltk` requirement from `>=3.10.2` to `>=3.10.4` to exclude
   versions affected by 17 advisories. 3.10.3 fixes sixteen (highest CVSS 9.8:
   PYSEC-2026-3749 / GHSA-m4rf-3fr8-xwx3): PYSEC-2026-3733, PYSEC-2026-3735,
