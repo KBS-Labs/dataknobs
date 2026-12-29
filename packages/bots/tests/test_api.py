@@ -844,8 +844,11 @@ class TestHttpExceptionsTheRouterRaises:
 
         assert response.status_code == 405
         assert response.json()["message"] == "Method Not Allowed"
-        # RFC 9110 15.5.6: a 405 MUST carry Allow.
-        assert response.headers["allow"] == "GET"
+        # RFC 9110 15.5.6: a 405 MUST carry Allow. Which methods a GET route
+        # answers is FastAPI's to say: from 0.170 it adds HEAD.
+        allowed = {method.strip() for method in response.headers["allow"].split(",")}
+        assert "GET" in allowed
+        assert "POST" not in allowed
 
     async def test_an_app_raised_http_exception_keeps_its_headers(self) -> None:
         from fastapi import HTTPException

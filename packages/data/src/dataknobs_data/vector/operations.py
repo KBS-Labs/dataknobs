@@ -27,7 +27,8 @@ def normalize_vector(vector: np.ndarray) -> np.ndarray:
     norm = np.linalg.norm(vector)
     if norm == 0:
         return vector
-    return vector / norm
+    normalized: np.ndarray = vector / norm
+    return normalized
 
 
 def compute_distance(
@@ -137,6 +138,7 @@ def batch_compute_distances(
     if len(vectors.shape) == 1:
         vectors = vectors.reshape(1, -1)
 
+    distances: np.ndarray
     if metric == DistanceMetric.COSINE:
         # Batch cosine similarity
         dots = np.dot(vectors, query_vector)
@@ -149,22 +151,24 @@ def batch_compute_distances(
         similarities[valid] = dots[valid] / (vector_norms[valid] * query_norm)
 
         # Convert to distances
-        return 1 - similarities
+        distances = 1 - similarities
 
     elif metric in (DistanceMetric.EUCLIDEAN, DistanceMetric.L2):
         # Batch Euclidean distance
-        return np.linalg.norm(vectors - query_vector, axis=1)
+        distances = np.linalg.norm(vectors - query_vector, axis=1)
 
     elif metric in (DistanceMetric.DOT_PRODUCT, DistanceMetric.INNER_PRODUCT):
         # Negative dot product for distance
-        return -np.dot(vectors, query_vector)
+        distances = -np.dot(vectors, query_vector)
 
     elif metric == DistanceMetric.L1:
         # Batch L1 distance
-        return np.sum(np.abs(vectors - query_vector), axis=1)
+        distances = np.sum(np.abs(vectors - query_vector), axis=1)
 
     else:
         raise ValueError(f"Unknown distance metric: {metric}")
+
+    return distances
 
 
 def validate_vector_dimensions(
