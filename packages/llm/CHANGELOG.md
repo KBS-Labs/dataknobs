@@ -932,18 +932,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by the floor-resolve audit (`bin/audit-floor.sh`).
 
 - Bumped minimum `transformers` requirement in the `embeddings` extra from
-  `>=5.5.0` to `>=5.10.0` to exclude versions affected by
-  GHSA-xrqw-3rrv-vx5w / CVE-2026-9856 (CVSS 7.1), an arbitrary file write via
-  path traversal in `PreTrainedTokenizerBase.save_pretrained()` and
-  `ProcessorMixin.save_pretrained()`: keys from the `chat_template` dict are
-  used directly as filenames, so a malicious Hub repository's
-  `tokenizer_config.json` can escape the save directory. Fixed in 5.10.0.
+  `>=5.5.0` to `>=5.25.0` to exclude versions affected by two advisories:
 
-  The flaw is not reachable from this package — `save_pretrained` is never
-  called here, and `transformers` enters only through the optional
-  `embeddings` extra — but the extra ships the dependency to consumers who do
-  call it, so the floor moves rather than the finding being accepted.
-  Surfaced by the floor resolve step in the `dependency-update` workflow.
+    - GHSA-p9cj-vqc4-6qf6 / CVE-2026-145808 (CVSS 8.7), fixed in 5.25.0. The
+      `transformers serve` command does not enforce its `force_model` pin in
+      the `/load_model` and `/v1/audio/transcriptions` handlers, so an
+      unauthenticated client can load arbitrary models, exhausting memory and,
+      with `trust_remote_code` enabled, running code from a repository it
+      chooses.
+    - GHSA-xrqw-3rrv-vx5w / CVE-2026-9856 (CVSS 7.1), fixed in 5.10.0. An
+      arbitrary file write via path traversal in
+      `PreTrainedTokenizerBase.save_pretrained()` and
+      `ProcessorMixin.save_pretrained()`: keys from the `chat_template` dict
+      are used directly as filenames, so a malicious Hub repository's
+      `tokenizer_config.json` can escape the save directory.
+
+  Neither is reachable from this package, which never imports `transformers`
+  or runs its server, but the `embeddings` extra ships the dependency to
+  consumers who may, so the floor moves rather than the findings being
+  accepted. `transformers` 5.25.0 requires `huggingface-hub>=2.4.0,<3.0`, so
+  an environment that pins `huggingface-hub` 1.x cannot install the extra.
+  Surfaced by the floor-resolve audit (`bin/audit-floor.sh`).
 
 - Bumped minimum `openai` requirement in the `openai` extra from `>=1.0.0` to
   `>=1.3.8`. No advisory affects `openai` itself; the floor moves because

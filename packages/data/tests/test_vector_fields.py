@@ -10,6 +10,7 @@ from dataknobs_data.vector import (
     VectorIndexConfig,
     VectorMetadata,
     VectorSearchResult,
+    batch_compute_distances,
     compute_distance,
     compute_similarity,
     normalize_vector,
@@ -448,6 +449,53 @@ class TestVectorOperations:
         # Dot product (negative for distance)
         dist = compute_distance(vec1, vec2, DistanceMetric.DOT_PRODUCT)
         assert np.isclose(dist, 0.0)
+
+    # Against the query [3, 4]: itself, an orthogonal vector, the zero vector,
+    # and the query doubled.
+    @pytest.mark.parametrize(
+        ("metric", "expected"),
+        [
+            (DistanceMetric.COSINE, [0.0, 1.0, 1.0, 0.0]),
+            (DistanceMetric.EUCLIDEAN, [0.0, 50**0.5, 5.0, 5.0]),
+            (DistanceMetric.L2, [0.0, 50**0.5, 5.0, 5.0]),
+            (DistanceMetric.DOT_PRODUCT, [-25.0, 0.0, 0.0, -50.0]),
+            (DistanceMetric.INNER_PRODUCT, [-25.0, 0.0, 0.0, -50.0]),
+            (DistanceMetric.L1, [0.0, 8.0, 7.0, 7.0]),
+        ],
+    )
+    def test_batch_compute_distances(self, metric, expected):
+        """One distance per row, each equal to what compute_distance returns."""
+        query = np.array([3.0, 4.0])
+        vectors = np.array([[3.0, 4.0], [4.0, -3.0], [0.0, 0.0], [6.0, 8.0]])
+
+        distances = batch_compute_distances(query, vectors, metric)
+
+        assert distances.shape == (4,)
+        assert np.allclose(distances, expected)
+        assert np.allclose(distances, [compute_distance(query, row, metric) for row in vectors])
+
+    @pytest.mark.parametrize("metric", list(DistanceMetric))
+    def test_batch_compute_distances_takes_a_single_vector(self, metric):
+        """A 1D ``vectors`` is one row, not one row per component."""
+        query = np.array([3.0, 4.0])
+        vector = np.array([4.0, -3.0])
+
+        distances = batch_compute_distances(query, vector, metric)
+
+        assert distances.shape == (1,)
+        assert np.isclose(distances[0], compute_distance(query, vector, metric))
+
+    def test_batch_compute_distances_with_a_zero_query(self):
+        """A zero query has no direction, so every cosine distance is 1."""
+        vectors = np.array([[3.0, 4.0], [0.0, 0.0]])
+
+        distances = batch_compute_distances(np.zeros(2), vectors, DistanceMetric.COSINE)
+
+        assert np.allclose(distances, [1.0, 1.0])
+
+    def test_batch_compute_distances_refuses_an_unknown_metric(self):
+        with pytest.raises(ValueError, match="Unknown distance metric"):
+            batch_compute_distances(np.zeros(2), np.zeros((1, 2)), "chebyshev")
 
     def test_compute_similarity(self):
         """Test similarity computation."""

@@ -46,7 +46,7 @@ dev = [
     "numpy>=1.24.0",
     "jupyter>=1.1.1",
     "ipywidgets>=8.1.5",
-    "matplotlib>=3.10.1",
+    "matplotlib>=3.10.1",  # Accepted in osv-scanner.toml, for the transitive pillow (matplotlib is the only dependency that requires it): GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940 (CVSS 5.7, ImageMath divide or modulo of INT32_MIN by -1 raises SIGFPE and crashes the process) affects every release through 13.0.0, the latest; the fix is merged upstream for 13.1.0. It needs a caller running an ImageMath divide or modulo on an untrusted mode-I image; nothing in this workspace imports PIL, and matplotlib never uses ImageMath. Dev group only, so no consumer installs it from here. When 13.1.0 ships, add a pillow>=13.1.0 floor and delete the acceptance
     "mkdocs>=1.5.0",
     "mkdocs-material>=9.7.7",  # GHSA-xvg9-69gf-fjrf / CVE-2026-73295 (CVSS 5.4, DOM XSS in the optional search.suggest feature via a crafted ?q= URL parameter, affecting 7.2.0-9.7.6) fixed in 9.7.7 — reachable rather than theoretical: search.suggest is enabled in mkdocs.yml
     "markdown>=3.8.1",  # GHSA-5wmx-573v-2qwq (XSS, CVSS 7.5) fixed in 3.8.1 — transitive via mkdocs-material; its own constraint `markdown~=3.2` permits the vulnerable version, so explicit floor required
