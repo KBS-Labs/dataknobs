@@ -1,9 +1,9 @@
 {
-  "timestamp": "2026-12-29T00:11:00Z",
+  "timestamp": "2026-12-30T23:49:32Z",
   "overall_status": "PASS",
-  "run_mode": "all",
+  "run_mode": "pr",
   "environment": "host",
-  "packages": "all",
+  "packages": "bots common config data fsm legacy llm structures utils xization",
   "tested_packages": [
     "bots",
     "common",
@@ -19,7 +19,7 @@
   "coverage_percent": 86.3,
   "package_hashes": {
     "bots": "076fe12280c92c2cc434b449a18d728a761ae7371d6cff2988f8cfcaf5c6f3d3",
-    "common": "a0c7c12617cb97f1533452f3813a51e2131261c5e24af2fb346afaa5c30c103d",
+    "common": "a77d5e23249f93d28579a5189e60918eeef7c9fefa7e7b0b717111ecc11bc609",
     "config": "83a579e3abd7b49fe74ed6e0961ae6e453e6f854deb645236ff8703e2c52092f",
     "data": "f5a77f4392c7870e04c4856c464fe2d132be9583f7a2d029cee6393bcd627216",
     "fsm": "dbfced46300dc6026da191a358128b2b593432148a3b7d0d52f93dc85fe15bcc",
@@ -34,35 +34,35 @@
     "toolchain": "f9ec834662397c71c54f65614980a8f72865622b6cb63fdf07ee8ef0474f71a5",
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
-    "workspace_tests": "7b730f7e93670a97f5b6114ec382a4d9cb1d1f863de7f5d58c58974ce317b4e3",
-    "docs": "efe8a4496f83ead4ce4a42c00b74f29d5784075e5f98ae72ecdf3a5f8e789ecd"
+    "workspace_tests": "e1f2d04e6aa38affd7f4831f2f9a83fd4041364d0145ec3d032438171390d965",
+    "docs": "4f72f273634419741b9ef4172efec9ba63acaecc8032d7f09447e78c1ae9b644"
   },
-  "total_seconds": 129,
+  "total_seconds": 124,
   "checks": {
     "workflow_lint": {
       "status": "pass",
       "exit_code": 0,
       "tool": "lint-workflows.sh",
-      "duration_seconds": 0
+      "duration_seconds": 1
     },
     "shell_lint": {
       "status": "pass",
       "exit_code": 0,
       "tool": "lint-shell.sh",
-      "duration_seconds": 4
+      "duration_seconds": 5
     },
     "contract": {
       "status": "pass",
       "exit_code": 0,
       "tool": "quality-contract.py",
-      "duration_seconds": 5
+      "duration_seconds": 2
     },
     "validation": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 24
+      "duration_seconds": 23
     },
     "provisioning": {
       "status": "pass",
@@ -75,18 +75,18 @@
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 59,
+      "duration_seconds": 57,
       "workspace_guards_seconds": 33,
       "suite_seconds": {
         "bots": 22,
         "common": 24,
         "config": 7,
-        "data": 44,
+        "data": 46,
         "fsm": 10,
         "legacy": 2,
-        "llm": 37,
+        "llm": 40,
         "structures": 2,
-        "utils": 4,
+        "utils": 3,
         "xization": 3
       }
     },
@@ -99,7 +99,7 @@
         "bots": 8,
         "data": 29,
         "llm": 5,
-        "utils": 6
+        "utils": 5
       }
     },
     "documentation": {
