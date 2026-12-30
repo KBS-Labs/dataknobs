@@ -57,8 +57,6 @@ from types import TracebackType
 from typing import Any, Self
 from urllib.parse import parse_qs, urlsplit
 
-import pytest
-
 __all__ = [
     "RecordedRequest",
     "ScriptedHTTPServer",
@@ -487,8 +485,16 @@ class ScriptedHTTPServer(ThreadingHTTPServer):
         return received[-1]
 
 
-@pytest.fixture
-def scripted_http_server() -> Iterator[ScriptedHTTPServer]:
-    """A started :class:`ScriptedHTTPServer`, stopped after the test."""
-    with ScriptedHTTPServer() as server:
-        yield server
+try:
+    import pytest
+
+    @pytest.fixture
+    def scripted_http_server() -> Iterator[ScriptedHTTPServer]:
+        """A started :class:`ScriptedHTTPServer`, stopped after the test."""
+        with ScriptedHTTPServer() as server:
+            yield server
+
+except ImportError:
+    # pytest not installed: the fixture is unavailable. ScriptedHTTPServer
+    # does not use pytest and stays usable.
+    scripted_http_server = None  # type: ignore[assignment]

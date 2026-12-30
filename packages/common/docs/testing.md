@@ -1084,7 +1084,8 @@ def test_reads_orders(scripted_http_server):
     assert scripted_http_server.last.headers["Accept"] == "application/json"
 ```
 
-Outside pytest, or for a server of your own, use it as a context manager:
+Outside pytest, or for a server of your own, use it as a context manager. The
+server itself does not need pytest installed; only the fixture does:
 
 ```python
 from dataknobs_common.testing import ScriptedHTTPServer

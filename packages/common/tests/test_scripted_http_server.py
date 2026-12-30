@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -315,3 +317,31 @@ def test_the_server_releases_its_port_when_stopped() -> None:
 
     with pytest.raises(OSError):
         urllib.request.urlopen(url + "/", timeout=1)
+
+
+def test_the_server_works_where_pytest_is_not_installed() -> None:
+    """Only the fixture needs pytest, and importing the package must not.
+
+    ``None`` in ``sys.modules`` makes ``import pytest`` raise
+    ``ModuleNotFoundError``, in a process that has not imported it already.
+    """
+    script = """
+import sys
+import urllib.request
+
+sys.modules["pytest"] = None
+
+from dataknobs_common.testing import ScriptedHTTPServer
+from dataknobs_common.testing.scripted_http import scripted_http_server
+
+assert scripted_http_server is None
+with ScriptedHTTPServer() as server:
+    server.answer("GET", "/", body="up")
+    with urllib.request.urlopen(server.url + "/", timeout=5) as response:
+        assert response.read() == b"up"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=False
+    )
+
+    assert result.returncode == 0, result.stderr
