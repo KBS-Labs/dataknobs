@@ -192,6 +192,19 @@ publish_package() {
     fi
 }
 
+# Function to check the wheels before any of them is uploaded
+#
+# Given every package about to go up, by directory name: whether one of them can
+# be installed depends on which others go with it. A version on PyPI cannot be
+# replaced, so there is no way past a failure here but to fix what it names.
+check_wheels() {
+    echo -e "\n${CYAN}Checking the built wheels...${NC}"
+    if ! uv run python "$ROOT_DIR/bin/check-wheels.py" "$@"; then
+        echo -e "\n${RED}Nothing was published: the wheels did not pass.${NC}"
+        exit 1
+    fi
+}
+
 # Check if dist directory exists and has artifacts
 if [ -d "${ROOT_DIR}/dist" ]; then
     echo -e "${BLUE}Found dist/ directory with artifacts:${NC}"
@@ -228,6 +241,8 @@ read choice
 case "$choice" in
     1)
         # Publish only (already built)
+        check_wheels "${PACKAGE_NAMES[@]}"
+
         echo -e "\n${CYAN}Publishing all packages...${NC}"
         FAILED_PACKAGES=()
         for package_dir in "${PACKAGES[@]}"; do
@@ -249,6 +264,8 @@ case "$choice" in
             build_package "$package_dir" || exit 1
         done
         
+        check_wheels "${PACKAGE_NAMES[@]}"
+
         echo -e "\n${CYAN}Publishing all packages...${NC}"
         FAILED_PACKAGES=()
         for package_dir in "${PACKAGES[@]}"; do
@@ -272,7 +289,9 @@ case "$choice" in
         ;;
     
     4)
-        # Select specific packages to publish
+        # Select specific packages to publish. All the answers come before the
+        # first upload, because the wheels are checked as a set.
+        SELECTED=()
         for package_dir in "${PACKAGES[@]}"; do
             package_name=$(basename "$package_dir")
             version=$(get_version "$package_dir")
@@ -288,12 +307,30 @@ case "$choice" in
                 echo -n "Publish $package_name v$version? (y/n) "
                 read REPLY
                 if [[ $REPLY =~ ^[Yy]$ ]]; then
-                    publish_package "$package_dir" || continue
+                    SELECTED+=("$package_name")
                 fi
             else
                 echo -e "${YELLOW}No artifacts found for $package_name v$version, skipping${NC}"
             fi
         done
+
+        if [ ${#SELECTED[@]} -eq 0 ]; then
+            echo "No packages selected"
+            exit 0
+        fi
+        check_wheels "${SELECTED[@]}"
+
+        FAILED_PACKAGES=()
+        for package_name in "${SELECTED[@]}"; do
+            if ! publish_package "packages/$package_name"; then
+                FAILED_PACKAGES+=("$package_name")
+            fi
+        done
+
+        if [ ${#FAILED_PACKAGES[@]} -gt 0 ]; then
+            echo -e "\n${RED}Failed to publish: ${FAILED_PACKAGES[*]}${NC}"
+            exit 1
+        fi
         ;;
     
     5)

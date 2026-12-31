@@ -124,7 +124,9 @@ Creates git tags for packages with version changes.
 bin/release-helper.sh publish
 ```
 
-Publishes packages to PyPI.
+Publishes packages to PyPI, after `bin/check-wheels.py` has installed each built
+wheel alone and imported every module. If one fails, nothing is uploaded: fix
+what it names, rebuild with `bin/build-packages.sh`, and run it again.
 
 ### All-in-One
 
