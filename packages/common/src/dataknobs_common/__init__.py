@@ -36,8 +36,7 @@ Example:
     ```
 """
 
-# Private names: whatever this module binds publicly, it publishes.
-import importlib as _importlib
+# A private name: whatever this module binds publicly, it publishes.
 import typing as _typing
 
 # Import all public APIs from submodules
@@ -976,8 +975,11 @@ def __getattr__(name: str) -> object:
     package do that, and fail if a test helper could not be imported.
     """
     if name == "testing" or name in _FROM_TESTING:
-        testing = _importlib.import_module("dataknobs_common.testing")
-        return testing if name == "testing" else getattr(testing, name)
+        # Not `from dataknobs_common import testing`: that asks this function
+        # for `testing`, and recurses.
+        import dataknobs_common.testing as helpers
+
+        return helpers if name == "testing" else getattr(helpers, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
