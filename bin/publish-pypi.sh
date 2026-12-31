@@ -199,7 +199,7 @@ publish_package() {
 # replaced, so there is no way past a failure here but to fix what it names.
 check_wheels() {
     echo -e "\n${CYAN}Checking the built wheels...${NC}"
-    if ! uv run python "$ROOT_DIR/bin/check-wheels.py" "$@"; then
+    if ! uv run --all-packages python "$ROOT_DIR/bin/check-wheels.py" "$@"; then
         echo -e "\n${RED}Nothing was published: the wheels did not pass.${NC}"
         exit 1
     fi

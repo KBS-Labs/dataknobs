@@ -29,7 +29,12 @@ BASE = "acme-base"
 
 
 def _package(
-    root: Path, name: str, version: str, files: Mapping[str, str], requires: Sequence[str] = ()
+    root: Path,
+    name: str,
+    version: str,
+    files: Mapping[str, str],
+    requires: Sequence[str] = (),
+    more: str = "",
 ) -> None:
     """A package's source, with ``files`` below its import package."""
     directory = root / "packages" / name.removeprefix("acme-")
@@ -39,7 +44,7 @@ def _package(
         written.parent.mkdir(parents=True, exist_ok=True)
         written.write_text(content, encoding="utf-8")
     (directory / "pyproject.toml").write_text(
-        f'[project]\nname = "{name}"\nversion = "{version}"\ndependencies = [{listed}]\n',
+        f'[project]\nname = "{name}"\nversion = "{version}"\ndependencies = [{listed}]\n{more}',
         encoding="utf-8",
     )
 
@@ -52,6 +57,11 @@ def _wheel(
     directory, project = workspace.projects[name]
     stem = f"{name.replace('-', '_')}-{project['version']}"
     lines = project["dependencies"] if requires is None else [requires]
+    lines = lines + [
+        f"{line}; extra == '{extra}'"
+        for extra, extra_lines in project.get("optional-dependencies", {}).items()
+        for line in extra_lines
+    ]
     contents = {
         str(path.relative_to(directory / "src")): path.read_bytes()
         for path in sorted((directory / "src").rglob("*"))
@@ -63,6 +73,7 @@ def _wheel(
                 "Metadata-Version: 2.1",
                 f"Name: {name}",
                 f"Version: {project['version']}",
+                *(f"Provides-Extra: {e}" for e in project.get("optional-dependencies", {})),
                 *(f"Requires-Dist: {line}" for line in lines),
                 "",
             ]
@@ -82,8 +93,32 @@ def _wheel(
     return built
 
 
-def _publish(server: ScriptedHTTPServer, name: str, version: str, wheel: Path) -> None:
-    """Make the scripted index serve ``wheel``."""
+def _files(*paths: Path) -> list[dict[str, Any]]:
+    """What a version's record says of the files it holds."""
+    return [
+        {
+            "filename": path.name,
+            "digests": {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
+        }
+        for path in paths
+    ]
+
+
+def _sdist(wheel: Path, content: str = "") -> Path:
+    """Something to stand beside ``wheel`` as the source archive uploaded with it."""
+    sdist = wheel.with_name(wheel.name.replace("-py3-none-any.whl", ".tar.gz"))
+    sdist.write_text(content, encoding="utf-8")
+    return sdist
+
+
+def _publish(
+    server: ScriptedHTTPServer,
+    name: str,
+    version: str,
+    wheel: Path,
+    headers: Mapping[str, str] | None = None,
+) -> None:
+    """Make the scripted index serve ``wheel``, and say it has the source archive."""
     data = wheel.read_bytes()
     with zipfile.ZipFile(wheel) as held:
         [path] = [n for n in held.namelist() if n.endswith("METADATA")]
@@ -93,14 +128,16 @@ def _publish(server: ScriptedHTTPServer, name: str, version: str, wheel: Path) -
         line.removeprefix(prefix) for line in metadata.splitlines() if line.startswith(prefix)
     ]
     server.answer(
-        "GET", f"/pypi/{name}/{version}/json", json={"info": {"requires_dist": requires or None}}
+        "GET",
+        f"/pypi/{name}/{version}/json",
+        json={"info": {"requires_dist": requires or None}, "urls": _files(wheel, _sdist(wheel))},
     )
     link = f"/files/{wheel.name}#sha256={hashlib.sha256(data).hexdigest()}"
     server.answer(
         "GET",
         f"/simple/{name}/",
         body=f'<!DOCTYPE html><html><body><a href="{link}">{wheel.name}</a></body></html>',
-        headers={"Content-Type": "text/html"},
+        headers={"Content-Type": "text/html", **(headers or {})},
     )
     server.answer("*", f"/files/{wheel.name}", body=data)
 
@@ -183,6 +220,59 @@ def test_a_wheel_with_an_older_pin_is_refused(
 
     assert not check_wheels.run(_checker(root, index))
     assert "requires something other than what pyproject.toml declares" in capsys.readouterr().out
+
+
+def test_a_wheel_with_an_older_pin_in_an_extra_is_refused(
+    root: Path, index: ScriptedHTTPServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    extra = '[project.optional-dependencies]\nmore = ["{}"]\n'
+    _package(root, BASE, "1.1.0", {}, more=extra.format("packaging>=20"))
+    _wheel(root, BASE, root / "dist")
+    assert check_wheels.run(_checker(root, index, uploading=[BASE]))
+
+    _package(root, BASE, "1.1.0", {}, more=extra.format("packaging>=21"))
+    assert not check_wheels.run(_checker(root, index, uploading=[BASE]))
+    assert "requires something other than what pyproject.toml declares" in capsys.readouterr().out
+
+
+def test_an_extra_nobody_could_install_is_refused(
+    root: Path, index: ScriptedHTTPServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No module fails to import for it: the extra is not what is installed."""
+    _package(
+        root, APP, "2.0.0", {}, more=f'[project.optional-dependencies]\nmore = ["{BASE}>=1.1.0"]\n'
+    )
+    _build(root)
+
+    assert not check_wheels.run(_checker(root, index, uploading=[APP]))
+    assert (
+        "acme-app needs acme-base 1.1.0, which is not public and is not being uploaded"
+        in capsys.readouterr().out
+    )
+    assert check_wheels.run(_checker(root, index))
+
+
+def test_an_extra_reached_through_a_sibling_is_followed(
+    root: Path, index: ScriptedHTTPServer, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``acme-app[more]`` asks for ``acme-base[deep]``, naming no version again."""
+    _package(
+        root,
+        APP,
+        "2.0.0",
+        {},
+        [f"{BASE}>=1.1.0"],
+        more=f'[project.optional-dependencies]\nmore = ["{BASE}[deep]"]\n',
+    )
+    deep = '[project.optional-dependencies]\ndeep = ["acme-other>=3.0.0"]\n'
+    _package(root, BASE, "1.1.0", {}, more=deep)
+    _package(root, "acme-other", "3.0.0", {})
+    _build(root)
+    _wheel(root, "acme-other", root / "dist")
+
+    assert not check_wheels.run(_checker(root, index))
+    assert "acme-base needs acme-other 3.0.0, which is not public" in capsys.readouterr().out
+    assert check_wheels.run(_checker(root, index, uploading=[APP, BASE, "acme-other"]))
 
 
 def test_a_name_the_public_sibling_lacks_is_refused(
@@ -268,12 +358,31 @@ def test_versions_already_public_are_not_said_to_have_passed(
     root: Path, index: ScriptedHTTPServer, capsys: pytest.CaptureFixture[str]
 ) -> None:
     for name, version in ((APP, "2.0.0"), (BASE, "1.1.0")):
-        index.answer("GET", f"/pypi/{name}/{version}/json", json={"info": {"requires_dist": None}})
+        _publish(index, name, version, _wheel(root, name, root / "dist"))
 
     assert check_wheels.run(_checker(root, index))
     out = capsys.readouterr().out
     assert "Nothing to check" in out
     assert "✓" not in out
+
+
+@pytest.mark.parametrize("public", ["wheel", "sdist"])
+def test_a_half_uploaded_version_is_still_checked(
+    root: Path, index: ScriptedHTTPServer, capsys: pytest.CaptureFixture[str], public: str
+) -> None:
+    """The other file is still to go up, so the version is not finished with."""
+    wheel = _wheel(root, BASE, root / "dist")
+    there = {"wheel": wheel, "sdist": _sdist(wheel)}[public]
+    record = {"info": {"requires_dist": None}, "urls": _files(there)}
+    index.answer("GET", f"/pypi/{BASE}/1.1.0/json", json=record)
+    assert check_wheels.run(_checker(root, index, uploading=[BASE]))
+    assert "✓ acme-base 1.1.0: 2 modules import" in capsys.readouterr().out
+
+    # Built again from something else since the first file went up.
+    (root / "packages/base/src/acme_base/names.py").write_text("NEWER = 1\n", encoding="utf-8")
+    _sdist(_wheel(root, BASE, root / "dist"), content="newer")
+    assert not check_wheels.run(_checker(root, index, uploading=[BASE]))
+    assert f"{there.name} is already on PyPI with other contents" in capsys.readouterr().out
 
 
 def test_an_index_that_does_not_answer_is_a_failure(
@@ -298,7 +407,24 @@ def test_what_the_index_serves_can_be_checked(
 
     index.answer("GET", f"/pypi/{APP}/2.0.0/json", status=404)
     assert not check_wheels.run(_checker(root, index), published=True)
-    assert "version 2.0.0 is not on the index" in capsys.readouterr().out
+    assert (
+        "not on the index: acme_app-2.0.0-py3-none-any.whl, acme_app-2.0.0.tar.gz"
+        in capsys.readouterr().out
+    )
+
+
+def test_a_version_uploaded_a_moment_ago_is_found(
+    root: Path, index: ScriptedHTTPServer, tmp_path: Path
+) -> None:
+    """``uv`` may keep a package's list of versions for as long as the index says."""
+    kept = {"Cache-Control": "max-age=600"}
+    _package(root, BASE, "1.0.0", {})
+    _publish(index, BASE, "1.0.0", _wheel(root, BASE, tmp_path / "public"), kept)
+    assert check_wheels.run(_checker(root, index, uploading=[BASE]), published=True)
+
+    _package(root, BASE, "1.1.0", {})
+    _publish(index, BASE, "1.1.0", _wheel(root, BASE, tmp_path / "public"), kept)
+    assert check_wheels.run(_checker(root, index, uploading=[BASE]), published=True)
 
 
 def test_the_imported_code_does_not_get_the_publishing_token(
@@ -319,7 +445,7 @@ def test_the_imported_code_does_not_get_the_publishing_token(
 #: Answers for ``uv``: the check exits as told, and an upload is only written down.
 STUB_UV = """#!/bin/bash
 case "$*" in
-    *check-wheels.py*) shift 3; echo "check $*" >> "$UV_LOG"; exit "$CHECK_EXIT" ;;
+    "run --all-packages python "*check-wheels.py*) shift 4; echo "check $*" >> "$UV_LOG"; exit "$CHECK_EXIT" ;;
     "run python "*) shift 2; exec "$REAL_PYTHON" "$@" ;;
     publish*) echo "publish $(basename "${@: -1}")" >> "$UV_LOG" ;;
     build*) echo "build" >> "$UV_LOG" ;;

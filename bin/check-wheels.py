@@ -5,8 +5,9 @@ A version on PyPI cannot be replaced, and nothing else here imports a wheel: the
 quality gate imports the source tree. For each package about to be uploaded:
 
 1. The wheel in ``dist/`` holds every file of the package's source tree, byte for
-   byte, and states the requirements its ``pyproject.toml`` does. This is what
-   notices a missing data file, and a ``dist/`` built before the last change.
+   byte, and states the requirements its ``pyproject.toml`` does, those of its
+   extras included. This is what notices a missing data file, and a ``dist/``
+   built before the last change.
 2. Every module imports, in an environment holding that wheel and what it
    requires and nothing else. A module may need a distribution one of the
    package's own extras supplies; the package itself may not.
@@ -14,15 +15,21 @@ quality gate imports the source tree. For each package about to be uploaded:
 The other workspace packages in that environment are the *lowest* versions the
 requirements admit, and a version already on PyPI is taken from PyPI even when
 ``dist/`` has the same one. Otherwise a package using something its sibling has
-not released yet passes here and fails for everybody who installs it.
+not released yet passes here and fails for everybody who installs it. Those the
+extras ask for have to be public or on their way too, but are not installed.
 
-A package whose version is already on PyPI has nothing to upload and is skipped.
+A package with its wheel and source archive both on PyPI has nothing to upload
+and is skipped. When only one of them is there, what ``dist/`` holds under that
+name has to be the same file. Nothing else here looks at a source archive.
 
 Usage:
-    uv run python bin/check-wheels.py                  every package
-    uv run python bin/check-wheels.py common data      what is about to be uploaded
-    uv run python bin/check-wheels.py --local          every sibling from dist/
-    uv run python bin/check-wheels.py --published      what PyPI serves now
+    uv run --all-packages python bin/check-wheels.py              every package
+    uv run --all-packages python bin/check-wheels.py common data  what is about to be uploaded
+    uv run --all-packages python bin/check-wheels.py --local      every sibling from dist/
+    uv run --all-packages python bin/check-wheels.py --published  what PyPI serves now
+
+``--all-packages`` because what an extra supplies is read from the distributions
+installed here. Without one of them, a module needing it is reported as failing.
 
 ``--local`` is for between releases, when the versions here are already public
 and there would be nothing to check. It cannot see a sibling's missing release.
@@ -34,6 +41,7 @@ Exits 1 when a package fails, and when PyPI cannot be asked.
 # dataclass with text annotations looks its module up in `sys.modules`.
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -44,9 +52,10 @@ import tomllib
 import urllib.error
 import urllib.request
 import zipfile
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from email.message import Message
 from email.parser import BytesParser
 from functools import cached_property
 from importlib import metadata
@@ -82,10 +91,38 @@ class CheckError(Exception):
 # -- what the workspace declares ----------------------------------------------
 
 
-def _applying(lines: Iterable[str]) -> list[Requirement]:
-    """The requirements that apply here with no extra asked for."""
-    found = [Requirement(line) for line in lines]
-    return [r for r in found if r.marker is None or r.marker.evaluate({"extra": ""})]
+def _applying(lines: Iterable[str], extras: Iterable[str] = ()) -> list[Requirement]:
+    """The requirements that apply here when ``extras`` are asked for."""
+    asked = ["", *extras]
+    return [
+        r
+        for r in map(Requirement, lines)
+        if r.marker is None or any(r.marker.evaluate({"extra": extra}) for extra in asked)
+    ]
+
+
+def _asked_for(
+    distribution: str, extra: str, stated: Callable[[str], Iterable[Requirement]]
+) -> set[tuple[str, frozenset[str], str]]:
+    """What ``distribution[extra]`` requires, given what is ``stated`` for each extra.
+
+    A build writes out an extra naming others of the same package, so those are
+    followed. Names are compared as an index does, not as they are spelled.
+    """
+    found: set[tuple[str, frozenset[str], str]] = set()
+    followed: set[str] = set()
+    pending = {"", extra}
+    while pending:
+        current = pending.pop()
+        followed.add(current)
+        for requirement in stated(current):
+            name = canonicalize_name(requirement.name)
+            extras = frozenset(canonicalize_name(e) for e in requirement.extras)
+            if name == distribution:
+                pending |= extras - followed
+            else:
+                found.add((name, extras, requirement.url or str(requirement.specifier)))
+    return found
 
 
 @dataclass(frozen=True)
@@ -230,20 +267,33 @@ def probe(
 
 
 @dataclass(frozen=True)
+class Release:
+    """What an index holds of one version."""
+
+    requires: list[str]
+    #: The SHA-256 of each file, by file name.
+    files: dict[str, str]
+
+
+@dataclass(frozen=True)
 class Index:
     """A package index, by default PyPI."""
 
     records: str = "https://pypi.org/pypi"
     simple: str = "https://pypi.org/simple"
 
-    def requires(self, distribution: str, version: str) -> list[str] | None:
-        """What a published version requires, or None when it is not published."""
+    def release(self, distribution: str, version: str) -> Release | None:
+        """A published version, or None when no file of it is published."""
         name = f"{distribution} {version}"
         url = f"{self.records}/{distribution}/{version}/json"
         try:
             with urllib.request.urlopen(url, timeout=LOOKUP_TIMEOUT) as response:
                 body = response.read(MAX_RECORD_BYTES)
-            return json.loads(body)["info"]["requires_dist"] or []
+            record = json.loads(body)
+            return Release(
+                requires=record["info"]["requires_dist"] or [],
+                files={f["filename"]: f["digests"]["sha256"] for f in record["urls"]},
+            )
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 return None
@@ -265,17 +315,25 @@ class Wheels:
 
     def path(self, distribution: str) -> Path:
         """The wheel, which has to have been built."""
-        name = distribution.replace("-", "_")
-        path = self.dist / f"{name}-{self.version(distribution)}-py3-none-any.whl"
+        path = self.dist / self.uploads(distribution)[0]
         if not path.is_file():
             raise CheckError(f"{path.name} is not in {self.dist}: build it first")
         return path
 
-    def requires(self, distribution: str) -> list[str]:
-        """The requirements the wheel's own metadata states."""
+    def uploads(self, distribution: str) -> tuple[str, str]:
+        """The names of the wheel and the source archive, which go up together."""
+        stem = f"{distribution.replace('-', '_')}-{self.version(distribution)}"
+        return f"{stem}-py3-none-any.whl", f"{stem}.tar.gz"
+
+    def metadata(self, distribution: str) -> Message:
+        """The wheel's own metadata."""
         with zipfile.ZipFile(self.path(distribution)) as wheel:
             [name] = [n for n in wheel.namelist() if n.endswith(".dist-info/METADATA")]
-            return BytesParser().parsebytes(wheel.read(name)).get_all("Requires-Dist") or []
+            return BytesParser().parsebytes(wheel.read(name))
+
+    def requires(self, distribution: str) -> list[str]:
+        """The requirements the wheel's metadata states."""
+        return self.metadata(distribution).get_all("Requires-Dist") or []
 
     def check_contents(self, distribution: str) -> None:
         """Refuse a wheel that is not what the source tree would build now."""
@@ -298,13 +356,25 @@ class Wheels:
             for n in sorted(expected.keys() & held.keys())
             if expected[n] != held[n]
         ]
-        declared = {str(r) for r in self.workspace.requirements(distribution)}
-        if {str(r) for r in _applying(self.requires(distribution))} != declared:
-            problems.append("requires something other than what pyproject.toml declares")
+        problems += self._differing_requirements(distribution)
         if problems:
             shown = "\n".join(f"  {problem}" for problem in problems[:10])
             more = f"\n  and {len(problems) - 10} more" if len(problems) > 10 else ""
             raise CheckError(f"the wheel is not what the source builds; rebuild it:\n{shown}{more}")
+
+    def _differing_requirements(self, distribution: str) -> list[str]:
+        lines = self.requires(distribution)
+        declared = self.workspace.projects[distribution][1].get("optional-dependencies", {})
+        provided = self.metadata(distribution).get_all("Provides-Extra") or []
+        return [
+            "requires something other than what pyproject.toml declares"
+            + (f" for the extra {extra}" if extra else "")
+            for extra in ["", *sorted({canonicalize_name(e) for e in [*declared, *provided]})]
+            if _asked_for(distribution, extra, lambda e: _applying(lines, [e]))
+            != _asked_for(
+                distribution, extra, lambda e: self.workspace.requirements(distribution, e)
+            )
+        ]
 
 
 # -- the check ----------------------------------------------------------------
@@ -324,43 +394,50 @@ class Checker:
         """The workspace the wheels were built from."""
         return self.wheels.workspace
 
-    def siblings(self, distribution: str) -> dict[str, str]:
-        """A constraint for each workspace package ``distribution`` brings with it.
+    def siblings(self, distribution: str, extras: Iterable[str] = ()) -> dict[str, str]:
+        """A constraint for each workspace package ``distribution[extras]`` brings.
 
         The lowest version every requirement admits. Raising one can change what
         that package itself requires, so this goes round until nothing moves.
         """
-        floors: dict[str, tuple[Version, str]] = {}
-        pending = [(distribution, line) for line in self.wheels.requires(distribution)]
-        constraints: dict[str, str] = {}
+        chosen: dict[str, tuple[Version, str, list[str]]] = {}
+        asked: dict[str, set[str]] = {}
+        pending = [(distribution, r) for r in _applying(self.wheels.requires(distribution), extras)]
         while pending:
-            wanted_by, line = pending.pop()
-            for requirement in _applying([line]):
-                name = canonicalize_name(requirement.name)
-                if name not in self.workspace.projects or name == distribution:
-                    continue
-                floor = self._floor(wanted_by, requirement, name)
-                if name in floors and Version(floor) <= floors[name][0]:
-                    continue
-                floors[name] = (Version(floor), wanted_by)
-                constraints[name], requires = self._source(wanted_by, name, floor)
-                pending += [(name, required) for required in requires]
-        return constraints
+            wanted_by, requirement = pending.pop()
+            name = canonicalize_name(requirement.name)
+            if name not in self.workspace.projects or name == distribution:
+                continue
+            wanted = asked.setdefault(name, set())
+            moved = not requirement.extras <= wanted
+            wanted |= requirement.extras
+            floor = self._floor(requirement, name)
+            if floor and (name not in chosen or Version(floor) > chosen[name][0]):
+                chosen[name] = (Version(floor), *self._source(wanted_by, name, floor))
+                moved = True
+            if moved and name in chosen:
+                pending += [(name, r) for r in _applying(chosen[name][2], wanted)]
+        if unnamed := sorted(asked.keys() - chosen.keys()):
+            raise CheckError(f"nothing names a lowest version of {', '.join(unnamed)}")
+        return {name: constraint for name, (_, constraint, _) in chosen.items()}
 
-    def _floor(self, wanted_by: str, requirement: Requirement, name: str) -> str:
+    def _floor(self, requirement: Requirement, name: str) -> str | None:
+        """The lowest version admitted, or None when the requirement names none.
+
+        An extra may ask for another of a sibling's extras and leave the version
+        to the package's own requirement.
+        """
         if self.local:
             return self.wheels.version(name)
         lowest = [s.version for s in requirement.specifier if s.operator in {">=", "==", "~="}]
-        if not lowest:
-            raise CheckError(f"{wanted_by} requires {requirement}, which names no lowest version")
-        return max(lowest, key=Version)
+        return max(lowest, key=Version, default=None)
 
     def _source(self, wanted_by: str, name: str, version: str) -> tuple[str, list[str]]:
         """The constraint selecting ``version`` of a sibling, and what it requires."""
         if not self.local:
-            published = self.index.requires(name, version)
+            published = self.index.release(name, version)
             if published is not None:
-                return f"{name}=={version}", published
+                return f"{name}=={version}", published.requires
             if name not in self.uploading or Version(version) != Version(self.wheels.version(name)):
                 raise CheckError(
                     f"{wanted_by} needs {name} {version}, which is not public and is not"
@@ -368,23 +445,43 @@ class Checker:
                 )
         return f"{name} @ {self.wheels.path(name).as_uri()}", self.wheels.requires(name)
 
-    def is_published(self, distribution: str) -> bool:
-        """Whether this version is public already, leaving nothing to upload."""
-        return self.index.requires(distribution, self.wheels.version(distribution)) is not None
+    def published(self, distribution: str) -> dict[str, str]:
+        """The files of this version that are public already, with their SHA-256."""
+        release = self.index.release(distribution, self.wheels.version(distribution))
+        return release.files if release else {}
+
+    def unpublished(self, distribution: str) -> list[str]:
+        """The files of this version still to be uploaded."""
+        public = self.published(distribution)
+        return [name for name in self.wheels.uploads(distribution) if name not in public]
+
+    def _check_uploaded_half(self, distribution: str) -> None:
+        """Refuse to complete a version with files built from something else."""
+        for name, digest in self.published(distribution).items():
+            path = self.wheels.dist / name
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise CheckError(
+                    f"{name} is already on PyPI with other contents, so the rest of this"
+                    " version would not match it: raise the version"
+                )
 
     def check_built(self, distribution: str) -> int:
         """Check the wheel in ``dist/``; the number of modules that import."""
+        if not self.local:
+            self._check_uploaded_half(distribution)
         self.wheels.check_contents(distribution)
         target = f"{distribution} @ {self.wheels.path(distribution).as_uri()}"
         # From the source, not the wheel: a wheel cannot name what it lacks.
         modules = self.workspace.modules(distribution)
+        # Only that they can be had: what an extra adds is not installed.
+        self.siblings(distribution, self.workspace.extras(distribution))
         return self._import(distribution, target, self.siblings(distribution), modules)
 
     def check_published(self, distribution: str) -> int:
         """Check what the index serves; the number of modules that import."""
         version = self.wheels.version(distribution)
-        if not self.is_published(distribution):
-            raise CheckError(f"version {version} is not on the index")
+        if missing := self.unpublished(distribution):
+            raise CheckError(f"not on the index: {', '.join(missing)}")
         # The source has moved on since that version, so its modules are the
         # ones that were installed.
         return self._import(distribution, f"{distribution}=={version}", {}, None)
@@ -405,6 +502,10 @@ class Checker:
             options: dict[str, Any] = {"cwd": here, "env": _environment()}
             _uv(["venv", "--no-project", "-p", sys.executable, str(environment)], options)
             index = ["--default-index", self.index.simple]
+            # uv keeps the list of a package's versions for some minutes, which
+            # would hide one uploaded since.
+            for name in self.workspace.projects:
+                index += ["--refresh-package", name]
             into = ["-p", str(python), "-c", str(listed)]
             _uv(["pip", "install", *index, *into, target], options)
 
@@ -457,7 +558,7 @@ def run(checker: Checker, *, published: bool = False) -> bool:
         try:
             if published:
                 count = checker.check_published(distribution)
-            elif not checker.local and checker.is_published(distribution):
+            elif not checker.local and not checker.unpublished(distribution):
                 return "skipped", f"{distribution} {version}: already on PyPI, nothing to upload"
             else:
                 count = checker.check_built(distribution)

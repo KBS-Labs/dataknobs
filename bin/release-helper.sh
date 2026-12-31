@@ -1569,7 +1569,7 @@ generate_notes() {
 # Exits non-zero when one does not install or import.
 verify_installation() {
     echo -e "${CYAN}Verifying the packages PyPI serves...${NC}"
-    uv run python "$ROOT_DIR/bin/check-wheels.py" --published
+    uv run --all-packages python "$ROOT_DIR/bin/check-wheels.py" --published
 }
 
 # Function for complete release process

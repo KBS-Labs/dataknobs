@@ -45,13 +45,13 @@ wheel requires. `publish-pypi.sh` runs it before uploading anything:
 
 ```bash
 # What is about to be uploaded, beside what is already on PyPI
-uv run python bin/check-wheels.py
+uv run --all-packages python bin/check-wheels.py
 
 # Between releases: take the sibling packages from dist/ as well
-uv run python bin/check-wheels.py --local
+uv run --all-packages python bin/check-wheels.py --local
 
 # What PyPI serves now (bin/release-helper.sh verify)
-uv run python bin/check-wheels.py --published
+uv run --all-packages python bin/check-wheels.py --published
 ```
 
 ### `install-packages.sh`
