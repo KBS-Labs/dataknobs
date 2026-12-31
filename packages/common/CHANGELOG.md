@@ -2569,6 +2569,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Importing `dataknobs_common` no longer loads its test helpers.** The
+  package publishes 18 names from `dataknobs_common.testing`, such as
+  `requires_ollama` and `get_test_bot_config`, and imported them eagerly. Where
+  `pytest` was installed, that built skip markers which tried to reach Ollama,
+  Redis, Postgres, Elasticsearch and LocalStack on every import of the package.
+  The names, and `dataknobs_common.testing` itself, are now loaded when first
+  used, and are still imported from the package as before.
+
 - **`make_localstack_s3_bucket` ensures each bucket once per session.** It is
   now session-scoped and remembers the buckets it has made, so a later test
   asking for the same bucket makes no request. Each ask used to cost about
