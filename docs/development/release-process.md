@@ -207,6 +207,41 @@ bin/publish-pypi.sh
 bin/publish-pypi.sh --test
 ```
 
+`publish-pypi.sh` checks the wheels in `dist/` before the first upload, and
+uploads nothing if one fails. A version on PyPI cannot be replaced, so there is
+no option to skip the check. It takes about a minute and needs the network. For
+each package about to be uploaded:
+
+- The wheel holds what the source tree holds now, and states the requirements
+  `pyproject.toml` declares, extras included. One built before the last change
+  fails; run `bin/build-packages.sh` again.
+- Every module imports in an environment holding only that wheel and what it
+  requires. A module may need a distribution that one of the package's extras
+  supplies; the package itself may not.
+- The other DataKnobs packages in that environment are the lowest versions the
+  requirements admit, and come from PyPI when those versions are already there.
+  A package whose modules cannot be imported without something its sibling has
+  not released fails: release the sibling with it, and raise the requirement
+  (`bin/release-helper.sh sync-deps`).
+- Every version of a DataKnobs package that its extras ask for is on PyPI or
+  about to be uploaded too.
+
+A version with both its files on PyPI is skipped. If an earlier upload stopped
+after one of the two, the version is checked again, and the file already there
+has to be the one in `dist/`; if it is not, raise the version.
+
+The check imports modules and does no more. It does not see a sibling's missing
+name used only inside a function, or in a module that needs an extra. It also
+does not look inside the source archive (`.tar.gz`) uploaded beside each wheel.
+
+Between releases every version is already public and there is nothing to check.
+To try the wheels anyway, taking the sibling packages from `dist/` too:
+
+```bash
+bin/build-packages.sh
+uv run --all-packages python bin/check-wheels.py --local
+```
+
 ### 7. Verify Installation
 ```bash
 # Create a test environment
@@ -312,7 +347,8 @@ GitHub Actions automatically:
 | **Publishing** | | |
 | Create tags | `bin/tag-releases.sh` | Tag package versions |
 | Build packages | `bin/build-packages.sh` | Build distribution files |
-| Publish to PyPI | `bin/publish-pypi.sh` | Upload to PyPI |
+| Check wheels | `bin/check-wheels.py` | Import each built wheel alone (run by `publish-pypi.sh`) |
+| Publish to PyPI | `bin/publish-pypi.sh` | Check the wheels, then upload to PyPI |
 | Test publish | `bin/publish-pypi.sh --test` | Upload to TestPyPI |
 | Verify install | `bin/release-helper.sh verify` | Test installations |
 
@@ -338,10 +374,14 @@ GitHub Actions automatically:
 - **Release PR**: Contains version bumps and changelog updates
 
 ### Q: How do I test if packages will install correctly?
-**A:** Run `bin/release-helper.sh verify` which:
-1. Creates a clean virtual environment
-2. Installs each package from PyPI
-3. Verifies imports work correctly
+**A:** Before publishing, `bin/publish-pypi.sh` checks the built wheels for you
+(see [Tag and Publish](#6-tag-and-publish)). Afterwards, run
+`bin/release-helper.sh verify`, which for each package:
+1. Creates an environment of its own
+2. Installs the current version from PyPI
+3. Imports every module
+
+It exits non-zero if a version is not on PyPI, or does not install or import.
 
 ### Q: What if I only want to release some packages?
 **A:** The release tools are interactive and let you:
@@ -375,7 +415,8 @@ GitHub Actions automatically:
 - **`validate.sh`** - Code validation checks
 - **`fix.sh`** - Auto-fix code issues
 - **`build-packages.sh`** - Build distribution files
-- **`publish-pypi.sh`** - Upload to PyPI
+- **`check-wheels.py`** - Import each built wheel in an environment of its own
+- **`publish-pypi.sh`** - Check the wheels, then upload to PyPI
 - **`tag-releases.sh`** - Create git tags
 
 ### Q: How do I handle dependencies between packages?

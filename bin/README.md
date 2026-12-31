@@ -39,6 +39,21 @@ Build all dataknobs packages in the correct order:
 ./bin/build-packages.sh
 ```
 
+### `check-wheels.py`
+Import every module of each built wheel in an environment holding only what that
+wheel requires. `publish-pypi.sh` runs it before uploading anything:
+
+```bash
+# What is about to be uploaded, beside what is already on PyPI
+uv run --all-packages python bin/check-wheels.py
+
+# Between releases: take the sibling packages from dist/ as well
+uv run --all-packages python bin/check-wheels.py --local
+
+# What PyPI serves now (bin/release-helper.sh verify)
+uv run --all-packages python bin/check-wheels.py --published
+```
+
 ### `install-packages.sh`
 Install dataknobs packages with various options:
 

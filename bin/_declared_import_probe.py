@@ -1,8 +1,8 @@
 """Import a list of modules with some top-level names made unfindable.
 
-Run as a script, in an interpreter of its own, by
-``test_packages_import_with_what_they_declare``: it edits the import system of
-the process it runs in. It reads ``{"modules": [...], "hidden": [...]}`` from
+Run as a script, in an interpreter of its own, by ``bin/check-wheels.py`` and by
+``tests/test_packages_import_with_what_they_declare.py``: it edits the import
+system of the process it runs in. It reads ``{"modules": [...], "hidden": [...]}`` from
 stdin and writes a JSON report as the last line of stdout.
 """
 

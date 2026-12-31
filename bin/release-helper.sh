@@ -1564,58 +1564,12 @@ generate_notes() {
 }
 
 # Function to verify installation
+#
+# Each package from PyPI into an environment of its own, importing every module.
+# Exits non-zero when one does not install or import.
 verify_installation() {
-    echo -e "${CYAN}Verifying package installation...${NC}"
-    echo ""
-    
-    # Create temporary virtual environment
-    local temp_dir="/tmp/dataknobs_verify_$$"
-    echo -e "${YELLOW}Creating test environment...${NC}"
-    python3 -m venv "$temp_dir"
-    source "$temp_dir/bin/activate"
-    
-    # Get all packages
-    PACKAGES=($(get_packages_in_order))
-    
-    echo -e "${YELLOW}Testing package installations...${NC}"
-    local all_success=true
-    
-    for package in "${PACKAGES[@]}"; do
-        local package_name="dataknobs-${package}"
-        if [ "$package" = "legacy" ]; then
-            package_name="dataknobs"
-        fi
-        
-        echo -n "  ${package_name}: "
-        
-        # Try to install
-        if pip install "$package_name" --index-url https://pypi.org/simple/ >/dev/null 2>&1; then
-            # Try to import
-            local import_name="dataknobs_${package//-/_}"
-            if [ "$package" = "legacy" ]; then
-                import_name="dataknobs"
-            fi
-            
-            if python -c "import ${import_name}; print(${import_name}.__version__)" 2>/dev/null; then
-                echo -e "${GREEN}✓${NC}"
-            else
-                echo -e "${RED}✗ (import failed)${NC}"
-                all_success=false
-            fi
-        else
-            echo -e "${YELLOW}⊘ (not on PyPI)${NC}"
-        fi
-    done
-    
-    # Clean up
-    deactivate
-    rm -rf "$temp_dir"
-    
-    if [ "$all_success" = true ]; then
-        echo -e "\n${GREEN}✓ All packages verified successfully${NC}"
-    else
-        echo -e "\n${YELLOW}⚠ Some packages had issues${NC}"
-    fi
+    echo -e "${CYAN}Verifying the packages PyPI serves...${NC}"
+    uv run --all-packages python "$ROOT_DIR/bin/check-wheels.py" --published
 }
 
 # Function for complete release process
