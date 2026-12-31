@@ -65,8 +65,6 @@ if [ -f "$PYPIRC_FILE" ]; then
         if [ -n "$PYPI_TOKEN" ]; then
             export UV_PUBLISH_TOKEN="$PYPI_TOKEN"
             echo -e "${GREEN}✓ Extracted token from .pypirc${NC}"
-            # Debug: Show first few chars of token to verify it was extracted
-            echo -e "${BLUE}  Token starts with: ${PYPI_TOKEN:0:10}...${NC}"
         else
             echo -e "${YELLOW}⚠ Could not extract token from .pypirc, will prompt for credentials${NC}"
         fi
@@ -165,7 +163,7 @@ publish_package() {
     # Capture output to check for "already exists" error
     if [ -n "${UV_PUBLISH_TOKEN:-}" ]; then
         # Use token authentication
-        echo -e "${BLUE}  Using token authentication (token starts with: ${UV_PUBLISH_TOKEN:0:10}...)${NC}"
+        echo -e "${BLUE}  Using token authentication${NC}"
         OUTPUT=$(uv publish $PUBLISH_ARGS --token "${UV_PUBLISH_TOKEN}" "$wheel_file" "$tar_file" 2>&1)
         RESULT=$?
     elif [ -n "${UV_PUBLISH_PASSWORD:-}" ]; then

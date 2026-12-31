@@ -41,11 +41,11 @@ $DOCKER_CMD container prune -f
 PG_CONTAINER_ID=`$DOCKER_CMD container ls -a | grep postgres | cut -d\  -f1`
 if test -z "$PG_CONTAINER_ID"; then
     if test -n "$DEBUG"; then
-        echo "$DOCKER_CMD run --rm -it --name postgres --net devnet -p 5432:5432 -e POSTGRES_PASSWORD=${POSTGRES_PASSWORD} -e PGDATA=/var/lib/postgresql/data/pgdata -v $HOME/data/docker_pg/data:/var/lib/postgresql/data postgres"
+        echo "$DOCKER_CMD run --rm -it --name postgres --net devnet -p 5432:5432 -e POSTGRES_PASSWORD=\${POSTGRES_PASSWORD} -e PGDATA=/var/lib/postgresql/data/pgdata -v $HOME/data/docker_pg/data:/var/lib/postgresql/data postgres"
         #$DOCKER_CMD run --rm -it --name postgres --net devnet -p 5432:5432 -e POSTGRES_PASSWORD=${POSTGRES_PASSWORD} -e PGDATA=/var/lib/postgresql/data/pgdata -v $HOME/data/docker_pg/data:/var/lib/postgresql/data --entrypoint /bin/bash postgres
         $DOCKER_CMD run --rm -it --name postgres --net devnet -p 5432:5432 -e POSTGRES_PASSWORD=${POSTGRES_PASSWORD} -e PGDATA=/var/lib/postgresql/data/pgdata -v $HOME/data/docker_pg/data:/var/lib/postgresql/data postgres
     else
-        echo "$DOCKER_CMD run -d --name postgres --net devnet -p 5432:5432 -e POSTGRES_PASSWORD=${POSTGRES_PASSWORD} -e PGDATA=/var/lib/postgresql/data/pgdata -v $HOME/data/docker_pg/data:/var/lib/postgresql/data postgres"
+        echo "$DOCKER_CMD run -d --name postgres --net devnet -p 5432:5432 -e POSTGRES_PASSWORD=\${POSTGRES_PASSWORD} -e PGDATA=/var/lib/postgresql/data/pgdata -v $HOME/data/docker_pg/data:/var/lib/postgresql/data postgres"
         $DOCKER_CMD run -d --name postgres --net devnet -p 5432:5432 -e POSTGRES_PASSWORD=${POSTGRES_PASSWORD} -e PGDATA=/var/lib/postgresql/data/pgdata -v $HOME/data/docker_pg/data:/var/lib/postgresql/data postgres
     fi;
 else
