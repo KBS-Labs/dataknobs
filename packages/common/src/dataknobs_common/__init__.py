@@ -36,6 +36,9 @@ Example:
     ```
 """
 
+# A private name: whatever this module binds publicly, it publishes.
+import typing as _typing
+
 # Import all public APIs from submodules
 from dataknobs_common.expressions import (
     SAFE_BUILTINS,
@@ -459,26 +462,30 @@ from dataknobs_common.tenancy import (
     create_tenant_context,
     tenant_context_from_env,
 )
-from dataknobs_common.testing import (
-    create_test_json_files,
-    create_test_markdown_files,
-    get_test_bot_config,
-    get_test_rag_config,
-    is_chromadb_available,
-    is_faiss_available,
-    is_ollama_available,
-    is_ollama_model_available,
-    is_ollama_model_usable,
-    is_package_available,
-    is_redis_available,
-    requires_chromadb,
-    requires_faiss,
-    requires_ollama,
-    requires_ollama_model,
-    requires_ollama_usable_model,
-    requires_package,
-    requires_redis,
-)
+
+if _typing.TYPE_CHECKING:
+    # Resolved by `__getattr__` below when first used. Stated here for type
+    # checkers and for the API reference, which read the source.
+    from dataknobs_common.testing import (
+        create_test_json_files,
+        create_test_markdown_files,
+        get_test_bot_config,
+        get_test_rag_config,
+        is_chromadb_available,
+        is_faiss_available,
+        is_ollama_available,
+        is_ollama_model_available,
+        is_ollama_model_usable,
+        is_package_available,
+        is_redis_available,
+        requires_chromadb,
+        requires_faiss,
+        requires_ollama,
+        requires_ollama_model,
+        requires_ollama_usable_model,
+        requires_package,
+        requires_redis,
+    )
 
 __version__ = "3.2.0"
 
@@ -934,3 +941,47 @@ __all__ = [
     "IndexItem",
     "MappingSource",
 ]
+
+#: Names published from ``dataknobs_common.testing`` when they are first used.
+_FROM_TESTING = frozenset(
+    {
+        "create_test_json_files",
+        "create_test_markdown_files",
+        "get_test_bot_config",
+        "get_test_rag_config",
+        "is_chromadb_available",
+        "is_faiss_available",
+        "is_ollama_available",
+        "is_ollama_model_available",
+        "is_ollama_model_usable",
+        "is_package_available",
+        "is_redis_available",
+        "requires_chromadb",
+        "requires_faiss",
+        "requires_ollama",
+        "requires_ollama_model",
+        "requires_ollama_usable_model",
+        "requires_package",
+        "requires_redis",
+    }
+)
+
+
+def __getattr__(name: str) -> object:
+    """Load the test helpers when one is first used (PEP 562).
+
+    ``dataknobs_common.testing`` builds skip markers that ask local services
+    whether they are up. Importing it here would have every import of the
+    package do that, and fail if a test helper could not be imported.
+    """
+    if name == "testing" or name in _FROM_TESTING:
+        # Not `from dataknobs_common import testing`: that asks this function
+        # for `testing`, and recurses.
+        import dataknobs_common.testing as helpers
+
+        return helpers if name == "testing" else getattr(helpers, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _FROM_TESTING)
