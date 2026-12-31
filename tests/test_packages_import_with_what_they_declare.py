@@ -14,7 +14,9 @@ development tools excuses nothing: no shipped module is for its installers.
 What this does not see:
 
 - A distribution declared only by a dependency of the package counts as
-  declared, since installing the package does install it.
+  declared, since installing the package does install it. For the workspace's
+  own packages that is not enough, and the source is read to say so: see
+  ``test_every_imported_sibling_is_declared_directly``.
 - An import inside a function is not run.
 - Distributions sharing one top-level name (``google``) are hidden or found
   together.
@@ -24,10 +26,11 @@ What this does not see:
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from importlib import metadata
@@ -239,3 +242,93 @@ def test_no_extra_excuses_an_import_of_pytest(distribution: str) -> None:
     ``DEVELOPMENT_EXTRAS`` does not have.
     """
     assert "pytest" not in _optional(distribution)
+
+
+def _imported_on_load(tree: ast.AST) -> Iterator[str]:
+    """The top-level names a module imports when it is itself imported.
+
+    Not what a function imports when it is called, nor what only a type checker
+    reads. An import inside a ``try`` or another ``if`` does run.
+    """
+    for node in ast.iter_child_nodes(tree):
+        match node:
+            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.Lambda():
+                continue
+            case ast.If(test=ast.Name(id="TYPE_CHECKING") | ast.Attribute(attr="TYPE_CHECKING")):
+                for otherwise in node.orelse:
+                    yield from _imported_on_load(ast.Module([otherwise], []))
+                continue
+            case ast.Import():
+                yield from (alias.name.partition(".")[0] for alias in node.names)
+            case ast.ImportFrom(module=str(module), level=0):
+                yield module.partition(".")[0]
+        yield from _imported_on_load(node)
+
+
+def _undeclared_siblings(distribution: str, without: Iterable[str] = ()) -> dict[str, set[str]]:
+    """Files importing a workspace package that ``distribution`` does not name.
+
+    An extra may name it, except those for development and those in ``without``.
+    """
+    directory, project = _projects()[distribution]
+    extras = set(project.get("optional-dependencies", {})) - DEVELOPMENT_EXTRAS - set(without)
+    declared = {
+        canonicalize_name(requirement.name)
+        for extra in ("", *extras)
+        for requirement in _requirements(distribution, extra)
+    }
+    siblings = {_import_package(d): d for d in _projects() if d != distribution}
+    undeclared: dict[str, set[str]] = {}
+    for path in sorted((directory / "src").rglob("*.py")):
+        names = set(_imported_on_load(ast.parse(path.read_text(encoding="utf-8"))))
+        missing = {siblings[name] for name in names & siblings.keys()} - declared
+        if missing:
+            undeclared[str(path.relative_to(directory))] = missing
+    return undeclared
+
+
+@pytest.mark.parametrize("distribution", DISTRIBUTIONS)
+def test_every_imported_sibling_is_declared_directly(distribution: str) -> None:
+    """A sibling that arrives through another one goes when that one drops it."""
+    undeclared = _undeclared_siblings(distribution)
+
+    assert not undeclared, (
+        f"{distribution} imports workspace packages its pyproject.toml does not name:\n"
+        + "\n".join(f"  {path}: {', '.join(sorted(n))}" for path, n in undeclared.items())
+    )
+
+
+def test_a_sibling_only_an_unlisted_extra_names_is_refused() -> None:
+    """The control: the same source, judged as though the extra were not there."""
+    undeclared = _undeclared_siblings("dataknobs-llm", without={"fsm"})
+
+    assert "src/dataknobs_llm/conversations/flow/adapter.py" in undeclared
+    assert set().union(*undeclared.values()) == {"dataknobs-fsm"}
+
+
+def test_only_imports_that_run_on_load_are_read() -> None:
+    source = """
+from typing import TYPE_CHECKING
+import typing
+if TYPE_CHECKING:
+    import for_checking
+else:
+    import at_runtime
+if typing.TYPE_CHECKING:
+    import for_checking_too
+try:
+    import guarded.submodule
+except ImportError:
+    pass
+from . import relative
+class Body:
+    import in_a_class
+def call():
+    import when_called
+"""
+    assert set(_imported_on_load(ast.parse(source))) == {
+        "typing",
+        "at_runtime",
+        "guarded",
+        "in_a_class",
+    }
