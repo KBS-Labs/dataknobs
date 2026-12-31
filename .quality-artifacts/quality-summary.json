@@ -1,22 +1,11 @@
 {
-  "timestamp": "2026-12-31T00:21:20Z",
+  "timestamp": "2026-12-31T00:32:22Z",
   "overall_status": "PASS",
   "run_mode": "pr",
   "environment": "host",
-  "packages": "bots common config data fsm legacy llm structures utils xization",
-  "tested_packages": [
-    "bots",
-    "common",
-    "config",
-    "data",
-    "fsm",
-    "legacy",
-    "llm",
-    "structures",
-    "utils",
-    "xization"
-  ],
-  "coverage_percent": 86.3,
+  "packages": "all",
+  "tested_packages": [],
+  "coverage_percent": null,
   "package_hashes": {
     "bots": "076fe12280c92c2cc434b449a18d728a761ae7371d6cff2988f8cfcaf5c6f3d3",
     "common": "fb6092273aa69c93b1b1c49161475e5e8894bd9ecf39c6de6efe42e799ac151a",
@@ -34,10 +23,10 @@
     "toolchain": "f9ec834662397c71c54f65614980a8f72865622b6cb63fdf07ee8ef0474f71a5",
     "toolchain_test": "d808caba2e23269afab20f15b11c2dabbbd00fa4f6ec2feaadd27234c1e33415",
     "toolchain_lint": "38eb02534a2847c08f53589334b633cdb405a65d495b55420f4b9e87fab26722",
-    "workspace_tests": "e1f2d04e6aa38affd7f4831f2f9a83fd4041364d0145ec3d032438171390d965",
+    "workspace_tests": "f2c1fefdec4f36f07c96a367d471c0c7d3071dd0dd37f2599f768b940cbe23b8",
     "docs": "0ecd633295d35ee5b34bd7de969a0a5248c68a340ea440ad6b470bbe2615b12c"
   },
-  "total_seconds": 125,
+  "total_seconds": 48,
   "checks": {
     "workflow_lint": {
       "status": "pass",
@@ -55,73 +44,57 @@
       "status": "pass",
       "exit_code": 0,
       "tool": "quality-contract.py",
-      "duration_seconds": 4
+      "duration_seconds": 7
     },
     "validation": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
       "tool": "validate.sh",
-      "duration_seconds": 23
+      "duration_seconds": 7
+    },
+    "documentation": {
+      "status": "pass",
+      "exit_code": 0,
+      "skipped": true,
+      "tool": "mkdocs",
+      "duration_seconds": null
+    },
+    "documentation_versions": {
+      "status": "pass",
+      "exit_code": 0,
+      "skipped": true,
+      "tool": "docs-update-versions.sh",
+      "duration_seconds": null
+    },
+    "documentation_mirrors": {
+      "status": "pass",
+      "exit_code": 0,
+      "skipped": true,
+      "tool": "docs-mirror-check.py",
+      "duration_seconds": null
     },
     "provisioning": {
       "status": "pass",
       "exit_code": 0,
-      "skipped": false,
+      "skipped": true,
       "tool": "quality-contract.py",
-      "duration_seconds": 0
+      "duration_seconds": null
     },
     "unit_tests": {
       "status": "pass",
       "exit_code": 0,
       "skipped": false,
-      "duration_seconds": 58,
-      "workspace_guards_seconds": 36,
-      "suite_seconds": {
-        "bots": 22,
-        "common": 22,
-        "config": 7,
-        "data": 42,
-        "fsm": 10,
-        "legacy": 2,
-        "llm": 37,
-        "structures": 2,
-        "utils": 3,
-        "xization": 3
-      }
+      "duration_seconds": 26,
+      "workspace_guards_seconds": 26,
+      "suite_seconds": {}
     },
     "integration_tests": {
       "status": "pass",
       "exit_code": 0,
-      "skipped": false,
-      "duration_seconds": 28,
-      "suite_seconds": {
-        "bots": 8,
-        "data": 28,
-        "llm": 6,
-        "utils": 5
-      }
-    },
-    "documentation": {
-      "status": "pass",
-      "exit_code": 0,
-      "skipped": false,
-      "tool": "mkdocs",
-      "duration_seconds": 35
-    },
-    "documentation_versions": {
-      "status": "pass",
-      "exit_code": 0,
-      "skipped": false,
-      "tool": "docs-update-versions.sh",
-      "duration_seconds": 0
-    },
-    "documentation_mirrors": {
-      "status": "pass",
-      "exit_code": 0,
-      "skipped": false,
-      "tool": "docs-mirror-check.py",
-      "duration_seconds": 0
+      "skipped": true,
+      "duration_seconds": null,
+      "suite_seconds": {}
     }
   }
 }
